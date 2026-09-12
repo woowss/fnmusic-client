@@ -30,6 +30,9 @@
   用户自己的终端没有这个变量，不受影响。
 - 提交信息用中文，格式 `type(scope): 描述`。
 - 直接 `git commit`，不要传 `-c user.name=` / `-c user.email=`（本机全局配置已有正确身份）。
+- 每条提交信息末尾**必须**带空行 + `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
+  用 `git commit -m "..." -m "Co-Authored-By: Claude Code <noreply@anthropic.com>"`，
+  或 amend 时补上。此前漏加的提交不追溯重写。
 
 ---
 
