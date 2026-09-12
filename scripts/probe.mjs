@@ -99,6 +99,7 @@ class Client {
     this.origin = origin.replace(/\/+$/, '')
     this.accessCode = accessCode
     this.cookies = new Map()
+    this.authHeader = {} // 鉴权头，登录后由探测流程设置
   }
 
   cookieHeader() {
@@ -107,7 +108,12 @@ class Client {
 
   async req(method, urlPath, { body, headers = {}, raw = false } = {}) {
     const url = urlPath.startsWith('http') ? urlPath : `${this.origin}${urlPath}`
-    const h = { 'x-access-code': b64utf8(this.accessCode), 'x-access-source': 'app', ...headers }
+    const h = {
+      'x-access-code': b64utf8(this.accessCode),
+      'x-access-source': 'app',
+      ...this.authHeader,
+      ...headers,
+    }
     const cookie = this.cookieHeader()
     if (cookie) h['Cookie'] = cookie
 
@@ -166,6 +172,7 @@ class Client {
       ...base,
       bytes: Buffer.byteLength(text),
       json: safe,
+      rawJson: json, // 未脱敏，供内部取 token 用；dump 时会剥离，不进任何输出
       shape: safe !== null ? shape(safe) : null,
       isHtml: /^\s*(<!doctype html|<html)/i.test(text),
       text, // 供资源提取与线索搜索使用；dump 时会剥离
@@ -324,26 +331,66 @@ async function main() {
   // --- 4. 登录 ---
   console.log('\n--- 4. 登录 ---')
   const deviceId = makeDeviceId()
+  results.deviceIdUsed = deviceId
   const login = await step('4.password-login', () =>
     client.req('POST', `${apiBase}/user/password-login`, {
       body: { username, password: sha256hex(password), deviceId },
     }))
-  results.deviceIdUsed = deviceId
   results.loginShape = login.shape
-  results.loginOK = !!(login.json && login.json.code === 0)
+  results.loginOK = !!(login.rawJson && login.rawJson.code === 0)
 
-  if (!results.loginOK) {
-    const alt = await step('4b.login-alt', () =>
-      client.req('POST', `${apiBase}/user/password-login`, {
-        body: {
-          username,
-          password: sha256hex(password),
-          deviceId,
-          deviceType: 'desktop',
-          deviceName: 'fnmusic-desktop',
-        },
-      }))
-    results.loginAltShape = alt.shape
+  // token 在 JSON body 里（data.userToken），不是 Set-Cookie —— 必须手动取出并应用
+  const tokenData = login.rawJson?.data || {}
+  const token = tokenData.userToken || tokenData.token || tokenData.accessToken
+  results.tokenFieldName = tokenData.userToken
+    ? 'userToken'
+    : tokenData.token
+      ? 'token'
+      : tokenData.accessToken
+        ? 'accessToken'
+        : null
+  results.tokenLength = token ? String(token).length : 0
+
+  if (!results.loginOK || !token) {
+    console.log(`  ⚠️ 登录未成功或未取到 token，跳过后续鉴权探测`)
+    dump(results)
+    printSummary(results)
+    return
+  }
+  console.log(`  token 字段 = data.${results.tokenFieldName}（${results.tokenLength} 字符）`)
+
+  // --- 4b. 应用 token，自动探测哪种鉴权方式有效 ---
+  console.log('\n--- 4b. 鉴权方式探测 ---')
+  // 注意：只清 token 相关 cookie，绝不能 clear() ——
+  // os-access-code 是访问码放行凭据，清掉会导致后续请求被网关拦截。
+  const dropTokenCookies = () => {
+    client.cookies.delete('music-token')
+    client.cookies.delete('token')
+    client.authHeader = {}
+  }
+  const strategies = [
+    { name: 'Cookie music-token', apply: () => { dropTokenCookies(); client.cookies.set('music-token', token) } },
+    { name: 'Cookie token', apply: () => { dropTokenCookies(); client.cookies.set('token', token) } },
+    { name: 'Bearer', apply: () => { dropTokenCookies(); client.authHeader = { Authorization: `Bearer ${token}` } } },
+    { name: 'X-API-Key', apply: () => { dropTokenCookies(); client.authHeader = { 'X-API-Key': token } } },
+  ]
+  let chosenAuth = null
+  for (const s of strategies) {
+    s.apply()
+    const r = await step(`4b.${s.name}`, () => client.req('GET', `${apiBase}/user/me`))
+    if (r.rawJson && r.rawJson.code === 0) {
+      chosenAuth = s.name
+      break
+    }
+  }
+  results.chosenAuth = chosenAuth
+  results.userMeShape = results.steps[`4b.${chosenAuth}`]?.shape
+  console.log(`  鉴权结论：${chosenAuth ? '✅ ' + chosenAuth : '❌ 四种方式全部失败'}`)
+
+  if (!chosenAuth) {
+    dump(results)
+    printSummary(results)
+    return
   }
 
   // --- 5. 端点探测 ---
@@ -384,7 +431,9 @@ async function main() {
     console.log('\n--- 6. 依赖 guid 的端点 ---')
     await step('6.track.metadata', () => client.req('GET', `${apiBase}/track/metadata?guid=${guid}`))
     await step('6.track.detail', () => client.req('GET', `${apiBase}/track/detail?guid=${guid}`))
-    await step('6.lyric.list', () => client.req('GET', `${apiBase}/lyric/list?trackGUID=${guid}`))
+    // 歌词参数名有两种说法，都试一遍，以实际返回为准
+    await step('6.lyric.list.trackGUID', () => client.req('GET', `${apiBase}/lyric/list?trackGUID=${guid}`))
+    await step('6.lyric.list.guid', () => client.req('GET', `${apiBase}/lyric/list?guid=${guid}`))
 
     const coverId = first?.coverId || first?.album?.coverId
     if (coverId) {
@@ -414,7 +463,8 @@ async function main() {
 /** 落盘时剥离体积大且无诊断价值的正文字段 */
 function dump(results) {
   fs.mkdirSync(OUT_DIR, { recursive: true })
-  const slim = JSON.parse(JSON.stringify(results, (k, v) => (k === 'text' ? undefined : v)))
+  const STRIP = new Set(['text', 'rawJson'])
+  const slim = JSON.parse(JSON.stringify(results, (k, v) => (STRIP.has(k) ? undefined : v)))
   const file = path.join(OUT_DIR, 'raw.json')
   fs.writeFileSync(file, JSON.stringify(slim, null, 2), 'utf8')
   console.log(`\n完整结果：${file}`)
@@ -424,6 +474,7 @@ function printSummary(results) {
   console.log('\n\n================ 摘要（整段复制给 Claude）================\n')
   console.log(`origin=${results.origin}  prefix=${results.prefix}`)
   console.log(`访问码通过=${results.accessCodePassed}  API基址=${results.apiBase}  登录成功=${results.loginOK}`)
+  console.log(`token字段=data.${results.tokenFieldName}(${results.tokenLength}字符)  有效鉴权方式=${results.chosenAuth}`)
   if (results.discoveredApiHints?.length) console.log(`前端路径线索: ${results.discoveredApiHints.join(' | ')}`)
   if (results.firstTrackKeys) console.log(`曲目字段: ${results.firstTrackKeys.join(', ')}`)
   if (results.sampleGUID) console.log(`样本GUID: ${results.sampleGUID}`)
