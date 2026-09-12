@@ -84,4 +84,15 @@ describe('CookieJar', () => {
     expect(jar.get('music-token')).toBe('new')
     expect(jar.header()).toBe('music-token=new')
   })
+
+  it('运行时缺少 getSetCookie() 时抛错，而非静默丢弃全部 cookie', () => {
+    // 隔离能力探测分支：若退化成返回空数组，两个必需 cookie 会被静默丢弃，
+    // jar 看起来"正常"但什么都没存下，故障要到很久之后的 401 / 99999 才暴露。
+    // 本用例要求该分支【立刻可见】。
+    const jar = new CookieJar()
+    const fake = { headers: {} } as unknown as Response
+    expect(() => jar.setFromResponse(fake)).toThrowError(/getSetCookie/)
+    // 抛错路径不应有任何副作用：jar 保持为空，而不是被写入半截数据。
+    expect(jar.header()).toBe('')
+  })
 })
