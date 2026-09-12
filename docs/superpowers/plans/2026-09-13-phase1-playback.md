@@ -3034,7 +3034,7 @@ git commit -m "feat: 登录界面与鉴权状态管理"
 import { create } from 'zustand'
 import type { Album, Artist, Track } from '@shared/types'
 
-const PAGE_SIZE = 100
+export const PAGE_SIZE = 100
 
 interface LibraryState {
   tracks: Track[]
@@ -3130,7 +3130,7 @@ export function CoverImage({ coverId, size, alt = '' }: Props) {
 
 ```tsx
 import { useEffect } from 'react'
-import { useLibraryStore } from '../stores/libraryStore'
+import { useLibraryStore, PAGE_SIZE } from '../stores/libraryStore'
 import { CoverImage } from '../components/CoverImage'
 
 function formatDuration(ms: number): string {
@@ -3182,7 +3182,7 @@ export function TracksView() {
       {tracksLoading && <div className="view-loading">加载中…</div>}
 
       {!tracksLoading && tracks.length < tracksTotal && (
-        <button className="load-more" onClick={() => void loadTracks(tracks.length / 100 + 1)}>
+        <button className="load-more" onClick={() => void loadTracks(Math.floor(tracks.length / PAGE_SIZE) + 1)}>
           加载更多
         </button>
       )}
@@ -3896,7 +3896,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 `src/renderer/src/components/SeekBar.tsx`：
 
 ```tsx
-import { useEffect, useRef, useState, type PointerEvent } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 interface Props {
   position: number
@@ -3913,30 +3913,24 @@ export function SeekBar({ position, duration, onSeek }: Props) {
   const shown = dragging ? preview : position
   const pct = duration > 0 ? Math.min(100, (shown / duration) * 100) : 0
 
-  function posFromEvent(e: PointerEvent<HTMLDivElement>): number {
+  /** 把鼠标横坐标换算成毫秒；轨道不可用或时长未知时返回 null */
+  function msFromClientX(clientX: number): number | null {
     const rail = railRef.current
-    if (!rail || duration <= 0) return 0
+    if (!rail || duration <= 0) return null
     const rect = rail.getBoundingClientRect()
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
     return ratio * duration
   }
 
   useEffect(() => {
     if (!dragging) return
     function onMove(e: globalThis.PointerEvent) {
-      const rail = railRef.current
-      if (!rail || duration <= 0) return
-      const rect = rail.getBoundingClientRect()
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-      setPreview(ratio * duration)
+      const ms = msFromClientX(e.clientX)
+      if (ms !== null) setPreview(ms)
     }
     function onUp(e: globalThis.PointerEvent) {
-      const rail = railRef.current
-      if (rail && duration > 0) {
-        const rect = rail.getBoundingClientRect()
-        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-        onSeek(ratio * duration)
-      }
+      const ms = msFromClientX(e.clientX)
+      if (ms !== null) onSeek(ms)
       setDragging(false)
     }
     window.addEventListener('pointermove', onMove)
@@ -3952,7 +3946,9 @@ export function SeekBar({ position, duration, onSeek }: Props) {
       className="seekbar"
       ref={railRef}
       onPointerDown={(e) => {
-        setPreview(posFromEvent(e))
+        const ms = msFromClientX(e.clientX)
+        if (ms === null) return
+        setPreview(ms)
         setDragging(true)
       }}
     >
