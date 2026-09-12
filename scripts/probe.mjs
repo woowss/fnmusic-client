@@ -1,40 +1,36 @@
 #!/usr/bin/env node
 /**
- * Phase 0 — 飞牛音乐 API 契约验证探针
+ * Phase 0 — 飞牛音乐 API 契约验证探针 v2
  *
- * 目的：整套接口来自社区逆向，需在真实 NAS 上逐条证实。
- * 本脚本只发只读请求（唯一的写操作是登录），不改动 NAS 上任何数据。
+ * v1 的教训：
+ *   - 访问码端点 {origin}/access_code_verify 在【根路径】，不在应用前缀下
+ *   - API 基址是 {origin}{prefix}/api/v1，不能重复拼接 prefix
+ *
+ * v2 策略：不猜路径，改为自动发现 —— 拉取音乐 App 自己的前端 JS，
+ * 从中提取真实 API 路径线索，再用候选基址逐一验证，谁返回 JSON 就是谁。
  *
  * 用法：  node scripts/probe.mjs
+ * 输出：  终端摘要（可复制）+ probe-output/raw.json（已 gitignore，含完整响应头）
  *
- * 输出：  终端摘要（可复制给 Claude）+ probe-output/raw.json（已 gitignore）
- *
- * 安全：  凭据仅存于内存，不落盘；输出中 token / cookie 一律脱敏。
+ * 安全：  凭据仅存内存，不落盘；token / cookie 输出前一律脱敏。
  */
 
-// 自签证书：仅本探针进程内放行，不影响系统设置。
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0' // 自签证书，仅本进程
 
 import readline from 'node:readline/promises'
+import readlineCb from 'node:readline'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
 const OUT_DIR = path.join(process.cwd(), 'probe-output')
 
-// ---------- 工具 ----------
-
 const sha256hex = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex')
 const b64utf8 = (s) => Buffer.from(s, 'utf8').toString('base64')
-
-/** 32 位 hex 的设备标识，首次生成后持久化复用 */
-function makeDeviceId() {
-  return crypto.randomBytes(16).toString('hex')
-}
+const makeDeviceId = () => crypto.randomBytes(16).toString('hex')
 
 const SECRET_KEYS = /token|secret|password|passwd|auth|session|cookie/i
 
-/** 递归脱敏：把敏感字段的值替换为长度提示 */
 function redact(value, depth = 0) {
   if (depth > 8) return '[深]'
   if (value === null || typeof value !== 'object') return value
@@ -42,8 +38,7 @@ function redact(value, depth = 0) {
   const out = {}
   for (const [k, v] of Object.entries(value)) {
     if (SECRET_KEYS.test(k) && (typeof v === 'string' || typeof v === 'number')) {
-      const s = String(v)
-      out[k] = `<${s.length}字符已脱敏>`
+      out[k] = `<${String(v).length}字符已脱敏>`
     } else {
       out[k] = redact(v, depth + 1)
     }
@@ -51,139 +46,111 @@ function redact(value, depth = 0) {
   return out
 }
 
-/** 输出响应的「形状」：字段名 + 类型 + 短样本，用于比对契约 */
 function shape(value, depth = 0, maxDepth = 4) {
   if (value === null) return 'null'
   if (Array.isArray(value)) {
     if (!value.length) return '[]'
-    return depth >= maxDepth
-      ? `[${value.length} 项]`
-      : `[${value.length} 项] ${shape(value[0], depth + 1, maxDepth)}`
+    return depth >= maxDepth ? `[${value.length} 项]` : `[${value.length} 项] ${shape(value[0], depth + 1, maxDepth)}`
   }
   if (typeof value !== 'object') {
-    if (typeof value === 'string') {
-      return `"${value.length > 40 ? value.slice(0, 40) + '…' : value}"`
-    }
+    if (typeof value === 'string') return `"${value.length > 40 ? value.slice(0, 40) + '…' : value}"`
     return `${typeof value}(${value})`
   }
   if (depth >= maxDepth) return '{…}'
-  const keys = Object.keys(value)
-  return `{ ${keys.map((k) => `${k}: ${shape(value[k], depth + 1, maxDepth)}`).join(', ')} }`
+  return `{ ${Object.keys(value).map((k) => `${k}: ${shape(value[k], depth + 1, maxDepth)}`).join(', ')} }`
 }
 
-/** 隐藏输入的密码提示 */
+/**
+ * 隐藏输入的密码提示。
+ * 用 readline 覆写 _writeToOutput 抑制回显，避免裸控制字符处理。
+ */
 function promptHidden(query) {
   return new Promise((resolve, reject) => {
-    const stdin = process.stdin
-    const stdout = process.stdout
-    if (!stdin.isTTY) {
-      reject(new Error('需要 TTY 才能安全输入密码，请在真实终端中运行本脚本'))
+    const rl = readlineCb.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      terminal: true,
+    })
+    if (!process.stdin.isTTY) {
+      rl.close()
+      reject(new Error('需要 TTY 才能安全输入密码，请在真实终端中运行'))
       return
     }
-    stdout.write(query)
-    stdin.setRawMode(true)
-    stdin.resume()
-    stdin.setEncoding('utf8')
-    let buf = ''
-    const onData = (ch) => {
-      if (ch === '\r' || ch === '\n') {
-        cleanup()
-        stdout.write('\n')
-        resolve(buf)
-      } else if (ch === '\u0003') {
-        cleanup()
-        stdout.write('\n')
-        process.exit(130)
-      } else if (ch === '\u007f' || ch === '\b') {
-        buf = buf.slice(0, -1)
-      } else if (ch >= ' ') {
-        buf += ch
+    const original = rl._writeToOutput.bind(rl)
+    let muted = false
+    rl._writeToOutput = function (s) {
+      if (muted) {
+        if (/[\r\n]/.test(s)) rl.output.write('\n')
+        return
       }
+      original(s)
     }
-    const cleanup = () => {
-      stdin.removeListener('data', onData)
-      stdin.setRawMode(false)
-      stdin.pause()
-    }
-    stdin.on('data', onData)
+    rl.question(query, (answer) => {
+      rl.close()
+      resolve(answer)
+    })
+    // question() 已同步写出提示语，此后抑制回显
+    muted = true
   })
 }
 
-// ---------- 客户端 ----------
-
-class ProbeClient {
-  constructor(baseUrl, accessCode) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '')
+class Client {
+  constructor(origin, accessCode) {
+    this.origin = origin.replace(/\/+$/, '')
     this.accessCode = accessCode
     this.cookies = new Map()
-    this.log = []
   }
 
   cookieHeader() {
     return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
   }
 
-  absorbCookies(res) {
-    const raw = res.headers.getSetCookie?.() ?? []
-    for (const c of raw) {
-      const [pair] = c.split(';')
-      const idx = pair.indexOf('=')
-      if (idx > 0) this.cookies.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim())
-    }
-    return raw.length
-  }
-
-  async request(method, urlPath, { body, headers = {}, raw = false, extra = {} } = {}) {
-    const url = urlPath.startsWith('http') ? urlPath : `${this.baseUrl}${urlPath}`
-    const h = {
-      'x-access-code': b64utf8(this.accessCode),
-      'x-access-source': 'app',
-      ...headers,
-    }
+  async req(method, urlPath, { body, headers = {}, raw = false } = {}) {
+    const url = urlPath.startsWith('http') ? urlPath : `${this.origin}${urlPath}`
+    const h = { 'x-access-code': b64utf8(this.accessCode), 'x-access-source': 'app', ...headers }
     const cookie = this.cookieHeader()
     if (cookie) h['Cookie'] = cookie
+
     let payload
     if (body !== undefined) {
       payload = JSON.stringify(body)
       h['Content-Type'] = 'application/json'
     }
 
-    const started = Date.now()
+    const t0 = Date.now()
     let res
     try {
-      res = await fetch(url, {
-        method,
-        headers: h,
-        body: payload,
-        redirect: 'manual',
-        ...extra,
-      })
+      res = await fetch(url, { method, headers: h, body: payload, redirect: 'manual' })
     } catch (err) {
-      return { url, method, error: String(err?.cause?.code || err.message), ms: Date.now() - started }
+      return { url, method, error: String(err?.cause?.code || err.message), ms: Date.now() - t0 }
     }
-    const setCookieCount = this.absorbCookies(res)
-    const ms = Date.now() - started
 
-    const status = res.status
-    const contentType = res.headers.get('content-type') || ''
-    const location = res.headers.get('location') || ''
-    const acceptRanges = res.headers.get('accept-ranges') || ''
-    const contentRange = res.headers.get('content-range') || ''
+    const setCookie = res.headers.getSetCookie?.() ?? []
+    for (const c of setCookie) {
+      const [pair] = c.split(';')
+      const i = pair.indexOf('=')
+      if (i > 0) this.cookies.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim())
+    }
+    const allHeaders = {}
+    res.headers.forEach((v, k) => (allHeaders[k] = v))
+
+    const base = {
+      url,
+      method,
+      status: res.status,
+      contentType: allHeaders['content-type'] || '',
+      ms: Date.now() - t0,
+      safeCodeChallenge: allHeaders['x-trim-safe-code-challenge'] || null,
+      location: allHeaders['location'] || null,
+      acceptRanges: allHeaders['accept-ranges'] || null,
+      contentRange: allHeaders['content-range'] || null,
+      setCookieCount: setCookie.length,
+      headers: allHeaders,
+    }
 
     if (raw) {
       const buf = Buffer.from(await res.arrayBuffer())
-      return {
-        url,
-        method,
-        status,
-        contentType,
-        location,
-        acceptRanges,
-        contentRange,
-        bytes: buf.length,
-        magic: buf.subarray(0, 12).toString('hex'),
-        ms,
-      }
+      return { ...base, bytes: buf.length, magic: buf.subarray(0, 12).toString('hex') }
     }
 
     const text = await res.text()
@@ -193,37 +160,59 @@ class ProbeClient {
     } catch {
       /* 非 JSON */
     }
-    // 先脱敏再取形状，避免 token 随摘要外泄
     const safe = json === null ? null : redact(json)
 
     return {
-      url,
-      method,
-      status,
-      contentType,
-      location,
-      acceptRanges,
-      contentRange,
-      setCookieCount,
-      ms,
+      ...base,
+      bytes: Buffer.byteLength(text),
       json: safe,
-      shape: safe !== null ? shape(safe) : (text.startsWith('<!DOCTYPE') || text.startsWith('<html')
-        ? '【HTML 页面 — 被网关拦截，未通过访问码】'
-        : `<非 JSON，${text.length} 字节>`),
-      nonJsonHead: safe !== null ? undefined : text.slice(0, 200),
+      shape: safe !== null ? shape(safe) : null,
+      isHtml: /^\s*(<!doctype html|<html)/i.test(text),
+      text, // 供资源提取与线索搜索使用；dump 时会剥离
+      textHead: safe !== null ? undefined : text.slice(0, 160),
     }
   }
+}
+
+// ---------- 自动发现 ----------
+
+function extractAssets(html, baseUrl) {
+  const urls = new Set()
+  for (const m of html.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)) urls.add(m[1])
+  for (const m of html.matchAll(/<link[^>]+href=["']([^"']+)["']/gi)) urls.add(m[1])
+  return [...urls]
+    .map((u) => {
+      try {
+        return new URL(u, baseUrl).href
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
+}
+
+function extractApiHints(js) {
+  const hints = new Set()
+  const patterns = [
+    /["'`](\/[A-Za-z0-9_\-/]*api\/v\d+[A-Za-z0-9_\-/]*)["'`]/g,
+    /["'`](\/music\/[A-Za-z0-9_\-/]{0,60})["'`]/g,
+    /baseURL\s*[:=]\s*["'`]([^"'`]{1,80})["'`]/g,
+  ]
+  for (const re of patterns) {
+    for (const m of js.matchAll(re)) hints.add(m[1])
+  }
+  return [...hints].slice(0, 60)
 }
 
 // ---------- 主流程 ----------
 
 async function main() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+  console.log('\n=== 飞牛音乐 API 契约验证探针 v2 ===\n')
 
-  console.log('\n=== 飞牛音乐 API 契约验证探针 (Phase 0) ===\n')
-
-  const baseUrl = (await rl.question('API 基址 [https://192.168.0.106:11026/music]: ')).trim()
-    || 'https://192.168.0.106:11026/music'
+  const origin = (await rl.question('站点源 [https://192.168.0.106:11026]: ')).trim()
+    || 'https://192.168.0.106:11026'
+  const prefix = (await rl.question('音乐应用前缀 [/music]: ')).trim() || '/music'
   const accessCode = (await rl.question('访问码（安全码）: ')).trim()
   const username = (await rl.question('飞牛音乐 用户名: ')).trim()
   rl.close()
@@ -234,83 +223,174 @@ async function main() {
     process.exit(1)
   }
 
-  const client = new ProbeClient(baseUrl, accessCode)
-  const results = { baseUrl, startedAt: new Date().toISOString(), steps: {} }
+  const originClean = origin.replace(/\/+$/, '')
+  const prefixClean = '/' + prefix.replace(/^\/+|\/+$/g, '')
+  const client = new Client(originClean, accessCode)
+  const results = {
+    origin: originClean,
+    prefix: prefixClean,
+    startedAt: new Date().toISOString(),
+    steps: {},
+  }
 
   const step = async (name, fn) => {
     process.stdout.write(`  → ${name} ... `)
     const r = await fn()
     results.steps[name] = r
-    const verdict = r.error ? `网络错误 ${r.error}` : `HTTP ${r.status}`
-    console.log(verdict)
+    if (r.error) console.log(`网络错误 ${r.error}`)
+    else {
+      const chal = r.safeCodeChallenge ? ` [安全码挑战:${r.safeCodeChallenge}]` : ''
+      console.log(`HTTP ${r.status} ${String(r.contentType).split(';')[0]}${chal}`)
+    }
     return r
   }
 
-  console.log('\n--- 步骤 1：访问码校验 ---')
-  const verify = await step('access_code_verify', () =>
-    client.request('GET', '/access_code_verify', { raw: true }))
+  // --- 1. 访问码（根路径） ---
+  console.log('\n--- 1. 访问码校验（根路径）---')
+  const verify = await step('1.access_code_verify', () => client.req('GET', '/access_code_verify', { raw: true }))
+  results.accessCodePassed = !verify.error && verify.status >= 200 && verify.status < 300
+  console.log(`  结论：${results.accessCodePassed ? '✅ 通过' : '❌ 未通过（HTTP ' + verify.status + '）'}`)
+  console.log(`  通过后 cookie：${[...client.cookies.keys()].join(', ') || '（无）'}`)
 
-  if (verify.status >= 400 || verify.error) {
-    console.log('\n访问码未通过，后续步骤无意义。')
-    console.log('提示：401/403/429 表示访问码错误。')
+  if (!results.accessCodePassed) {
+    console.log('\n访问码未通过，后续无意义。401/403/429 = 访问码错误。')
     dump(results)
-    process.exit(2)
+    printSummary(results)
+    return
   }
 
-  console.log('\n--- 步骤 2：登录 ---')
+  // --- 2. 自动发现 API 基址 ---
+  console.log('\n--- 2. 自动发现 API 基址 ---')
+  const appUrl = `${originClean}${prefixClean}/`
+  const appPage = await step('2.app_index', () => client.req('GET', `${prefixClean}/`))
+  results.appIndexIsHtml = !!appPage.isHtml
+  results.appIndexBytes = appPage.bytes
+
+  const assets = appPage.isHtml && appPage.text ? extractAssets(appPage.text, appUrl) : []
+  results.discoveredAssets = assets.slice(0, 20)
+
+  const hints = new Set()
+  for (const a of assets.slice(0, 12)) {
+    if (!/\.js(\?|$)/i.test(a)) continue
+    const js = await step(`2.js ${a.split('/').pop().slice(0, 26)}`, () => client.req('GET', a))
+    if (!js.text || js.isHtml) continue
+    for (const hint of extractApiHints(js.text)) hints.add(hint)
+  }
+  results.discoveredApiHints = [...hints]
+  if (hints.size) console.log(`  前端线索：${[...hints].slice(0, 12).join(' | ')}`)
+
+  // --- 3. 候选基址定位 ---
+  console.log('\n--- 3. 定位 API 基址 ---')
+  const candidates = [
+    `${prefixClean}/api/v1`,
+    '/api/v1',
+    `${prefixClean}/music/api/v1`,
+  ].filter((v, i, a) => a.indexOf(v) === i)
+
+  results.apiBaseCandidates = {}
+  let apiBase = null
+  for (const c of candidates) {
+    const r = await step(`3.${c}`, () => client.req('GET', `${c}/health`))
+    results.apiBaseCandidates[c] = {
+      status: r.status,
+      contentType: r.contentType,
+      isHtml: !!r.isHtml,
+      shape: r.shape,
+      textHead: r.textHead,
+    }
+    if (!apiBase && r.json && typeof r.json === 'object' && 'code' in r.json) apiBase = c
+  }
+  if (!apiBase) {
+    for (const c of candidates) {
+      const info = results.apiBaseCandidates[c]
+      if (info && !info.isHtml && /json/i.test(info.contentType || '')) {
+        apiBase = c
+        break
+      }
+    }
+  }
+  results.apiBase = apiBase
+  console.log(`  结论：${apiBase ? '✅ ' + apiBase : '❌ 未定位到'}`)
+
+  if (!apiBase) {
+    dump(results)
+    printSummary(results)
+    return
+  }
+
+  // --- 4. 登录 ---
+  console.log('\n--- 4. 登录 ---')
   const deviceId = makeDeviceId()
-  const login = await step('password-login', () =>
-    client.request('POST', '/music/api/v1/user/password-login', {
+  const login = await step('4.password-login', () =>
+    client.req('POST', `${apiBase}/user/password-login`, {
       body: { username, password: sha256hex(password), deviceId },
     }))
   results.deviceIdUsed = deviceId
+  results.loginShape = login.shape
+  results.loginOK = !!(login.json && login.json.code === 0)
 
-  console.log('\n--- 步骤 3：端点探测 ---')
-  const probes = [
-    ['health', 'GET', '/music/api/v1/health'],
-    ['user.me', 'GET', '/music/api/v1/user/me'],
-    ['track.list', 'GET', '/music/api/v1/track/list?page=1&size=3'],
-    ['album.list', 'GET', '/music/api/v1/album/list?page=1&size=3'],
-    ['artist.list', 'GET', '/music/api/v1/artist/list?page=1&size=3'],
-    ['genre.list', 'GET', '/music/api/v1/genre/list'],
-    ['playlist.list', 'GET', '/music/api/v1/playlist/list?page=1&size=3'],
-    ['favorite.list', 'GET', '/music/api/v1/favorite-track/list?page=1&size=3'],
-    ['playhistory.list', 'GET', '/music/api/v1/play-history/list?page=1&size=3'],
-    ['search.track', 'GET', '/music/api/v1/search/track?keyword=love&page=1&size=3'],
-    ['sharedlib.list', 'GET', '/music/api/v1/shared-library/list'],
-    ['task.list', 'GET', '/music/api/v1/task/list'],
-  ]
-  for (const [name, method, p] of probes) {
-    await step(name, () => client.request(method, p))
+  if (!results.loginOK) {
+    const alt = await step('4b.login-alt', () =>
+      client.req('POST', `${apiBase}/user/password-login`, {
+        body: {
+          username,
+          password: sha256hex(password),
+          deviceId,
+          deviceType: 'desktop',
+          deviceName: 'fnmusic-desktop',
+        },
+      }))
+    results.loginAltShape = alt.shape
   }
 
-  // 拿到真实 guid 后再探依赖端点
-  const trackJson = results.steps['track.list']?.json
-  const firstTrack = trackJson?.data?.list?.[0]
-  const guid = firstTrack?.guid || firstTrack?.trackGUID
-  results.sampleTrackGUID = guid ? `${guid.slice(0, 8)}…（${guid.length} 字符）` : null
+  // --- 5. 端点探测 ---
+  console.log('\n--- 5. 端点探测 ---')
+  const probes = [
+    ['user.me', 'GET', '/user/me'],
+    ['track.list', 'GET', '/track/list?page=1&size=3'],
+    ['album.list', 'GET', '/album/list?page=1&size=3'],
+    ['artist.list', 'GET', '/artist/list?page=1&size=3'],
+    ['genre.list', 'GET', '/genre/list'],
+    ['playlist.list', 'GET', '/playlist/list?page=1&size=3'],
+    ['favorite.list', 'GET', '/favorite-track/list?page=1&size=3'],
+    ['playhistory.list', 'GET', '/play-history/list?page=1&size=3'],
+    ['search.track', 'GET', '/search/track?keyword=love&page=1&size=3'],
+    ['search.suggest', 'GET', '/search/suggest?keyword=love'],
+    ['sharedlib.list', 'GET', '/shared-library/list'],
+    ['task.list', 'GET', '/task/list'],
+  ]
+  for (const [name, method, p] of probes) {
+    await step(`5.${name}`, () => client.req(method, `${apiBase}${p}`))
+  }
+
+  // --- 6. 依赖真实 guid 的端点 ---
+  const first = results.steps['5.track.list']?.json?.data?.list?.[0]
+  const guid = first?.guid || first?.trackGUID
+  results.firstTrackKeys = first ? Object.keys(first) : null
+  results.sampleGUID = guid ? `${guid.slice(0, 6)}…(${guid.length})` : null
 
   if (guid) {
-    console.log('\n--- 步骤 4：依赖 guid 的端点 ---')
-    await step('track.metadata', () => client.request('GET', `/music/api/v1/track/metadata?guid=${guid}`))
-    await step('lyric.list', () => client.request('GET', `/music/api/v1/lyric/list?trackGUID=${guid}`))
-    await step('track.detail', () => client.request('GET', `/music/api/v1/track/detail?guid=${guid}`))
+    console.log('\n--- 6. 依赖 guid 的端点 ---')
+    await step('6.track.metadata', () => client.req('GET', `${apiBase}/track/metadata?guid=${guid}`))
+    await step('6.track.detail', () => client.req('GET', `${apiBase}/track/detail?guid=${guid}`))
+    await step('6.lyric.list', () => client.req('GET', `${apiBase}/lyric/list?trackGUID=${guid}`))
 
-    const coverId = firstTrack?.coverId || firstTrack?.album?.coverId
+    const coverId = first?.coverId || first?.album?.coverId
     if (coverId) {
-      await step('static.cover', () =>
-        client.request('GET', `/music/api/v1/static/cover?coverId=${encodeURIComponent(coverId)}`, { raw: true }))
+      results.sampleCoverId = String(coverId).replace(/[0-9a-f]{8,}/i, '…')
+      await step('6.static.cover', () =>
+        client.req('GET', `${apiBase}/static/cover?coverId=${encodeURIComponent(coverId)}`, { raw: true }))
     }
 
-    console.log('\n--- 步骤 5：音频流与 Range 支持（拖进度条的关键）---')
-    await step('track.stream.head', () =>
-      client.request('GET', `/music/api/v1/track/stream?guid=${guid}`, {
+    console.log('\n--- 7. 音频流 / Range 支持 ---')
+    await step('7.stream.range', () =>
+      client.req('GET', `${apiBase}/track/stream?guid=${guid}`, {
         raw: true,
         headers: { Range: 'bytes=0-1023' },
       }))
 
-    await step('track.transcode', () =>
-      client.request('POST', '/music/api/v1/track/transcode', {
+    await step('7.transcode', () =>
+      client.req('POST', `${apiBase}/track/transcode`, {
         body: { guid, output: { codec: 'mp3', channel: 2, bitrate: 320 } },
       }))
   }
@@ -320,33 +400,41 @@ async function main() {
   printSummary(results)
 }
 
+/** 落盘时剥离体积大且无诊断价值的正文字段 */
 function dump(results) {
   fs.mkdirSync(OUT_DIR, { recursive: true })
+  const slim = JSON.parse(JSON.stringify(results, (k, v) => (k === 'text' ? undefined : v)))
   const file = path.join(OUT_DIR, 'raw.json')
-  fs.writeFileSync(file, JSON.stringify(results, null, 2), 'utf8')
-  console.log(`\n完整结果已写入：${file}`)
+  fs.writeFileSync(file, JSON.stringify(slim, null, 2), 'utf8')
+  console.log(`\n完整结果：${file}`)
 }
 
 function printSummary(results) {
-  console.log('\n\n================ 摘要（可整段复制给 Claude）================\n')
+  console.log('\n\n================ 摘要（整段复制给 Claude）================\n')
+  console.log(`origin=${results.origin}  prefix=${results.prefix}`)
+  console.log(`访问码通过=${results.accessCodePassed}  API基址=${results.apiBase}  登录成功=${results.loginOK}`)
+  if (results.discoveredApiHints?.length) console.log(`前端路径线索: ${results.discoveredApiHints.join(' | ')}`)
+  if (results.firstTrackKeys) console.log(`曲目字段: ${results.firstTrackKeys.join(', ')}`)
+  if (results.sampleGUID) console.log(`样本GUID: ${results.sampleGUID}`)
+  console.log('')
   for (const [name, r] of Object.entries(results.steps)) {
     console.log(`### ${name}`)
     console.log(`  ${r.method} ${r.url}`)
-    console.log(`  HTTP ${r.status}  ${r.contentType || ''}  ${r.ms}ms`)
-    if (r.error) console.log(`  网络错误: ${r.error}`)
+    console.log(`  HTTP ${r.status} ${r.contentType} ${r.ms}ms${r.error ? ' ERR=' + r.error : ''}`)
+    if (r.safeCodeChallenge) console.log(`  X-Trim-Safe-Code-Challenge: ${r.safeCodeChallenge}`)
     if (r.location) console.log(`  Location: ${r.location}`)
     if (r.acceptRanges) console.log(`  Accept-Ranges: ${r.acceptRanges}`)
     if (r.contentRange) console.log(`  Content-Range: ${r.contentRange}`)
-    if (r.bytes !== undefined) console.log(`  字节数: ${r.bytes}  magic: ${r.magic}`)
     if (r.setCookieCount) console.log(`  Set-Cookie: ${r.setCookieCount} 条`)
+    if (r.bytes !== undefined) console.log(`  字节数: ${r.bytes}${r.magic ? ' magic=' + r.magic : ''}`)
     if (r.shape) console.log(`  形状: ${r.shape}`)
-    if (r.nonJsonHead) console.log(`  非 JSON 开头: ${r.nonJsonHead}`)
+    if (r.textHead) console.log(`  非JSON开头: ${r.textHead}`)
     console.log('')
   }
   console.log('================ 摘要结束 ================\n')
 }
 
-main().catch((err) => {
-  console.error('\n探针异常：', err)
+main().catch((e) => {
+  console.error('\n探针异常：', e)
   process.exit(1)
 })
