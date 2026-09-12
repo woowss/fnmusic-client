@@ -220,7 +220,7 @@ export interface AuthStatus {
 
 /** 登录所需表单，渲染进程 → 主进程 */
 export interface LoginInput {
-  origin: string       // 例 https://192.168.0.106:11026
+  origin: string       // 例 https://192.168.1.10:5666
   accessCode: string
   username: string
   password: string
@@ -2745,7 +2745,7 @@ import { useAuthStore } from '../stores/authStore'
 
 export function LoginView() {
   const { status, loading, error, login, clearError } = useAuthStore()
-  const [origin, setOrigin] = useState('https://192.168.0.106:11026')
+  const [origin, setOrigin] = useState('')
   const [accessCode, setAccessCode] = useState('')
   const [username, setUsername] = useState(status.savedUsername ?? '')
   const [password, setPassword] = useState('')
@@ -2767,7 +2767,7 @@ export function LoginView() {
           <input
             value={origin}
             onChange={(e) => { setOrigin(e.target.value); clearError() }}
-            placeholder="https://192.168.0.106:11026"
+            placeholder="https://192.168.1.10:5666"
             autoComplete="off"
           />
         </label>

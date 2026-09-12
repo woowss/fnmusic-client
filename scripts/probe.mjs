@@ -217,16 +217,15 @@ async function main() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
   console.log('\n=== 飞牛音乐 API 契约验证探针 v2 ===\n')
 
-  const origin = (await rl.question('站点源 [https://192.168.0.106:11026]: ')).trim()
-    || 'https://192.168.0.106:11026'
+  const origin = (await rl.question('站点源（例 https://192.168.1.10:5666）: ')).trim()
   const prefix = (await rl.question('音乐应用前缀 [/music]: ')).trim() || '/music'
   const accessCode = (await rl.question('访问码（安全码）: ')).trim()
   const username = (await rl.question('飞牛音乐 用户名: ')).trim()
   rl.close()
   const password = await promptHidden('飞牛音乐 密码（输入时不显示）: ')
 
-  if (!accessCode || !username || !password) {
-    console.error('\n访问码 / 用户名 / 密码 均为必填。')
+  if (!origin || !accessCode || !username || !password) {
+    console.error('\n站点源 / 访问码 / 用户名 / 密码 均为必填。')
     process.exit(1)
   }
 
