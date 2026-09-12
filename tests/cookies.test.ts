@@ -91,7 +91,10 @@ describe('CookieJar', () => {
     // 本用例要求该分支【立刻可见】。
     const jar = new CookieJar()
     const fake = { headers: {} } as unknown as Response
-    expect(() => jar.setFromResponse(fake)).toThrowError(/getSetCookie/)
+    // 匹配守卫自己的文案而非 /getSetCookie/：后者会被
+    // "headers.getSetCookie is not a function" 这类 TypeError 意外满足，
+    // 那样即使删掉显式守卫，本用例依然绿。
+    expect(() => jar.setFromResponse(fake)).toThrowError(/无法可靠读取 cookie/)
     // 抛错路径不应有任何副作用：jar 保持为空，而不是被写入半截数据。
     expect(jar.header()).toBe('')
   })
