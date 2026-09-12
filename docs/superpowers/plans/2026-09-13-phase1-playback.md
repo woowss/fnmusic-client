@@ -24,7 +24,12 @@
 - **测试固件中禁止出现真实凭据**（访问码、密码、真实用户名、真实 NAS 地址）。
   一律用 `test-access-code` / `testuser` / `https://nas.example` 之类的占位值。
   真实凭据一旦进入 git 历史便无法撤回。
+- **在 Bash 工具中启动 Electron 必须加 `env -u ELECTRON_RUN_AS_NODE`**。
+  harness 注入了 `ELECTRON_RUN_AS_NODE=1`，会让 electron.exe 退化成普通 Node 运行，
+  `import { app } from 'electron'` 会以 `cjsPreparseModuleExports` 报错——看起来像版本缺陷，实际不是。
+  用户自己的终端没有这个变量，不受影响。
 - 提交信息用中文，格式 `type(scope): 描述`。
+- 直接 `git commit`，不要传 `-c user.name=` / `-c user.email=`（本机全局配置已有正确身份）。
 
 ---
 
@@ -390,18 +395,34 @@ import { resolve } from 'node:path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 
+// 三个构建目标都要注册 @shared 别名。
+// 只在 renderer 注册是不够的：preload 会 `import { IPC } from '@shared/ipc'`，
+// 那是值导入（不是 import type，不会被擦除），缺别名会解析失败。
+const sharedAlias = { '@shared': resolve(__dirname, 'src/shared') }
+
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
+    resolve: { alias: sharedAlias },
     build: { rollupOptions: { input: { index: resolve(__dirname, 'src/main/index.ts') } } },
   },
   preload: {
     plugins: [externalizeDepsPlugin()],
-    build: { rollupOptions: { input: { index: resolve(__dirname, 'src/preload/index.ts') } } },
+    resolve: { alias: sharedAlias },
+    build: {
+      rollupOptions: {
+        input: { index: resolve(__dirname, 'src/preload/index.ts') },
+        // 强制输出 CommonJS。
+        // sandbox: true 的渲染进程不支持 ESM preload，而 package.json 的
+        // "type": "module" 会让 electron-vite 默认产出 .mjs——两者不能共存。
+        // 我们的 preload 只用 contextBridge / ipcRenderer，不需要 ESM。
+        output: { format: 'cjs', entryFileNames: 'index.cjs' },
+      },
+    },
   },
   renderer: {
     root: resolve(__dirname, 'src/renderer'),
-    resolve: { alias: { '@shared': resolve(__dirname, 'src/shared') } },
+    resolve: { alias: sharedAlias },
     plugins: [react()],
   },
 })
@@ -501,13 +522,16 @@ function createWindow(): BrowserWindow {
     show: false,
     backgroundColor: '#0f0f0f',
     webPreferences: {
-      // 必须是 .mjs：package.json 里 "type": "module" 会让 electron-vite
-      // 把 preload 输出成 index.mjs。写成 .js 路径解析不到，
-      // 窗口能开但 window.fnmusic 是 undefined，所有 IPC 调用全挂。
-      preload: join(__dirname, '../preload/index.mjs'),
+      // 必须与 electron.vite.config.ts 的 preload 输出格式配套：
+      // sandbox: true 的渲染进程不支持 ESM preload，因此 preload 构建为
+      // CommonJS 的 index.cjs。写成 .mjs 或 .js 都会路径/格式不匹配，
+      // 表现是窗口能开但 window.fnmusic 是 undefined，所有 IPC 静默失效。
+      preload: join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // 开着沙箱。我们的 preload 只用 contextBridge / ipcRenderer，
+      // 不需要 Node 权限，没有理由放宽。
+      sandbox: true,
     },
   })
 
@@ -611,7 +635,7 @@ ls out/preload/                     # 实际产物名
 grep -o "preload/index\.[a-z]*" out/main/index.js   # main 里引用的名字
 ```
 
-Expected: 两者都应为 `index.mjs`。不一致的话窗口能打开但 `window.fnmusic` 是 undefined，
+Expected: 两者都应为 `index.cjs`。不一致的话窗口能打开但 `window.fnmusic` 是 undefined，
 后续所有 IPC 调用都会静默失败——这类错误在 UI 上和「功能没写」长得一模一样，极难排查。
 
 - [ ] **Step 11: 验证启动**
@@ -2605,13 +2629,16 @@ function createWindow(): BrowserWindow {
     show: false,
     backgroundColor: '#0f0f0f',
     webPreferences: {
-      // 必须是 .mjs：package.json 里 "type": "module" 会让 electron-vite
-      // 把 preload 输出成 index.mjs。写成 .js 路径解析不到，
-      // 窗口能开但 window.fnmusic 是 undefined，所有 IPC 调用全挂。
-      preload: join(__dirname, '../preload/index.mjs'),
+      // 必须与 electron.vite.config.ts 的 preload 输出格式配套：
+      // sandbox: true 的渲染进程不支持 ESM preload，因此 preload 构建为
+      // CommonJS 的 index.cjs。写成 .mjs 或 .js 都会路径/格式不匹配，
+      // 表现是窗口能开但 window.fnmusic 是 undefined，所有 IPC 静默失效。
+      preload: join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // 开着沙箱。我们的 preload 只用 contextBridge / ipcRenderer，
+      // 不需要 Node 权限，没有理由放宽。
+      sandbox: true,
     },
   })
 
