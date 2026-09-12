@@ -289,8 +289,11 @@ async function main() {
 
   results.apiBaseCandidates = {}
   let apiBase = null
+  // 注意：/health 在飞牛音乐上【不存在】，会落到 SPA 兜底页，不能做探测锚点。
+  // 改用确定存在的 /track/list —— 未登录时会返回 {"code":99999,"msg":"INVALID TOKEN"}，
+  // 只要能拿到含 code 的 JSON，就证明该基址命中了真实后端。
   for (const c of candidates) {
-    const r = await step(`3.${c}`, () => client.req('GET', `${c}/health`))
+    const r = await step(`3.${c}`, () => client.req('GET', `${c}/track/list?page=1&size=1`))
     results.apiBaseCandidates[c] = {
       status: r.status,
       contentType: r.contentType,
@@ -345,11 +348,19 @@ async function main() {
 
   // --- 5. 端点探测 ---
   console.log('\n--- 5. 端点探测 ---')
+  // 端点取自官方前端的路由表（82 条映射的权威子集），非逆向猜测。
+  // 注意 /health 不存在，不要加回来。
   const probes = [
+    ['sys.config', 'GET', '/sys/config'],
+    ['settings.server', 'GET', '/settings/server'],
+    ['settings.user', 'GET', '/settings/user'],
+    ['initialization.state', 'GET', '/initialization/state'],
     ['user.me', 'GET', '/user/me'],
+    ['user.list', 'GET', '/user/list'],
     ['track.list', 'GET', '/track/list?page=1&size=3'],
     ['album.list', 'GET', '/album/list?page=1&size=3'],
     ['artist.list', 'GET', '/artist/list?page=1&size=3'],
+    ['artist.listAll', 'GET', '/artist/list-all'],
     ['genre.list', 'GET', '/genre/list'],
     ['playlist.list', 'GET', '/playlist/list?page=1&size=3'],
     ['favorite.list', 'GET', '/favorite-track/list?page=1&size=3'],

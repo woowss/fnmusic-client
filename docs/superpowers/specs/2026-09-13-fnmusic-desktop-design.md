@@ -103,23 +103,41 @@ function encodeBase64(value) {
 
 ---
 
-## 3. 待验证假设（Phase 0 目标）
+## 3. Phase 0 验证结果
 
-整套接口来自社区逆向，**在用户实例上尚未证实**。Phase 0 必须逐条验证：
+### 3.1 已证实（对真实实例实测）
 
-| # | 假设 | 风险 |
+| # | 假设 | 结论 | 证据 |
+|---|---|---|---|
+| A1 | API 基址 | **✅ 成立** | `GET /music/api/v1/track/list` → `401 JSON {"code":99999,"msg":"INVALID TOKEN"}` |
+| A2 | 访问码机制 | **✅ 成立，且为 Cookie** | `GET /access_code_verify` → `204`，`Set-Cookie: os-access-code` |
+| A5 | 鉴权失败形态 | **✅ 成立，但状态码是 401** | HTTP `401`（非调研所说的 200）+ `code: 99999` + `msg: "INVALID TOKEN"` |
+| — | 响应信封 | **✅ 确认** | `{code, msg, data}`，`data` 可为 `null` |
+| — | `/health` 端点 | **❌ 不存在** | 该路径落 SPA 兜底页；调研中的此条为误传 |
+
+### 3.2 路由结构（实测）
+
+`https://192.168.0.106:11026` 下只有两类路径被真实路由，其余全部落到音乐 App 的 SPA 兜底页（9126 字节）：
+
+- `/music/api/v1/*` → 音乐后端（返回 JSON）
+- `/music/static/*` → 前端静态资源
+- 根路径 `/access_code_verify` → 访问码网关（**不在** `/music` 前缀下）
+
+> **踩坑记录**：`/health` 不存在，用它做基址探测锚点会导致定位失败（v1/v2 探针都栽在这里）。
+> 正确的锚点是 `/track/list` —— 未登录时返回 `code 99999`，能拿到 JSON 即证明命中了后端。
+
+### 3.3 尚待实测（需要登录态）
+
+| # | 待验证 | 影响 |
 |---|---|---|
-| A1 | API 基址为 `https://192.168.0.106:11026/music/api/v1` | 自定义端口下可能不同 |
-| A2 | `GET /access_code_verify` 携 `x-access-code`+`x-access-source: app` 通过后，后续请求可直接放行（会话 cookie 或逐请求带头） | 机制不明，两种都可能 |
-| A3 | `POST /user/password-login` 接受 `{username, password: sha256hex, deviceId: 32hex}` | 字段名可能不同 |
-| A4 | 登录响应中 token 字段名为 `userToken` | 字段名不确定 |
-| A5 | 后续请求鉴权为 `Cookie: music-token=<token>` | 可能是 header |
-| A6 | 各列表端点响应结构与字段名（`guid`/`title`/`durationMs`/`artists` 等） | 字段名来自第三方实现 |
-| A7 | `GET /track/stream?guid=` 支持 Range 请求 | 拖进度条依赖此项 |
-| A8 | `GET /lyric/list?trackGUID=` 返回 `data.list` / `data.preferred` | 歌词功能依赖此项 |
-| A9 | 封面 `GET /static/cover/{type}?...` 的实际参数与返回 | 不确定 |
+| B1 | `POST /user/password-login` 的请求/响应字段名，token 字段名叫什么 | 登录实现 |
+| B2 | 各列表端点的真实字段名（`guid`/`title`/`durationMs`/`artists`…） | 数据模型 |
+| B3 | `GET /track/stream?guid=` **是否支持 Range**（`Accept-Ranges` / `206`） | 拖进度条能力 |
+| B4 | `GET /lyric/list` 返回结构（是否含逐字） | 歌词功能上限 |
+| B5 | `GET /static/cover` 的参数与返回格式 | 封面显示 |
+| B6 | `POST /track/transcode` 的返回（HLS 地址） | 音质/转码 |
 
-**Phase 0 产物**：`docs/api-contract.md`，记录每个端点的真实请求与响应样本（凭据脱敏）。
+**Phase 0 剩余产物**：`docs/api-contract.md`，记录上述 B1–B6 的真实请求与响应样本（凭据脱敏）。
 
 ---
 
@@ -179,60 +197,111 @@ function encodeBase64(value) {
 两段式，缺一不可：
 
 ```
-1. 访问码
-   GET /access_code_verify
+1. 访问码（根路径，不在 /music 下）
+   GET https://<host>/access_code_verify
    headers: x-access-code: base64(UTF-8(code))
             x-access-source: app
-   → 2xx 通过 / 401|403|429 码错
+   → 204 成功，Set-Cookie: os-access-code
+   → 401 | 403 | 429  访问码错误
+   实测：成功后凭 os-access-code cookie 放行，无需逐请求再带 header
 
 2. 登录
-   POST /music/api/v1/user/password-login
+   POST {base}/user/password-login
    body: { username, password: sha256hex(明文), deviceId: 32位hex }
-   → data.userToken   （错误码 120001 = 账号或密码错误）
+   → 待实测字段名（见 §3.3 B1）
    deviceId 首次生成后持久化，后续复用
 
 3. 后续请求
    Cookie: music-token=<token>
 ```
 
+> 实测补充：`GET /access_code_verify` 成功时返回 `204 No Content`（空 body），
+> 且响应头仍带 `X-Trim-Safe-Code-Challenge: 1`，**不能拿这个头判断是否通过，要看状态码**。
+
 **失效判定与恢复**：满足任一即为失效 —— HTTP `401`、body `code === 401`、body `msg` 含
 `INVALID TOKEN`（大小写不敏感）。失效时静默重新登录一次；再失败则回到登录界面。
 
 ---
 
-## 6. 端点清单（待 Phase 0 验证）
+## 6. 端点清单（权威）
+
+**来源**：官方前端 bundle `.../music/static/assets/bdf49c3c...js` 内自带的客户端路由表，
+共 82 条 `{method, path}` 映射。**这是官方实现本身，不是逆向推测**，优先级高于任何第三方项目。
 
 基址 `{base}` = `https://192.168.0.106:11026/music/api/v1`
 
-**账号**：`POST /user/password-login`、`POST /user/auth-login`、`GET /user/me`、`POST /user/logout`
+### 6.1 账号与初始化
 
-**曲库**：`GET /track/list`、`GET /track/detail`、`GET /track/metadata`（读/写）、
-`GET /track/album-detail/list`、`GET /track/artist-detail/list`、`GET /track/genre-detail/list`、
-`GET /track/playlist-detail/list`
+| 方法 | 路径 |
+|---|---|
+| POST | `/user/password-login` |
+| POST | `/user/auth-login` |
+| POST | `/user/logout` |
+| GET | `/user/me` |
+| GET | `/user/list`、`/user/exists` |
+| POST | `/user/create`、`/user/edit`、`/user/delete`、`/user/unbanned`、`/user/passwd-change` |
+| GET | `/initialization/state` |
+| POST | `/initialization/prepare`、`/initialization/confirm` |
 
-**专辑 / 歌手 / 风格**：`GET /album/list`、`GET /album/list-all`、`GET /album/detail`、
-`GET /artist/list`、`GET /artist/list-all`、`GET /artist/detail`、`POST /artist/create`、
-`GET /genre/list`、`GET /genre/detail`、`POST /genre/create`
+### 6.2 曲库
 
-**歌单**：`GET /playlist/list`、`GET /playlist/detail`、`GET /playlist/batch-detail`、
-`POST /playlist/create|edit|delete|add-track|remove-track|purge-track`、`GET /playlist/purge-track-count`
+| 方法 | 路径 |
+|---|---|
+| GET | `/track/list` |
+| GET | `/track/metadata` / POST `/track/metadata`（读 / 写） |
+| GET | `/track/album-detail/list`、`/track/artist-detail/list`、`/track/genre-detail/list`、`/track/playlist-detail/list` |
+| GET | `/album/list`、`/album/detail`、`/album/artist-detail/list` |
+| GET | `/artist/list`、`/artist/list-all`、`/artist/detail` / POST `/artist/create` |
+| GET | `/genre/list`、`/genre/detail` / POST `/genre/create` |
 
-**收藏 / 历史**：`GET /favorite-track/list`、`POST /favorite-track/create|delete`、
-`GET /play-history/list`、`POST /play-history/delete`
+### 6.3 歌单 / 收藏 / 历史
 
-**搜索**：`GET /search/track|album|artist|playlist|suggest`、`POST /search/index/rebuild`
+| 方法 | 路径 |
+|---|---|
+| GET | `/playlist/list`、`/playlist/detail`、`/playlist/batch-detail`、`/playlist/purge-track-count` |
+| POST | `/playlist/create`、`/playlist/edit`、`/playlist/delete`、`/playlist/add-track`、`/playlist/remove-track`、`/playlist/purge-track` |
+| GET | `/favorite-track/list`、`/favorite-track/purge-track-count` |
+| POST | `/favorite-track/create`、`/favorite-track/delete`、`/favorite-track/purge-track` |
+| GET | `/play-history/list` / POST `/play-history/delete` |
 
-**播放**：`GET /track/stream?guid=`、`GET /track/hls/{guid}/{filename}`、
-`POST /track/transcode`、`POST /track/transcode/heartbeat`、`POST /track/transcode/quit`、
-`GET /track/roam-start|roam-next|roam-previous`
+### 6.4 播放
 
-**歌词 / 封面**：`GET /lyric/list?trackGUID=`、`GET /static/cover/{track|album|artist|playlist}`、
-`POST /static/cover/track`
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/track/stream` | 音频流 |
+| GET | `/track/hls/:guid/preset.m3u8` | HLS 播放列表 |
+| POST | `/track/transcode`、`/track/transcode/heartbeat`、`/track/transcode/quit` | 转码会话 |
+| GET | `/track/roam-start`、`/track/roam-next`、`/track/roam-previous` | 漫游播放 |
 
-**库管理**：`GET /shared-library/list|detail`、`POST /shared-library/create|edit|delete|scan|scan-all`、
-`GET /app-center/authed-dir/list|sub/list`、`GET /task/list`、`POST /task/cancel|delete|retry`
+### 6.5 歌词 / 封面 / 搜索
 
-**其他**：`GET /health`、`POST /event/report`
+| 方法 | 路径 |
+|---|---|
+| GET | `/lyric/list` |
+| GET | `/static/cover` / POST `/static/cover/track`、`/static/cover/playlist` |
+| GET | `/search/track`、`/search/album`、`/search/artist`、`/search/playlist`、`/search/suggest` |
+| POST | `/search/index/rebuild` |
+
+### 6.6 库管理 / 系统
+
+| 方法 | 路径 |
+|---|---|
+| GET | `/shared-library/list`、`/shared-library/detail` |
+| POST | `/shared-library/create`、`/shared-library/edit`、`/shared-library/delete`、`/shared-library/scan`、`/shared-library/scan-all` |
+| GET | `/app-center/authed-dir/list`、`/app-center/authed-dir/sub/list` |
+| GET | `/sys/config` |
+| GET | `/settings/server` / POST `/settings/server`；GET `/settings/user` / POST `/settings/user` |
+| GET | `/task/list` / POST `/task/cancel`、`/task/delete`、`/task/retry` |
+| POST | `/event/report` |
+
+### 6.7 调研中不存在的端点（勿使用）
+
+第三方逆向资料中流传但官方前端路由表里**没有**的路径：
+
+- `GET /health` —— 实测落到 SPA 兜底页
+- `GET /track/detail` —— 不存在，曲目详情用 `/track/metadata`
+- `GET /album/list-all` —— 不存在（只有 `/artist/list-all`）
+- `POST /user/password-login` 之外的登录变体，以 6.1 为准
 
 ---
 
@@ -277,8 +346,14 @@ function encodeBase64(value) {
 
 ## 10. 未决问题
 
-1. `/music/api/v1` 在自定义端口 11026 下是否成立（A1）
-2. 访问码通过后是会话 cookie 还是需逐请求带头（A2）——决定客户端实现方式
-3. `track/stream` 是否支持 Range（A7）——决定是否需要自建缓存层
-4. 登录响应 token 字段名（A4）
-5. 服务端返回的列表字段是否与第三方实现完全一致（A6）
+**已在 Phase 0 解决**：API 基址、访问码机制（cookie 放行）、鉴权失败形态、响应信封、路由结构、
+权威端点清单（82 条）。
+
+**仍待实测**（需登录态，见 §3.3）：
+
+1. 登录请求/响应的确切字段名，token 字段叫什么（B1）——阻塞登录实现
+2. 各列表端点的真实字段名（B2）——阻塞数据模型与 UI
+3. `track/stream` 是否支持 Range（B3）——决定拖进度条是否需要自建缓存层
+4. `lyric/list` 是否返回逐字歌词（B4）——决定歌词功能上限（Phase 2 的核心卖点）
+5. `static/cover` 的参数与返回（B5）
+6. `track/transcode` 的返回形式（B6）
