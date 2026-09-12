@@ -338,7 +338,7 @@ export function clearCredentials(): void
 ### Task 1: 项目脚手架与可运行的空窗口
 
 **Files:**
-- Create: `package.json`, `electron.vite.config.ts`, `tsconfig.json`, `tsconfig.node.json`, `tsconfig.web.json`, `vitest.config.ts`, `.gitignore`(修改)
+- Create: `package.json`, `electron.vite.config.ts`, `tsconfig.json`, `tsconfig.node.json`, `tsconfig.web.json`, `vitest.config.ts`, `pnpm-workspace.yaml`, `.gitignore`(修改)
 - Create: `src/main/index.ts`, `src/preload/index.ts`, `src/renderer/index.html`, `src/renderer/src/main.tsx`, `src/renderer/src/App.tsx`
 
 **Interfaces:**
@@ -353,6 +353,7 @@ export function clearCredentials(): void
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@11.22.0",
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
@@ -381,10 +382,22 @@ export function clearCredentials(): void
 }
 ```
 
-- [ ] **Step 2: 安装依赖**
+- [ ] **Step 2: 批准构建脚本并安装依赖**
+
+pnpm 10+ 默认拦截依赖的 postinstall 脚本，而 electron 正是靠 postinstall 下载它的二进制。
+先创建 `pnpm-workspace.yaml`：
+
+```yaml
+allowBuilds:
+  electron: true
+  esbuild: true
+```
+
+> 注意键名是 `allowBuilds`。老的 `onlyBuiltDependencies` 在 pnpm 11 已被移除且会被**静默忽略**，
+> 用错键名不会报错，但 electron 二进制不会下载，直到很后面才以「模块找不到」的形式炸出来。
 
 Run: `pnpm install`
-Expected: 成功，生成 `pnpm-lock.yaml` 与 `node_modules/`
+Expected: 成功，生成 `pnpm-lock.yaml` 与 `node_modules/`，且 `node_modules/electron/dist/electron.exe` 存在
 
 - [ ] **Step 3: 写 electron-vite 配置**
 
