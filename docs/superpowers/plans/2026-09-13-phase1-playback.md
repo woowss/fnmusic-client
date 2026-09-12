@@ -1028,6 +1028,13 @@ describe('CookieJar', () => {
     jar.set('music-token', 'new')
     expect(jar.get('music-token')).toBe('new')
   })
+
+  it('运行时缺少 getSetCookie() 时抛错，而非静默丢弃全部 cookie', () => {
+    const jar = new CookieJar()
+    // 构造一个没有 getSetCookie 的 Response 形状
+    const fake = { headers: {} } as unknown as Response
+    expect(() => jar.setFromResponse(fake)).toThrowError(/getSetCookie/)
+  })
 })
 ```
 
@@ -1071,12 +1078,22 @@ export class CookieJar {
     return [...this.jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
   }
 
-  /** 吸收响应里的 set-cookie */
+  /**
+   * 吸收响应里的 set-cookie。
+   *
+   * 服务端【同时】依赖 os-access-code 与 music-token 两个 cookie，
+   * 若在缺少 getSetCookie() 的运行时静默退化成空数组，两个 cookie 全都不会被存下，
+   * 故障会推迟到很久之后、以「原因不明的 401 / INVALID TOKEN」的形式出现，
+   * 距离真正的原因极远。因此这里【直接抛错】而不是降级。
+   * 目标运行时不会触发（Node 18.14+ 具备该方法；Electron 33 内置 Node 20.18），
+   * 但真触发时必须立刻可见。
+   */
   setFromResponse(res: Response): void {
-    const raw: string[] = typeof (res.headers as { getSetCookie?: () => string[] }).getSetCookie === 'function'
-      ? (res.headers as unknown as { getSetCookie(): string[] }).getSetCookie()
-      : []
-    for (const c of raw) {
+    const headers = res.headers as { getSetCookie?: () => string[] }
+    if (typeof headers.getSetCookie !== 'function') {
+      throw new Error('当前运行时缺少 Headers.getSetCookie()，无法可靠读取 cookie')
+    }
+    for (const c of headers.getSetCookie()) {
       const pair = c.split(';')[0] ?? ''
       const idx = pair.indexOf('=')
       if (idx > 0) this.jar.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim())
@@ -1088,7 +1105,7 @@ export class CookieJar {
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `pnpm vitest run tests/cookies.test.ts`
-Expected: PASS，5 个用例全绿
+Expected: PASS，10 个用例全绿（既有 14 个信封用例不受影响）
 
 - [ ] **Step 6: 提交**
 
