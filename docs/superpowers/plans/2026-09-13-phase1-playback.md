@@ -501,7 +501,10 @@ function createWindow(): BrowserWindow {
     show: false,
     backgroundColor: '#0f0f0f',
     webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
+      // 必须是 .mjs：package.json 里 "type": "module" 会让 electron-vite
+      // 把 preload 输出成 index.mjs。写成 .js 路径解析不到，
+      // 窗口能开但 window.fnmusic 是 undefined，所有 IPC 调用全挂。
+      preload: join(__dirname, '../preload/index.mjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -598,12 +601,25 @@ dist/
 *.tsbuildinfo
 ```
 
-- [ ] **Step 10: 验证启动**
+- [ ] **Step 10: 验证构建产物路径自洽**
+
+先 `pnpm build`，然后确认 main 里引用的 preload 路径与实际产物**文件名一致**：
+
+```bash
+pnpm build
+ls out/preload/                     # 实际产物名
+grep -o "preload/index\.[a-z]*" out/main/index.js   # main 里引用的名字
+```
+
+Expected: 两者都应为 `index.mjs`。不一致的话窗口能打开但 `window.fnmusic` 是 undefined，
+后续所有 IPC 调用都会静默失败——这类错误在 UI 上和「功能没写」长得一模一样，极难排查。
+
+- [ ] **Step 11: 验证启动**
 
 Run: `pnpm dev`
 Expected: 弹出 Electron 窗口，显示「fnMusic 启动成功」。手动关闭窗口后进程退出。
 
-- [ ] **Step 11: 验证类型检查与测试命令可用**
+- [ ] **Step 12: 验证类型检查与测试命令可用**
 
 Run: `pnpm typecheck`
 Expected: 无错误退出（退出码 0）
@@ -611,7 +627,7 @@ Expected: 无错误退出（退出码 0）
 Run: `pnpm test`
 Expected: 无测试文件时报 `No test files found` 并以非 0 退出——**这是预期的**，Task 2 会补测试。
 
-- [ ] **Step 12: 提交**
+- [ ] **Step 13: 提交**
 
 ```bash
 git add -A
@@ -2589,7 +2605,10 @@ function createWindow(): BrowserWindow {
     show: false,
     backgroundColor: '#0f0f0f',
     webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
+      // 必须是 .mjs：package.json 里 "type": "module" 会让 electron-vite
+      // 把 preload 输出成 index.mjs。写成 .js 路径解析不到，
+      // 窗口能开但 window.fnmusic 是 undefined，所有 IPC 调用全挂。
+      preload: join(__dirname, '../preload/index.mjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
