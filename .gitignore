@@ -4,3 +4,5 @@ out/
 .env
 *.local
 probe-output/
+implementation/
+.superpowers/
