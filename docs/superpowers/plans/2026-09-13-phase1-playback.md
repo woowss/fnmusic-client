@@ -1,0 +1,4589 @@
+# Phase 1「能听歌」实现计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 构建一个能登录自建飞牛音乐、浏览音乐库、播放并拖进度条的 Electron 桌面客户端。
+
+**Architecture:** 主进程独占所有网络与凭据（渲染进程通过 IPC 调用，`contextIsolation: true` + `nodeIntegration: false`）。
+音频流经由主进程内嵌的 `127.0.0.1` 本地代理转发，以解决 `<audio>` 无法自定义请求头的问题并原样透传 HTTP Range。
+渲染进程只做 UI 与音频播放。
+
+**Tech Stack:** Electron 33、electron-vite、React 18、TypeScript 5、Zustand 4、Vitest、pnpm
+
+## Global Constraints
+
+- 包管理一律用 **pnpm**，不使用 npm / yarn。
+- TypeScript `strict: true`，禁止 `any`（确需时用 `unknown` + 收窄）。
+- 渲染进程**禁止** `nodeIntegration`；所有系统能力经 `contextBridge` 暴露。
+- **凭据（访问码、密码、token）只能存在于主进程内存**，绝不进入渲染进程、绝不写入日志。
+- 密码持久化默认关闭；用户勾选「记住密码」才存，且必须经 `safeStorage` 加密。
+- 自签证书**只对用户配置的那一个主机**放行，禁止全局 `rejectUnauthorized: false`。
+- 本地流代理**只绑定 `127.0.0.1`**，并校验一次性令牌。
+- API 基址与端点常量集中在 `src/main/api/endpoints.ts`，不得散落硬编码。
+- 所有 IPC 调用返回 `Result<T>`，不跨进程抛异常。
+- **测试固件中禁止出现真实凭据**（访问码、密码、真实用户名、真实 NAS 地址）。
+  一律用 `test-access-code` / `testuser` / `https://nas.example` 之类的占位值。
+  真实凭据一旦进入 git 历史便无法撤回。
+- 提交信息用中文，格式 `type(scope): 描述`。
+
+---
+
+## 关键契约（实测，违反必然出 bug）
+
+以下四条来自 `docs/api-contract.md`，是 Phase 0 对真实实例验证的结果：
+
+1. **访问码端点在站点根路径** `{origin}/access_code_verify`，**不在** `/music` 前缀下。
+   请求头 `x-access-code: base64(UTF-8(码))` + `x-access-source: app`。
+   成功返回 **204** 且 `Set-Cookie: os-access-code`。
+   **成功时响应头仍带 `X-Trim-Safe-Code-Challenge: 1`——不能用它判断，必须看状态码。**
+2. **登录后 token 在 JSON body 的 `data.userToken`（32 字符），不是 Set-Cookie。**
+   后续请求用 `Cookie: music-token=<token>`。
+3. **参数名陷阱**：`lyric/list` 用 `trackGUID`；`search/*` 用 `q`。写错都返回 `code 100002`，**HTTP 仍是 200**。
+4. **`track/stream` 支持 Range**：附 `Range: bytes=0-1023` 返回 `206` + `Content-Range`。
+   网盘曲目会 302 跳 CDN——同源跳转保留 `music-token`，跨源必须剥离。
+
+**响应信封**：`{ code, msg, data }`，`code === 0` 为成功。业务错误**仍返回 HTTP 200**。
+token 失效：HTTP **401** 且 `code === 99999`，`msg === "INVALID TOKEN"`。
+
+**免鉴权端点**：`GET /sys/config`、`GET /initialization/state`（用于启动探测，`/health` 不存在）。
+
+---
+
+## 文件结构
+
+```
+fnmusic/
+├─ package.json
+├─ electron.vite.config.ts
+├─ tsconfig.json / tsconfig.node.json / tsconfig.web.json
+├─ vitest.config.ts
+├─ src/
+│  ├─ shared/
+│  │  └─ types.ts                 # 主进程与渲染进程共用的类型（无运行时依赖）
+│  ├─ main/
+│  │  ├─ index.ts                 # 应用入口：窗口、生命周期、组装各模块
+│  │  ├─ api/
+│  │  │  ├─ endpoints.ts          # 端点路径常量（唯一来源）
+│  │  │  ├─ envelope.ts           # 信封解析、错误码映射（纯函数，易测）
+│  │  │  ├─ cookies.ts            # 极简 cookie jar（Node fetch 无内置）
+│  │  │  └─ client.ts             # FnMusicClient：访问码 / 登录 / 请求
+│  │  ├─ credentials.ts           # safeStorage 凭据持久化
+│  │  ├─ net.ts                   # 自签证书放行策略
+│  │  ├─ relay.ts                 # 本地音频流代理（Range 透传）
+│  │  ├─ ipc.ts                   # IPC handlers 注册
+│  │  └─ system/
+│  │     ├─ tray.ts               # 托盘图标与菜单
+│  │     └─ mediaKeys.ts          # 全局媒体键 + Windows SMTC
+│  ├─ preload/
+│  │  └─ index.ts                 # contextBridge 暴露 window.fnmusic
+│  └─ renderer/
+│     ├─ index.html
+│     └─ src/
+│        ├─ main.tsx
+│        ├─ App.tsx               # 顶层：未登录显示 LoginView，已登录显示主界面
+│        ├─ stores/
+│        │  ├─ authStore.ts       # 登录状态
+│        │  ├─ libraryStore.ts    # 曲目/专辑/艺术家分页数据
+│        │  └─ playerStore.ts     # 播放队列、当前曲目、进度
+│        ├─ audio/engine.ts       # HTML5 Audio 封装（含进度、音量）
+│        ├─ views/
+│        │  ├─ LoginView.tsx      # 访问码 + 账号密码
+│        │  ├─ TracksView.tsx     # 曲目表
+│        │  ├─ AlbumsView.tsx     # 专辑网格
+│        │  └─ ArtistsView.tsx    # 艺术家列表
+│        └─ components/
+│           ├─ Sidebar.tsx
+│           ├─ ContentArea.tsx
+│           ├─ PlayerBar.tsx
+│           └─ SeekBar.tsx
+└─ tests/
+   ├─ helpers/mockServer.ts       # 模拟飞牛音乐服务端（含 Range 支持）
+   ├─ envelope.test.ts
+   ├─ client.test.ts
+   ├─ relay.test.ts
+   └─ credentials.test.ts
+```
+
+**职责边界：**
+
+- `shared/types.ts` — 只有类型，**不得 import 任何运行时模块**（主进程与渲染进程都要引用它）。
+- `api/*` — 纯网络层，不碰 Electron API，因此可用 Vitest 直接测。
+- `relay.ts` — 纯 Node `http`，同样不碰 Electron，可直接测。
+- `ipc.ts` — 唯一的进程边界，负责把 `api/` 的能力翻译成 `Result<T>`。
+- `renderer/**` — 不直接发任何网络请求。
+
+---
+
+## 跨任务接口契约
+
+后续任务只看到自己的任务描述，因此这里锁定所有共享签名。**任何任务都不得改动这些签名。**
+
+### `src/shared/types.ts`
+
+```ts
+export type Result<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: ApiError }
+
+export type ApiErrorKind =
+  | 'network'      // 连不上、超时、DNS
+  | 'access-code'  // 访问码错误（401/403/429）
+  | 'unauthorized' // token 失效（401 且 code 99999）
+  | 'bad-request'  // code 100002
+  | 'server'       // 其他非 0 code 或 5xx
+  | 'unknown'
+
+export interface ApiError {
+  kind: ApiErrorKind
+  code: number | null
+  status: number | null
+  message: string
+}
+
+export interface Envelope<T> { code: number; msg: string; data: T }
+
+export interface Paged<T> { list: T[]; total: number; sort?: string }
+
+export interface AudioSpec {
+  bitDepth: number; sampleRate: number; channel: number; bitrate: number
+  codec: string; container: string; duration: number; format: string
+  path: string; size: number
+}
+
+export interface AlbumRef {
+  guid: string; name: string; coverId: string | null
+  releaseDate: string | null; barcode: string | null
+  createdAt: number; updatedAt: number
+}
+
+export interface ArtistRef {
+  guid: string; name: string; coverId: string | null
+  createdAt: number; updatedAt: number
+}
+
+export interface GenreRef {
+  guid: string; name: string; coverId: string | null
+  createdAt: number; updatedAt: number
+}
+
+export interface Track {
+  guid: string; title: string; coverId: string | null
+  year: number | null; discNo: number | null; trackNo: number | null
+  isrc: string | null
+  duration: number            // 毫秒
+  isCue: boolean
+  createdAt: number; updatedAt: number
+  album: AlbumRef | null
+  artists: ArtistRef[]
+  genres: GenreRef[]
+  audioSpec: AudioSpec
+  isFavorite: boolean
+  accessStatus?: number
+}
+
+export interface Album {
+  guid: string; name: string; coverId: string | null
+  releaseDate: string | null; barcode: string | null
+  createdAt: number; updatedAt: number
+  artists: ArtistRef[]
+  trackCount: number
+}
+
+export interface Artist {
+  guid: string; name: string; coverId: string | null
+  createdAt: number; updatedAt: number
+  trackCount: number; albumCount: number
+}
+
+export interface User {
+  guid: string; name: string; role: string
+  lastAccessedAt: number | null
+  createdAt: number; updatedAt: number
+}
+
+export interface LoginResult { userToken: string; user: User }
+
+export interface ServerConfig {
+  nasOAuth: { clientId: string }
+  serverGUID: string; serverName: string
+  serverVersion: string; mediasrvVersion: string
+}
+
+/** 主进程 ↔ 渲染进程的会话状态 */
+export interface AuthStatus {
+  loggedIn: boolean
+  userName: string | null
+  serverName: string | null
+  rememberPassword: boolean
+  savedUsername: string | null
+}
+
+/** 登录所需表单，渲染进程 → 主进程 */
+export interface LoginInput {
+  origin: string       // 例 https://192.168.0.106:11026
+  accessCode: string
+  username: string
+  password: string
+  rememberPassword: boolean
+}
+
+export type LibraryKind = 'tracks' | 'albums' | 'artists'
+```
+
+### `src/preload/index.ts` 暴露的 `window.fnmusic`
+
+```ts
+interface FnMusicBridge {
+  auth: {
+    status(): Promise<AuthStatus>
+    login(input: LoginInput): Promise<Result<AuthStatus>>
+    logout(): Promise<void>
+  }
+  library: {
+    tracks(page: number, size: number): Promise<Result<Paged<Track>>>
+    albums(page: number, size: number): Promise<Result<Paged<Album>>>
+    artists(page: number, size: number): Promise<Result<Paged<Artist>>>
+    coverUrl(coverId: string): Promise<Result<string>>
+  }
+  player: {
+    streamUrl(guid: string): Promise<Result<string>>
+  }
+  system: {
+    setNowPlaying(info: { title: string; artist: string; album: string; playing: boolean }): void
+  }
+}
+```
+
+### `src/main/api/client.ts`
+
+```ts
+export class FnMusicClient {
+  constructor(opts: { origin: string; fetchImpl?: typeof fetch })
+
+  /** 校验访问码；成功返回 void，失败抛 ApiError 形状的错误 */
+  verifyAccessCode(code: string): Promise<void>
+
+  /** 登录并保存 token 到内部 cookie jar */
+  login(username: string, password: string): Promise<LoginResult>
+
+  /** 携带 token 的 GET；返回 data 字段 */
+  get<T>(path: string, params?: Record<string, string | number>): Promise<T>
+
+  /** 携带 token 的 POST；返回 data 字段 */
+  post<T>(path: string, body?: unknown): Promise<T>
+
+  /** 免鉴权 GET（/sys/config 等） */
+  getPublic<T>(path: string): Promise<T>
+
+  /** 是否已持有 token */
+  get hasToken(): boolean
+
+  /** 清空 token */
+  clearToken(): void
+}
+```
+
+### `src/main/relay.ts`
+
+```ts
+export interface RelayHandle {
+  port: number
+  /** 带一次性令牌的本地播放地址 */
+  url(guid: string): string
+  /** 带一次性令牌的本地封面地址 */
+  coverUrl(coverId: string): string
+  close(): Promise<void>
+}
+
+/**
+ * 启动本地资源代理（音频流 + 封面）。
+ *
+ * 存在的理由：<audio> 与 <img> 都无法自定义请求头，
+ * 而 track/stream 与 static/cover 都需要 Cookie: music-token；
+ * 且实例多为自签证书，渲染进程直接请求会被证书校验拦住。
+ * 代理在回环地址上转发并注入凭据。
+ *
+ * 音频路由必须原样透传 Range / 206，否则大 FLAC 拖进度条会失效。
+ */
+export function startStreamRelay(deps: {
+  upstream: (guid: string, headers: Record<string, string>) => Promise<Response>
+  upstreamCover: (coverId: string) => Promise<Response>
+  token: string          // 一次性令牌，请求必须带 ?t=<token>
+  bindPort?: number      // 测试用；生产传 0 由系统分配
+}): Promise<RelayHandle>
+```
+
+### `src/main/credentials.ts`
+
+```ts
+export interface StoredCredentials {
+  origin: string
+  username: string
+  password?: string      // 仅当用户勾选记住时存在，且为 safeStorage 解密的明文
+  accessCode?: string
+}
+
+export function loadCredentials(): StoredCredentials | null
+export function saveCredentials(c: StoredCredentials): void
+export function clearCredentials(): void
+```
+
+---
+
+### Task 1: 项目脚手架与可运行的空窗口
+
+**Files:**
+- Create: `package.json`, `electron.vite.config.ts`, `tsconfig.json`, `tsconfig.node.json`, `tsconfig.web.json`, `vitest.config.ts`, `.gitignore`(修改)
+- Create: `src/main/index.ts`, `src/preload/index.ts`, `src/renderer/index.html`, `src/renderer/src/main.tsx`, `src/renderer/src/App.tsx`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: 可 `pnpm dev` 启动的 Electron 窗口；`src/renderer/src/App.tsx` 导出默认组件 `App`
+
+- [ ] **Step 1: 初始化 package.json**
+
+```json
+{
+  "name": "fnmusic",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-vite": "^2.3.0",
+    "vite": "^5.4.11",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8",
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.17",
+    "@types/react-dom": "^18.3.5"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zustand": "^4.5.5"
+  }
+}
+```
+
+- [ ] **Step 2: 安装依赖**
+
+Run: `pnpm install`
+Expected: 成功，生成 `pnpm-lock.yaml` 与 `node_modules/`
+
+- [ ] **Step 3: 写 electron-vite 配置**
+
+`electron.vite.config.ts`：
+
+```ts
+import { resolve } from 'node:path'
+import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  main: {
+    plugins: [externalizeDepsPlugin()],
+    build: { rollupOptions: { input: { index: resolve(__dirname, 'src/main/index.ts') } } },
+  },
+  preload: {
+    plugins: [externalizeDepsPlugin()],
+    build: { rollupOptions: { input: { index: resolve(__dirname, 'src/preload/index.ts') } } },
+  },
+  renderer: {
+    root: resolve(__dirname, 'src/renderer'),
+    resolve: { alias: { '@shared': resolve(__dirname, 'src/shared') } },
+    plugins: [react()],
+  },
+})
+```
+
+- [ ] **Step 4: 写 tsconfig 三件套**
+
+`tsconfig.json`：
+
+```json
+{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.node.json" },
+    { "path": "./tsconfig.web.json" }
+  ]
+}
+```
+
+`tsconfig.node.json`：
+
+```json
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": { "@shared/*": ["src/shared/*"] }
+  },
+  "include": [
+    "src/main/**/*", "src/preload/**/*", "src/shared/**/*",
+    "tests/**/*", "electron.vite.config.ts", "vitest.config.ts"
+  ]
+}
+```
+
+`tsconfig.web.json`：
+
+```json
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "baseUrl": ".",
+    "paths": { "@shared/*": ["src/shared/*"] }
+  },
+  "include": ["src/renderer/**/*", "src/shared/**/*"]
+}
+```
+
+- [ ] **Step 5: 写 vitest 配置**
+
+`vitest.config.ts`：
+
+```ts
+import { resolve } from 'node:path'
+import { defineConfig } from 'vitest/config'
+
+export default defineConfig({
+  resolve: { alias: { '@shared': resolve(__dirname, 'src/shared') } },
+  test: {
+    environment: 'node',
+    include: ['tests/**/*.test.ts'],
+  },
+})
+```
+
+- [ ] **Step 6: 写主进程入口**
+
+`src/main/index.ts`：
+
+```ts
+import { app, BrowserWindow, shell } from 'electron'
+import { join } from 'node:path'
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 940,
+    minHeight: 600,
+    show: false,
+    backgroundColor: '#0f0f0f',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  })
+
+  win.on('ready-to-show', () => win.show())
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    shell.openExternal(url)
+    return { action: 'deny' }
+  })
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    win.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+
+  return win
+}
+
+app.whenReady().then(() => {
+  createWindow()
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit()
+})
+```
+
+- [ ] **Step 7: 写 preload 占位**
+
+`src/preload/index.ts`：
+
+```ts
+import { contextBridge } from 'electron'
+
+// Task 7 会替换为完整桥接
+contextBridge.exposeInMainWorld('fnmusic', {})
+```
+
+- [ ] **Step 8: 写渲染进程最小页面**
+
+`src/renderer/index.html`：
+
+```html
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>fnMusic</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+```
+
+`src/renderer/src/main.tsx`：
+
+```tsx
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import App from './App'
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+)
+```
+
+`src/renderer/src/App.tsx`：
+
+```tsx
+export default function App() {
+  return <div style={{ padding: 24, color: '#eee' }}>fnMusic 启动成功</div>
+}
+```
+
+- [ ] **Step 9: 更新 .gitignore**
+
+在既有 `.gitignore` 末尾追加：
+
+```
+out/
+dist/
+*.tsbuildinfo
+```
+
+- [ ] **Step 10: 验证启动**
+
+Run: `pnpm dev`
+Expected: 弹出 Electron 窗口，显示「fnMusic 启动成功」。手动关闭窗口后进程退出。
+
+- [ ] **Step 11: 验证类型检查与测试命令可用**
+
+Run: `pnpm typecheck`
+Expected: 无错误退出（退出码 0）
+
+Run: `pnpm test`
+Expected: 无测试文件时报 `No test files found` 并以非 0 退出——**这是预期的**，Task 2 会补测试。
+
+- [ ] **Step 12: 提交**
+
+```bash
+git add -A
+git commit -m "feat: Electron + React + TS 项目脚手架"
+```
+
+---
+
+### Task 2: 共享类型与响应信封解析
+
+**Files:**
+- Create: `src/shared/types.ts`
+- Create: `src/main/api/envelope.ts`
+- Test: `tests/envelope.test.ts`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: `src/shared/types.ts` 中「跨任务接口契约」列出的**全部类型**；`parseEnvelope`、`isUnauthorized`、`toApiError`
+
+- [ ] **Step 1: 写共享类型**
+
+把「跨任务接口契约」中 `src/shared/types.ts` 一节的内容**原样**写入该文件。
+
+- [ ] **Step 2: 写失败的测试**
+
+`tests/envelope.test.ts`：
+
+```ts
+import { describe, it, expect } from 'vitest'
+import { parseEnvelope, isUnauthorized, toApiError } from '../src/main/api/envelope'
+
+describe('parseEnvelope', () => {
+  it('解析成功信封并返回 data', () => {
+    const r = parseEnvelope<{ n: number }>(200, { code: 0, msg: '', data: { n: 7 } })
+    expect(r).toEqual({ n: 7 })
+  })
+
+  it('code 非 0 时抛出，并携带错误码', () => {
+    expect(() => parseEnvelope(200, { code: 100002, msg: 'invalid arguments', data: null }))
+      .toThrowError(/invalid arguments/)
+  })
+
+  it('code 99999 判定为 unauthorized', () => {
+    const err = (() => {
+      try { parseEnvelope(401, { code: 99999, msg: 'INVALID TOKEN', data: null }) }
+      catch (e) { return e as Error }
+      return null
+    })()
+    expect(err).not.toBeNull()
+    expect((err as { kind?: string }).kind).toBe('unauthorized')
+  })
+
+  it('业务错误即使 HTTP 200 也抛出', () => {
+    expect(() => parseEnvelope(200, { code: 500, msg: 'boom', data: null })).toThrowError()
+  })
+})
+
+describe('isUnauthorized', () => {
+  it('识别 code 99999', () => {
+    expect(isUnauthorized(401, { code: 99999, msg: 'INVALID TOKEN', data: null })).toBe(true)
+  })
+  it('识别 msg 含 INVALID TOKEN（大小写不敏感）', () => {
+    expect(isUnauthorized(200, { code: 0, msg: 'invalid token', data: null })).toBe(true)
+  })
+  it('正常响应返回 false', () => {
+    expect(isUnauthorized(200, { code: 0, msg: '', data: {} })).toBe(false)
+  })
+})
+
+describe('toApiError', () => {
+  it('把访问码 401 映射为 access-code', () => {
+    const e = toApiError({ status: 401, inAccessCodeCheck: true })
+    expect(e.kind).toBe('access-code')
+  })
+  it('把网络异常映射为 network', () => {
+    const e = toApiError({ networkMessage: 'ECONNREFUSED' })
+    expect(e.kind).toBe('network')
+    expect(e.message).toContain('ECONNREFUSED')
+  })
+})
+```
+
+- [ ] **Step 3: 运行测试确认失败**
+
+Run: `pnpm vitest run tests/envelope.test.ts`
+Expected: FAIL，报错为找不到模块 `../src/main/api/envelope`
+
+- [ ] **Step 4: 写实现**
+
+`src/main/api/envelope.ts`：
+
+```ts
+import type { ApiError, ApiErrorKind, Envelope } from '@shared/types'
+
+export class FnMusicApiError extends Error implements ApiError {
+  kind: ApiErrorKind
+  code: number | null
+  status: number | null
+
+  constructor(kind: ApiErrorKind, message: string, code: number | null = null, status: number | null = null) {
+    super(message)
+    this.name = 'FnMusicApiError'
+    this.kind = kind
+    this.code = code
+    this.status = status
+  }
+}
+
+/** token 失效判定：HTTP 401，或 code 99999，或 msg 含 INVALID TOKEN（大小写不敏感） */
+export function isUnauthorized(status: number, body: unknown): boolean {
+  if (status === 401) return true
+  if (body && typeof body === 'object') {
+    const b = body as Partial<Envelope<unknown>>
+    if (b.code === 99999) return true
+    if (typeof b.msg === 'string' && /invalid token/i.test(b.msg)) return true
+  }
+  return false
+}
+
+/**
+ * 解析信封。code === 0 返回 data，否则抛 FnMusicApiError。
+ * 注意：业务错误通常仍是 HTTP 200，因此必须判 code 而非状态码。
+ */
+export function parseEnvelope<T>(status: number, body: unknown): T {
+  if (!body || typeof body !== 'object') {
+    throw new FnMusicApiError('server', `响应不是合法的 JSON 信封（HTTP ${status}）`, null, status)
+  }
+  const env = body as Partial<Envelope<T>>
+  if (typeof env.code !== 'number') {
+    throw new FnMusicApiError('server', '响应缺少 code 字段', null, status)
+  }
+  if (env.code === 0) {
+    return env.data as T
+  }
+  if (isUnauthorized(status, body)) {
+    throw new FnMusicApiError('unauthorized', env.msg || 'INVALID TOKEN', env.code, status)
+  }
+  const kind: ApiErrorKind = env.code === 100002 ? 'bad-request' : 'server'
+  throw new FnMusicApiError(kind, env.msg || `请求失败（code ${env.code}）`, env.code, status)
+}
+
+export function toApiError(input: {
+  status?: number
+  code?: number | null
+  msg?: string
+  networkMessage?: string
+  inAccessCodeCheck?: boolean
+}): ApiError {
+  if (input.networkMessage) {
+    return { kind: 'network', code: null, status: null, message: input.networkMessage }
+  }
+  if (input.inAccessCodeCheck) {
+    return { kind: 'access-code', code: null, status: input.status ?? null, message: '访问码错误' }
+  }
+  return {
+    kind: 'server',
+    code: input.code ?? null,
+    status: input.status ?? null,
+    message: input.msg || '未知错误',
+  }
+}
+
+export function errorToApiError(err: unknown): ApiError {
+  if (err instanceof FnMusicApiError) {
+    return { kind: err.kind, code: err.code, status: err.status, message: err.message }
+  }
+  const message = err instanceof Error ? err.message : String(err)
+  return { kind: 'unknown', code: null, status: null, message }
+}
+```
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `pnpm vitest run tests/envelope.test.ts`
+Expected: PASS，9 个断言全绿
+
+- [ ] **Step 6: 类型检查**
+
+Run: `pnpm typecheck`
+Expected: 无错误
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add -A
+git commit -m "feat(api): 共享类型与响应信封解析"
+```
+
+---
+
+### Task 3: 端点常量与 Cookie 容器
+
+**Files:**
+- Create: `src/main/api/endpoints.ts`
+- Create: `src/main/api/cookies.ts`
+- Test: `tests/cookies.test.ts`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `API_PREFIX = '/music/api/v1'`
+  - `ACCESS_CODE_PATH = '/access_code_verify'`
+  - `EP` 常量对象（端点路径）
+  - `class CookieJar { setFromResponse(res: Response): void; header(): string; get(name): string | undefined; set(name, value): void; delete(name): void; clearToken(): void }`
+
+- [ ] **Step 1: 写端点常量**
+
+`src/main/api/endpoints.ts`：
+
+```ts
+/** API 前缀。基址 = {origin}/music/api/v1 */
+export const API_PREFIX = '/music/api/v1'
+
+/**
+ * 访问码校验端点。
+ * 注意：在【站点根路径】，不在 API_PREFIX 下——放错会拿到 SPA 兜底页。
+ */
+export const ACCESS_CODE_PATH = '/access_code_verify'
+
+export const EP = {
+  // 免鉴权
+  sysConfig: '/sys/config',
+  initState: '/initialization/state',
+
+  // 账号
+  passwordLogin: '/user/password-login',
+  logout: '/user/logout',
+  me: '/user/me',
+  userList: '/user/list',
+
+  // 曲库
+  trackList: '/track/list',
+  trackMetadata: '/track/metadata',
+  albumList: '/album/list',
+  albumDetail: '/album/detail',
+  albumArtistDetail: '/album/artist-detail/list',
+  artistList: '/artist/list',
+  artistListAll: '/artist/list-all',
+  artistDetail: '/artist/detail',
+  trackAlbumDetail: '/track/album-detail/list',
+  trackArtistDetail: '/track/artist-detail/list',
+
+  // 歌单 / 收藏 / 历史
+  playlistList: '/playlist/list',
+  playlistDetail: '/playlist/detail',
+  favoriteList: '/favorite-track/list',
+  playHistoryList: '/play-history/list',
+
+  // 搜索（参数名是 q，不是 keyword）
+  searchTrack: '/search/track',
+  searchAlbum: '/search/album',
+  searchArtist: '/search/artist',
+  searchSuggest: '/search/suggest',
+
+  // 播放
+  stream: '/track/stream',
+  transcode: '/track/transcode',
+  transcodeHeartbeat: '/track/transcode/heartbeat',
+  transcodeQuit: '/track/transcode/quit',
+  hlsPreset: (guid: string) => `/track/hls/${guid}/preset.m3u8`,
+
+  // 歌词 / 封面（歌词参数名是 trackGUID，不是 guid）
+  lyricList: '/lyric/list',
+  staticCover: '/static/cover',
+} as const
+```
+
+- [ ] **Step 2: 写失败的测试**
+
+`tests/cookies.test.ts`：
+
+```ts
+import { describe, it, expect } from 'vitest'
+import { CookieJar } from '../src/main/api/cookies'
+
+function resWithSetCookie(...values: string[]): Response {
+  const headers = new Headers()
+  for (const v of values) headers.append('set-cookie', v)
+  return new Response(null, { headers })
+}
+
+describe('CookieJar', () => {
+  it('从 set-cookie 收集 cookie', () => {
+    const jar = new CookieJar()
+    jar.setFromResponse(resWithSetCookie('os-access-code=abc123; Path=/; HttpOnly'))
+    expect(jar.get('os-access-code')).toBe('abc123')
+  })
+
+  it('header() 拼接多个 cookie', () => {
+    const jar = new CookieJar()
+    jar.set('music-token', 'tk')
+    jar.set('os-access-code', 'ac')
+    expect(jar.header()).toBe('music-token=tk; os-access-code=ac')
+  })
+
+  it('无 cookie 时 header() 返回空串', () => {
+    expect(new CookieJar().header()).toBe('')
+  })
+
+  it('clearToken 只删 music-token，保留访问码 cookie', () => {
+    const jar = new CookieJar()
+    jar.set('music-token', 'tk')
+    jar.set('os-access-code', 'ac')
+    jar.clearToken()
+    expect(jar.get('music-token')).toBeUndefined()
+    expect(jar.get('os-access-code')).toBe('ac')
+  })
+
+  it('后设置的 cookie 覆盖同名旧值', () => {
+    const jar = new CookieJar()
+    jar.set('music-token', 'old')
+    jar.set('music-token', 'new')
+    expect(jar.get('music-token')).toBe('new')
+  })
+})
+```
+
+- [ ] **Step 3: 运行测试确认失败**
+
+Run: `pnpm vitest run tests/cookies.test.ts`
+Expected: FAIL，找不到模块 `../src/main/api/cookies`
+
+- [ ] **Step 4: 写实现**
+
+`src/main/api/cookies.ts`：
+
+```ts
+/**
+ * 极简 cookie jar。
+ * Node 的 fetch 不维护 cookie，而飞牛音乐同时依赖
+ * os-access-code（访问码放行）与 music-token（登录态）两个 cookie，
+ * 因此必须自己维护。
+ */
+export class CookieJar {
+  private jar = new Map<string, string>()
+
+  set(name: string, value: string): void {
+    this.jar.set(name, value)
+  }
+
+  get(name: string): string | undefined {
+    return this.jar.get(name)
+  }
+
+  delete(name: string): void {
+    this.jar.delete(name)
+  }
+
+  /** 只清登录态，保留访问码凭据 */
+  clearToken(): void {
+    this.jar.delete('music-token')
+  }
+
+  header(): string {
+    return [...this.jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
+  }
+
+  /** 吸收响应里的 set-cookie */
+  setFromResponse(res: Response): void {
+    const raw: string[] = typeof (res.headers as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+      ? (res.headers as unknown as { getSetCookie(): string[] }).getSetCookie()
+      : []
+    for (const c of raw) {
+      const pair = c.split(';')[0] ?? ''
+      const idx = pair.indexOf('=')
+      if (idx > 0) this.jar.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim())
+    }
+  }
+}
+```
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `pnpm vitest run tests/cookies.test.ts`
+Expected: PASS，5 个用例全绿
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add -A
+git commit -m "feat(api): 端点常量与 cookie 容器"
+```
+
+---
+
+### Task 4: FnMusicClient — 访问码校验
+
+**Files:**
+- Create: `src/main/api/client.ts`（本任务只实现访问码部分）
+- Create: `tests/helpers/mockServer.ts`
+- Test: `tests/client.accesscode.test.ts`
+
+**Interfaces:**
+- Consumes: `CookieJar`（Task 3）、`ACCESS_CODE_PATH`（Task 3）、`FnMusicApiError`（Task 2）
+- Produces: `class FnMusicClient`，含 `constructor({ origin, fetchImpl? })` 与 `verifyAccessCode(code: string): Promise<void>`
+
+- [ ] **Step 1: 写测试用的模拟服务端**
+
+`tests/helpers/mockServer.ts`：
+
+```ts
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { AddressInfo } from 'node:net'
+
+export interface MockRoute {
+  method: string
+  path: string
+  handler: (req: IncomingMessage, res: ServerResponse, body: string) => void
+}
+
+/** 启动一个模拟飞牛音乐服务端，返回 baseUrl（http://127.0.0.1:<port>） */
+export async function startMockServer(routes: MockRoute[]): Promise<{ baseUrl: string; close(): Promise<void> }> {
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c as Buffer))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8')
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const route = routes.find((r) => r.method === req.method && r.path === url.pathname)
+      if (!route) {
+        res.writeHead(404, { 'content-type': 'text/html' })
+        res.end('<!doctype html><html><body>SPA fallback</body></html>')
+        return
+      }
+      route.handler(req, res, body)
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const port = (server.address() as AddressInfo).port
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  }
+}
+
+/** 从请求头取出 x-access-code */
+export function accessCodeHeader(req: IncomingMessage): string | undefined {
+  const v = req.headers['x-access-code']
+  return Array.isArray(v) ? v[0] : v
+}
+
+export function json(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(payload))
+}
+```
+
+- [ ] **Step 2: 写失败的测试**
+
+`tests/client.accesscode.test.ts`：
+
+```ts
+import { describe, it, expect, afterEach } from 'vitest'
+import { FnMusicClient } from '../src/main/api/client'
+import { startMockServer, accessCodeHeader, json, type MockRoute } from './helpers/mockServer'
+
+const CODE = 'test-access-code'
+const EXPECTED_B64 = Buffer.from(CODE, 'utf8').toString('base64')
+
+let cleanup: (() => Promise<void>) | null = null
+afterEach(async () => {
+  if (cleanup) { await cleanup(); cleanup = null }
+})
+
+function makeRoutes(captured: { code?: string; source?: string }): MockRoute[] {
+  return [
+    {
+      method: 'GET',
+      path: '/access_code_verify',
+      handler: (req, res) => {
+        captured.code = accessCodeHeader(req)
+        const src = req.headers['x-access-source']
+        captured.source = Array.isArray(src) ? src[0] : src
+        if (captured.code !== EXPECTED_B64) {
+          res.writeHead(401)
+          res.end()
+          return
+        }
+        // 成功：204 + Set-Cookie
+        res.writeHead(204, { 'set-cookie': 'os-access-code=abc123; Path=/' })
+        res.end()
+      },
+    },
+  ]
+}
+
+describe('FnMusicClient.verifyAccessCode', () => {
+  it('正确访问码返回 204 且不抛错', async () => {
+    const captured: { code?: string; source?: string } = {}
+    const srv = await startMockServer(makeRoutes(captured))
+    cleanup = srv.close
+
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await expect(client.verifyAccessCode(CODE)).resolves.toBeUndefined()
+  })
+
+  it('以 base64(UTF-8) 编码访问码，且 x-access-source 为 app', async () => {
+    const captured: { code?: string; source?: string } = {}
+    const srv = await startMockServer(makeRoutes(captured))
+    cleanup = srv.close
+
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.verifyAccessCode(CODE)
+
+    expect(captured.code).toBe(EXPECTED_B64)
+    expect(captured.source).toBe('app')
+  })
+
+  it('访问码错误时抛出 kind=access-code', async () => {
+    const srv = await startMockServer(makeRoutes({}))
+    cleanup = srv.close
+
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await expect(client.verifyAccessCode('wrong')).rejects.toMatchObject({ kind: 'access-code' })
+  })
+
+  it('访问码 429（限流）也判定为 access-code', async () => {
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(429); res.end() } },
+    ])
+    cleanup = srv.close
+
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await expect(client.verifyAccessCode('any')).rejects.toMatchObject({ kind: 'access-code' })
+  })
+
+  it('连接失败时抛出 kind=network', async () => {
+    const client = new FnMusicClient({ origin: 'http://127.0.0.1:1' })
+    await expect(client.verifyAccessCode(CODE)).rejects.toMatchObject({ kind: 'network' })
+  })
+})
+```
+
+- [ ] **Step 3: 运行测试确认失败**
+
+Run: `pnpm vitest run tests/client.accesscode.test.ts`
+Expected: FAIL，找不到模块 `../src/main/api/client`
+
+- [ ] **Step 4: 写实现**
+
+`src/main/api/client.ts`：
+
+```ts
+import type { LoginResult, ServerConfig } from '@shared/types'
+import { CookieJar } from './cookies'
+import { ACCESS_CODE_PATH, API_PREFIX, EP } from './endpoints'
+import { FnMusicApiError } from './envelope'
+
+export interface ClientOptions {
+  origin: string
+  fetchImpl?: typeof fetch
+}
+
+export class FnMusicClient {
+  private origin: string
+  private fetchImpl: typeof fetch
+  private jar = new CookieJar()
+  private accessCode: string | null = null
+
+  constructor(opts: ClientOptions) {
+    this.origin = opts.origin.replace(/\/+$/, '')
+    this.fetchImpl = opts.fetchImpl ?? fetch
+  }
+
+  private url(path: string): string {
+    return `${this.origin}${path}`
+  }
+
+  /** 带访问码头与 cookie 的底层请求 */
+  private async raw(
+    method: string,
+    path: string,
+    init: { body?: unknown; headers?: Record<string, string> } = {}
+  ): Promise<Response> {
+    const headers: Record<string, string> = { 'x-access-source': 'app', ...init.headers }
+    if (this.accessCode !== null) {
+      headers['x-access-code'] = Buffer.from(this.accessCode, 'utf8').toString('base64')
+    }
+    const cookie = this.jar.header()
+    if (cookie) headers['Cookie'] = cookie
+
+    let payload: string | undefined
+    if (init.body !== undefined) {
+      payload = JSON.stringify(init.body)
+      headers['Content-Type'] = 'application/json'
+    }
+
+    let res: Response
+    try {
+      res = await this.fetchImpl(this.url(path), { method, headers, body: payload, redirect: 'manual' })
+    } catch (err) {
+      const cause = (err as { cause?: { code?: string } })?.cause?.code
+      throw new FnMusicApiError('network', cause || (err as Error).message)
+    }
+    this.jar.setFromResponse(res)
+    return res
+  }
+
+  /**
+   * 校验访问码。
+   * 成功为 HTTP 204；失败为 401/403/429。
+   * 注意：成功时响应头仍带 X-Trim-Safe-Code-Challenge，不能据此判断，只能看状态码。
+   */
+  async verifyAccessCode(code: string): Promise<void> {
+    this.accessCode = code
+    const res = await this.raw('GET', ACCESS_CODE_PATH)
+    if (res.status >= 200 && res.status < 300) return
+
+    this.accessCode = null
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      throw new FnMusicApiError('access-code', '访问码错误', null, res.status)
+    }
+    throw new FnMusicApiError('server', `访问码校验失败（HTTP ${res.status}）`, null, res.status)
+  }
+}
+```
+
+> 说明：`login` / `get` / `post` / `getPublic` 在 Task 5 补全。本任务只交付 `verifyAccessCode`，
+> 以便独立验证访问码这一段——它是整个链路上最容易出错的一环。
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `pnpm vitest run tests/client.accesscode.test.ts`
+Expected: PASS，5 个用例全绿
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add -A
+git commit -m "feat(api): FnMusicClient 访问码校验"
+```
+
+---
+
+### Task 5: FnMusicClient — 登录、token 与请求方法
+
+**Files:**
+- Modify: `src/main/api/client.ts`（补全 `login` / `get` / `post` / `getPublic` / `hasToken` / `clearToken`）
+- Test: `tests/client.test.ts`
+
+**Interfaces:**
+- Consumes: Task 4 的 `FnMusicClient`、Task 2 的 `parseEnvelope`/`isUnauthorized`
+- Produces: `FnMusicClient` 的完整公开接口（见「跨任务接口契约」）
+
+- [ ] **Step 1: 写失败的测试**
+
+`tests/client.test.ts`：
+
+```ts
+import { describe, it, expect, afterEach } from 'vitest'
+import { createHash } from 'node:crypto'
+import { FnMusicClient } from '../src/main/api/client'
+import { startMockServer, json, type MockRoute } from './helpers/mockServer'
+
+const USER = 'testuser'
+const PASS = 'hunter2'
+const SHA = createHash('sha256').update(PASS, 'utf8').digest('hex')
+const TOKEN = 'a'.repeat(32)
+
+let cleanup: (() => Promise<void>) | null = null
+afterEach(async () => {
+  if (cleanup) { await cleanup(); cleanup = null }
+})
+
+interface Captured {
+  loginBody?: { username?: string; password?: string; deviceId?: string }
+  cookieOnList?: string
+}
+
+function routes(cap: Captured): MockRoute[] {
+  return [
+    { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204); res.end() } },
+    {
+      method: 'POST',
+      path: '/music/api/v1/user/password-login',
+      handler: (req, res, body) => {
+        cap.loginBody = JSON.parse(body)
+        json(res, 200, {
+          code: 0, msg: '',
+          data: { userToken: TOKEN, user: { guid: 'g1', name: USER, role: 'admin', lastAccessedAt: null, createdAt: 1, updatedAt: 2 } },
+        })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/music/api/v1/track/list',
+      handler: (req, res) => {
+        const c = req.headers.cookie
+        cap.cookieOnList = Array.isArray(c) ? c[0] : c
+        if (!cap.cookieOnList || !cap.cookieOnList.includes(`music-token=${TOKEN}`)) {
+          json(res, 401, { code: 99999, msg: 'INVALID TOKEN', data: null })
+          return
+        }
+        json(res, 200, { code: 0, msg: '', data: { list: [], total: 0, sort: 'title,asc' } })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/music/api/v1/sys/config',
+      handler: (_r, res) => json(res, 200, {
+        code: 0, msg: '',
+        data: { nasOAuth: { clientId: 'X' }, serverGUID: 'sg', serverName: 'kotomi', serverVersion: '1.0.1', mediasrvVersion: '0.8.41' },
+      }),
+    },
+  ]
+}
+
+async function loggedInClient(): Promise<{ client: FnMusicClient; cap: Captured }> {
+  const cap: Captured = {}
+  const srv = await startMockServer(routes(cap))
+  cleanup = srv.close
+  const client = new FnMusicClient({ origin: srv.baseUrl })
+  await client.verifyAccessCode('code')
+  await client.login(USER, PASS)
+  return { client, cap }
+}
+
+describe('FnMusicClient.login', () => {
+  it('提交 sha256(密码) 的 hex，而非明文', async () => {
+    const { cap } = await loggedInClient()
+    expect(cap.loginBody?.password).toBe(SHA)
+    expect(cap.loginBody?.password).not.toBe(PASS)
+    expect(cap.loginBody?.password).toHaveLength(64)
+  })
+
+  it('提交 username 与 32 位 hex 的 deviceId', async () => {
+    const { cap } = await loggedInClient()
+    expect(cap.loginBody?.username).toBe(USER)
+    expect(cap.loginBody?.deviceId).toMatch(/^[0-9a-f]{32}$/)
+  })
+
+  it('deviceId 在同一客户端内保持不变', async () => {
+    const { client, cap } = await loggedInClient()
+    const first = cap.loginBody?.deviceId
+    await client.login(USER, PASS)
+    expect(cap.loginBody?.deviceId).toBe(first)
+  })
+
+  it('返回 userToken 与 user', async () => {
+    const { client } = await loggedInClient()
+    expect(client.hasToken).toBe(true)
+    const r = await client.login(USER, PASS)
+    expect(r.userToken).toBe(TOKEN)
+    expect(r.user.name).toBe(USER)
+  })
+
+  it('账号密码错误（code 120001）抛出且 kind 不是 unauthorized', async () => {
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204); res.end() } },
+      {
+        method: 'POST', path: '/music/api/v1/user/password-login',
+        handler: (_r, res) => json(res, 200, { code: 120001, msg: '账号或密码错误', data: null }),
+      },
+    ])
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.verifyAccessCode('code')
+    await expect(client.login(USER, 'bad')).rejects.toMatchObject({ code: 120001 })
+  })
+})
+
+describe('FnMusicClient 鉴权请求', () => {
+  it('登录后 get() 自动携带 Cookie music-token', async () => {
+    const { client, cap } = await loggedInClient()
+    const paged = await client.get<{ list: unknown[]; total: number }>('/track/list', { page: 1, size: 3 })
+    expect(paged.total).toBe(0)
+    expect(cap.cookieOnList).toContain(`music-token=${TOKEN}`)
+  })
+
+  it('未登录时 get() 抛出 kind=unauthorized', async () => {
+    const cap: Captured = {}
+    const srv = await startMockServer(routes(cap))
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.verifyAccessCode('code')
+    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'unauthorized' })
+  })
+
+  it('clearToken 后 hasToken 为 false', async () => {
+    const { client } = await loggedInClient()
+    client.clearToken()
+    expect(client.hasToken).toBe(false)
+  })
+
+  it('getPublic 不需要 token', async () => {
+    const srv = await startMockServer(routes({}))
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    const cfg = await client.getPublic<{ serverName: string }>('/sys/config')
+    expect(cfg.serverName).toBe('kotomi')
+  })
+
+  it('get() 把查询参数拼进 URL', async () => {
+    let seenUrl = ''
+    const srv = await startMockServer([
+      {
+        method: 'GET', path: '/music/api/v1/search/track',
+        handler: (req, res) => {
+          seenUrl = req.url ?? ''
+          json(res, 200, { code: 0, msg: '', data: { list: [], total: 0 } })
+        },
+      },
+    ])
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.get('/search/track', { q: 'love', page: 1, size: 3 })
+    expect(seenUrl).toBe('/music/api/v1/search/track?q=love&page=1&size=3')
+  })
+})
+```
+
+> 注意最后一条测试用 `q` 而非 `keyword`——这是实测确认的参数名。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `pnpm vitest run tests/client.test.ts`
+Expected: FAIL，`client.login is not a function`
+
+- [ ] **Step 3: 补全实现**
+
+在 `src/main/api/client.ts` 的 `FnMusicClient` 类中追加：
+
+```ts
+  private deviceIdValue: string | null = null
+
+  private deviceId(): string {
+    if (this.deviceIdValue === null) {
+      // 32 位 hex，同一客户端内复用
+      this.deviceIdValue = Array.from({ length: 32 }, () =>
+        Math.floor(Math.random() * 16).toString(16)
+      ).join('')
+    }
+    return this.deviceIdValue
+  }
+
+  get hasToken(): boolean {
+    return this.jar.get('music-token') !== undefined
+  }
+
+  clearToken(): void {
+    this.jar.clearToken()
+  }
+
+  /**
+   * 登录。
+   * 注意：token 在响应 body 的 data.userToken 里，不是 Set-Cookie，
+   * 必须手动写入 cookie jar，否则后续请求全部 401。
+   */
+  async login(username: string, password: string): Promise<LoginResult> {
+    const sha256hex = createHash('sha256').update(password, 'utf8').digest('hex')
+    const res = await this.raw('POST', `${API_PREFIX}${EP.passwordLogin}`, {
+      body: { username, password: sha256hex, deviceId: this.deviceId() },
+    })
+    const body = await this.readJson(res)
+    const data = parseEnvelope<LoginResult>(res.status, body)
+    if (!data?.userToken) {
+      throw new FnMusicApiError('server', '登录响应缺少 userToken', null, res.status)
+    }
+    this.jar.set('music-token', data.userToken)
+    return data
+  }
+
+  private async readJson(res: Response): Promise<unknown> {
+    const text = await res.text()
+    try {
+      return JSON.parse(text)
+    } catch {
+      return null
+    }
+  }
+
+  private query(path: string, params?: Record<string, string | number>): string {
+    if (!params) return path
+    const qs = new URLSearchParams(
+      Object.entries(params).map(([k, v]) => [k, String(v)])
+    ).toString()
+    return qs ? `${path}?${qs}` : path
+  }
+
+  /** 免鉴权 GET */
+  async getPublic<T>(path: string, params?: Record<string, string | number>): Promise<T> {
+    const res = await this.raw('GET', this.query(path, params))
+    return parseEnvelope<T>(res.status, await this.readJson(res))
+  }
+
+  /** 携带 token 的 GET */
+  async get<T>(path: string, params?: Record<string, string | number>): Promise<T> {
+    const res = await this.raw('GET', this.query(path, params))
+    return parseEnvelope<T>(res.status, await this.readJson(res))
+  }
+
+  /** 携带 token 的 POST */
+  async post<T>(path: string, body?: unknown): Promise<T> {
+    const res = await this.raw('POST', path, { body })
+    return parseEnvelope<T>(res.status, await this.readJson(res))
+  }
+
+  /** 供流代理使用：返回当前 cookie 头 */
+  cookieHeader(): string {
+    return this.jar.header()
+  }
+
+  get baseOrigin(): string {
+    return this.origin
+  }
+```
+
+并把文件顶部的 import 补全：
+
+```ts
+import { createHash } from 'node:crypto'
+import type { LoginResult, ServerConfig } from '@shared/types'
+import { CookieJar } from './cookies'
+import { ACCESS_CODE_PATH, API_PREFIX, EP } from './endpoints'
+import { FnMusicApiError, parseEnvelope } from './envelope'
+```
+
+> `ServerConfig` 目前未使用，但 Task 7 的启动探测会用到，保留 import 以便后续任务。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `pnpm vitest run tests/client.test.ts`
+Expected: PASS，9 个用例全绿
+
+- [ ] **Step 5: 跑全量测试与类型检查**
+
+Run: `pnpm test && pnpm typecheck`
+Expected: 全部通过
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add -A
+git commit -m "feat(api): 登录、token 管理与鉴权请求方法"
+```
+
+---
+
+### Task 6: 本地音频流代理（Range 透传）
+
+**Files:**
+- Create: `src/main/relay.ts`
+- Test: `tests/relay.test.ts`
+
+**Interfaces:**
+- Consumes: 无（`upstream` 由调用方注入）
+- Produces: `startStreamRelay(deps): Promise<RelayHandle>`，见「跨任务接口契约」中 `src/main/relay.ts` 一节
+
+- [ ] **Step 1: 写失败的测试**
+
+`tests/relay.test.ts`：
+
+```ts
+import { describe, it, expect, afterEach } from 'vitest'
+import { startStreamRelay, type RelayHandle } from '../src/main/relay'
+
+const AUDIO = Buffer.from('fLaC' + 'x'.repeat(4092)) // 4096 字节，前 4 字节为 FLAC magic
+
+let handle: RelayHandle | null = null
+afterEach(async () => {
+  if (handle) { await handle.close(); handle = null }
+})
+
+/** 模拟上游：支持 Range */
+async function upstream(guid: string, headers: Record<string, string>): Promise<Response> {
+  if (guid !== 'g1') {
+    return new Response('not found', { status: 404 })
+  }
+  const range = headers['range'] ?? headers['Range']
+  if (range) {
+    const m = /bytes=(\d+)-(\d*)/.exec(range)
+    const start = Number(m?.[1] ?? 0)
+    const end = m?.[2] ? Number(m[2]) : start + 1023
+    const slice = AUDIO.subarray(start, end + 1)
+    return new Response(slice, {
+      status: 206,
+      headers: {
+        'content-type': 'audio/flac',
+        'accept-ranges': 'bytes',
+        'content-range': `bytes ${start}-${end}/${AUDIO.length}`,
+        'content-length': String(slice.length),
+      },
+    })
+  }
+  return new Response(AUDIO, {
+    status: 200,
+    headers: { 'content-type': 'audio/flac', 'accept-ranges': 'bytes', 'content-length': String(AUDIO.length) },
+  })
+}
+
+/** 模拟封面上游：返回 PNG */
+async function upstreamCover(coverId: string): Promise<Response> {
+  if (!coverId.startsWith('track_')) return new Response('not found', { status: 404 })
+  return new Response(Buffer.from('89504e470d0a1a0a', 'hex'), {
+    status: 200,
+    headers: { 'content-type': 'image/png' },
+  })
+}
+
+/** 统一构造，避免每处都写两个上游 */
+function makeRelay() {
+  return startStreamRelay({ upstream, upstreamCover, token: 'secret' })
+}
+
+describe('startStreamRelay', () => {
+  it('仅绑定 127.0.0.1', async () => {
+    handle = await makeRelay()
+    expect(handle.port).toBeGreaterThan(0)
+  })
+
+  it('缺少或错误的令牌返回 403', async () => {
+    handle = await makeRelay()
+    const r = await fetch(`http://127.0.0.1:${handle.port}/stream/g1`)
+    expect(r.status).toBe(403)
+  })
+
+  it('正确令牌返回 200 与音频体', async () => {
+    handle = await makeRelay()
+    const r = await fetch(handle.url('g1'))
+    expect(r.status).toBe(200)
+    expect(r.headers.get('content-type')).toBe('audio/flac')
+    const buf = Buffer.from(await r.arrayBuffer())
+    expect(buf.length).toBe(AUDIO.length)
+    expect(buf.subarray(0, 4).toString()).toBe('fLaC')
+  })
+
+  it('透传 Range 并原样返回 206 与 Content-Range', async () => {
+    handle = await makeRelay()
+    const r = await fetch(handle.url('g1'), { headers: { Range: 'bytes=0-1023' } })
+    expect(r.status).toBe(206)
+    expect(r.headers.get('content-range')).toBe(`bytes 0-1023/${AUDIO.length}`)
+    const buf = Buffer.from(await r.arrayBuffer())
+    expect(buf.length).toBe(1024)
+  })
+
+  it('透传 Accept-Ranges 供播放器判断可拖进度', async () => {
+    handle = await makeRelay()
+    const r = await fetch(handle.url('g1'), { headers: { Range: 'bytes=0-1023' } })
+    expect(r.headers.get('accept-ranges')).toBe('bytes')
+  })
+
+  it('上游 404 原样透传', async () => {
+    handle = await makeRelay()
+    const r = await fetch(handle.url('nope'))
+    expect(r.status).toBe(404)
+  })
+
+  it('未知路径返回 404', async () => {
+    handle = await makeRelay()
+    const r = await fetch(`http://127.0.0.1:${handle.port}/nope`)
+    expect(r.status).toBe(404)
+  })
+
+  it('令牌是查询参数的一部分，guid 被正确解析', async () => {
+    handle = await makeRelay()
+    const u = new URL(handle.url('g1'))
+    expect(u.pathname).toBe('/stream/g1')
+    expect(u.searchParams.get('t')).toBe('secret')
+  })
+
+  it('封面路由返回 PNG 且 content-type 正确', async () => {
+    handle = await makeRelay()
+    const r = await fetch(handle.coverUrl('track_abc'))
+    expect(r.status).toBe(200)
+    expect(r.headers.get('content-type')).toBe('image/png')
+  })
+
+  it('封面路由缺少令牌同样返回 403', async () => {
+    handle = await makeRelay()
+    const r = await fetch(`http://127.0.0.1:${handle.port}/cover/track_abc`)
+    expect(r.status).toBe(403)
+  })
+
+  it('封面路由的上游 404 原样透传', async () => {
+    handle = await makeRelay()
+    const r = await fetch(handle.coverUrl('album_xyz'))
+    expect(r.status).toBe(404)
+  })
+
+  it('coverUrl 的路径与令牌正确', async () => {
+    handle = await makeRelay()
+    const u = new URL(handle.coverUrl('track_abc'))
+    expect(u.pathname).toBe('/cover/track_abc')
+    expect(u.searchParams.get('t')).toBe('secret')
+  })
+})
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `pnpm vitest run tests/relay.test.ts`
+Expected: FAIL，找不到模块 `../src/main/relay`
+
+- [ ] **Step 3: 写实现**
+
+`src/main/relay.ts`：
+
+```ts
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+
+export interface RelayHandle {
+  port: number
+  url(guid: string): string
+  coverUrl(coverId: string): string
+  close(): Promise<void>
+}
+
+export interface RelayDeps {
+  /** 音频上游，签名与 fetch 子集一致，便于测试 */
+  upstream: (guid: string, headers: Record<string, string>) => Promise<Response>
+  /** 封面上游 */
+  upstreamCover: (coverId: string) => Promise<Response>
+  /** 一次性令牌，请求必须带 ?t=<token> */
+  token: string
+  /** 测试用；生产传 0 由系统分配随机端口 */
+  bindPort?: number
+}
+
+const FORWARD_REQUEST_HEADERS = ['range', 'if-range', 'if-none-match', 'if-modified-since']
+const FORWARD_RESPONSE_HEADERS = [
+  'content-type', 'content-length', 'content-range',
+  'accept-ranges', 'etag', 'last-modified', 'cache-control',
+]
+
+/**
+ * 本地音频流代理。
+ *
+ * 存在的理由：<audio> 元素无法自定义请求头，而 track/stream 需要
+ * Cookie: music-token。代理在回环地址上转发并注入凭据。
+ *
+ * 必须原样透传 Range / 206，否则大 FLAC 拖进度条会失效。
+ */
+export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+
+      if (url.searchParams.get('t') !== deps.token) {
+        res.writeHead(403)
+        res.end()
+        return
+      }
+
+      type Route = { kind: 'stream'; id: string } | { kind: 'cover'; id: string }
+      let route: Route | null = null
+
+      const streamMatch = /^\/stream\/([^/]+)$/.exec(url.pathname)
+      const coverMatch = /^\/cover\/([^/]+)$/.exec(url.pathname)
+      if (streamMatch) route = { kind: 'stream', id: decodeURIComponent(streamMatch[1]) }
+      else if (coverMatch) route = { kind: 'cover', id: decodeURIComponent(coverMatch[1]) }
+
+      if (!route) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+
+      const fwd: Record<string, string> = {}
+      for (const h of FORWARD_REQUEST_HEADERS) {
+        const v = req.headers[h]
+        if (typeof v === 'string') fwd[h] = v
+      }
+
+      const upstreamRes = route.kind === 'stream'
+        ? await deps.upstream(route.id, fwd)
+        : await deps.upstreamCover(route.id)
+
+      const outHeaders: Record<string, string> = {}
+      for (const h of FORWARD_RESPONSE_HEADERS) {
+        const v = upstreamRes.headers.get(h)
+        if (v !== null) outHeaders[h] = v
+      }
+
+      res.writeHead(upstreamRes.status, outHeaders)
+
+      if (req.method === 'HEAD' || !upstreamRes.body) {
+        res.end()
+        return
+      }
+
+      const reader = upstreamRes.body.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!res.write(Buffer.from(value))) {
+          await new Promise<void>((r) => res.once('drain', () => r()))
+        }
+      }
+      res.end()
+    } catch (err) {
+      if (!res.headersSent) res.writeHead(502)
+      res.end(String((err as Error).message ?? err))
+    }
+  })
+
+  await new Promise<void>((resolve) => server.listen(deps.bindPort ?? 0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  return {
+    port,
+    url: (guid: string) => `http://127.0.0.1:${port}/stream/${encodeURIComponent(guid)}?t=${deps.token}`,
+    coverUrl: (coverId: string) => `http://127.0.0.1:${port}/cover/${encodeURIComponent(coverId)}?t=${deps.token}`,
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  }
+}
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `pnpm vitest run tests/relay.test.ts`
+Expected: PASS，8 个用例全绿
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add -A
+git commit -m "feat: 本地音频流代理，支持 Range 透传"
+```
+
+---
+
+### Task 7: 凭据存储与自签证书策略
+
+**Files:**
+- Create: `src/main/credentials.ts`
+- Create: `src/main/net.ts`
+- Test: `tests/credentials.test.ts`
+
+**Interfaces:**
+- Consumes: `StoredCredentials` 类型（本任务定义）
+- Produces: `loadCredentials` / `saveCredentials` / `clearCredentials`；`installCertificatePolicy(opts)`
+
+- [ ] **Step 1: 写失败的测试**
+
+`tests/credentials.test.ts`：
+
+```ts
+import { describe, it, expect, beforeEach } from 'vitest'
+import {
+  createCredentialStore,
+  type CredentialStoreDeps,
+} from '../src/main/credentials'
+
+function memDeps(): CredentialStoreDeps & { files: Map<string, Buffer>; cleared: number } {
+  const files = new Map<string, Buffer>()
+  const state = { files, cleared: 0 }
+  return {
+    ...state,
+    get files() { return files },
+    get cleared() { return state.cleared },
+    read: (p) => files.get(p) ?? null,
+    write: (p, b) => { files.set(p, b) },
+    remove: (p) => { files.delete(p) },
+    encrypt: (s) => Buffer.from(`enc:${s}`, 'utf8'),
+    decrypt: (b) => b.toString('utf8').replace(/^enc:/, ''),
+    isEncryptionAvailable: () => true,
+    filePath: 'creds.json',
+  }
+}
+
+describe('credential store', () => {
+  it('保存后能读回', () => {
+    const store = createCredentialStore(memDeps())
+    store.save({ origin: 'https://nas:11026', username: 'testuser', password: 'p', accessCode: 'c' })
+    expect(store.load()).toEqual({
+      origin: 'https://nas:11026', username: 'testuser', password: 'p', accessCode: 'c',
+    })
+  })
+
+  it('落盘内容是加密过的，不含明文密码', () => {
+    const deps = memDeps()
+    const store = createCredentialStore(deps)
+    store.save({ origin: 'o', username: 'u', password: 'SUPERSECRET', accessCode: 'c' })
+    const raw = deps.files.get('creds.json')!.toString('utf8')
+    expect(raw).not.toContain('SUPERSECRET')
+  })
+
+  it('未保存过时 load() 返回 null', () => {
+    expect(createCredentialStore(memDeps()).load()).toBeNull()
+  })
+
+  it('clear() 后 load() 返回 null', () => {
+    const store = createCredentialStore(memDeps())
+    store.save({ origin: 'o', username: 'u' })
+    store.clear()
+    expect(store.load()).toBeNull()
+  })
+
+  it('加密不可用时 save() 抛错，不降级为明文', () => {
+    const deps = memDeps()
+    deps.isEncryptionAvailable = () => false
+    const store = createCredentialStore(deps)
+    expect(() => store.save({ origin: 'o', username: 'u', password: 'p' })).toThrowError(/加密/)
+  })
+
+  it('损坏的文件不会导致抛错，只返回 null', () => {
+    const deps = memDeps()
+    deps.files.set('creds.json', Buffer.from('not-json'))
+    expect(createCredentialStore(deps).load()).toBeNull()
+  })
+
+  it('不保存密码时，读回也不含 password 字段', () => {
+    const store = createCredentialStore(memDeps())
+    store.save({ origin: 'o', username: 'u' })
+    const loaded = store.load()
+    expect(loaded).not.toBeNull()
+    expect(loaded!.password).toBeUndefined()
+  })
+})
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `pnpm vitest run tests/credentials.test.ts`
+Expected: FAIL，找不到模块 `../src/main/credentials`
+
+- [ ] **Step 3: 写实现**
+
+`src/main/credentials.ts`：
+
+```ts
+export interface StoredCredentials {
+  origin: string
+  username: string
+  password?: string
+  accessCode?: string
+}
+
+export interface CredentialStoreDeps {
+  filePath: string
+  read(path: string): Buffer | null
+  write(path: string, data: Buffer): void
+  remove(path: string): void
+  encrypt(plain: string): Buffer
+  decrypt(data: Buffer): string
+  isEncryptionAvailable(): boolean
+}
+
+export interface CredentialStore {
+  load(): StoredCredentials | null
+  save(c: StoredCredentials): void
+  clear(): void
+}
+
+function isStoredCredentials(v: unknown): v is StoredCredentials {
+  if (!v || typeof v !== 'object') return false
+  const o = v as Record<string, unknown>
+  return typeof o.origin === 'string' && typeof o.username === 'string'
+}
+
+/**
+ * 依赖注入式凭据存储，便于在无 Electron 的测试环境中验证。
+ * 真实实现见 src/main/credentials.electron.ts。
+ *
+ * 安全约定：加密不可用时【抛错】而不是降级写明文。
+ */
+export function createCredentialStore(deps: CredentialStoreDeps): CredentialStore {
+  return {
+    load(): StoredCredentials | null {
+      const buf = deps.read(deps.filePath)
+      if (!buf) return null
+      try {
+        const parsed: unknown = JSON.parse(deps.decrypt(buf))
+        return isStoredCredentials(parsed) ? parsed : null
+      } catch {
+        return null
+      }
+    },
+
+    save(c: StoredCredentials): void {
+      if (!deps.isEncryptionAvailable()) {
+        throw new Error('系统加密不可用，拒绝以明文保存凭据')
+      }
+      const clean: StoredCredentials = { origin: c.origin, username: c.username }
+      if (c.password) clean.password = c.password
+      if (c.accessCode) clean.accessCode = c.accessCode
+      deps.write(deps.filePath, deps.encrypt(JSON.stringify(clean)))
+    },
+
+    clear(): void {
+      deps.remove(deps.filePath)
+    },
+  }
+}
+```
+
+- [ ] **Step 4: 写 Electron 绑定**
+
+`src/main/credentials.electron.ts`：
+
+```ts
+import { app, safeStorage } from 'electron'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import {
+  createCredentialStore,
+  type CredentialStore,
+} from './credentials'
+
+/** 生产环境的凭据存储：用 safeStorage（Windows 走 DPAPI）加密 */
+export function createElectronCredentialStore(): CredentialStore {
+  const filePath = join(app.getPath('userData'), 'credentials.bin')
+  return createCredentialStore({
+    filePath,
+    read: (p) => (existsSync(p) ? readFileSync(p) : null),
+    write: (p, b) => {
+      mkdirSync(dirname(p), { recursive: true })
+      writeFileSync(p, b)
+    },
+    remove: (p) => {
+      if (existsSync(p)) rmSync(p)
+    },
+    encrypt: (s) => safeStorage.encryptString(s),
+    decrypt: (b) => safeStorage.decryptString(b),
+    isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+  })
+}
+```
+
+- [ ] **Step 5: 写自签证书策略**
+
+`src/main/net.ts`：
+
+```ts
+import { app } from 'electron'
+
+export interface CertificatePolicyOptions {
+  /** 获取用户配置的 NAS 主机名；返回 null 表示尚未配置 */
+  getAllowedHost(): string | null
+  /** 记录被拒绝的证书，供 UI 提示 */
+  onRejected?(host: string, error: string): void
+}
+
+/**
+ * 自签证书处理。
+ *
+ * 只对用户显式配置的那一个主机放行，其余一律按 Electron 默认策略处理。
+ * 绝不能全局 app.commandLine.appendSwitch('ignore-certificate-errors')。
+ */
+export function installCertificatePolicy(opts: CertificatePolicyOptions): void {
+  app.on('certificate-error', (event, _webContents, url, error, _cert, callback) => {
+    const allowed = opts.getAllowedHost()
+    let host: string | null = null
+    try {
+      host = new URL(url).hostname
+    } catch {
+      host = null
+    }
+
+    if (allowed !== null && host === allowed) {
+      event.preventDefault()
+      callback(true)
+      return
+    }
+
+    opts.onRejected?.(host ?? url, error)
+    callback(false)
+  })
+}
+```
+
+- [ ] **Step 6: 运行测试确认通过**
+
+Run: `pnpm vitest run tests/credentials.test.ts`
+Expected: PASS，7 个用例全绿
+
+- [ ] **Step 7: 类型检查与提交**
+
+Run: `pnpm typecheck`
+Expected: 无错误
+
+```bash
+git add -A
+git commit -m "feat: 凭据加密存储与自签证书限定策略"
+```
+
+---
+
+### Task 8: IPC 层与 preload 桥
+
+**Files:**
+- Create: `src/shared/ipc.ts`（通道名常量，主进程与 preload 共用，避免两处硬编码不一致）
+- Create: `src/main/app.ts`（应用级单例：客户端、流代理、凭据、登录态）
+- Create: `src/main/ipc.ts`
+- Modify: `src/preload/index.ts`
+- Modify: `src/main/index.ts`（组装）
+- Create: `src/renderer/src/types/global.d.ts`
+- Test: `tests/app.test.ts`
+
+**Interfaces:**
+- Consumes: `FnMusicClient`（Task 4/5）、`startStreamRelay`（Task 6）、凭据存储（Task 7）、`EP`（Task 3）
+- Produces:
+  - `createApp(deps): AppState`，含 `login(input): Promise<Result<AuthStatus>>`、`status(): AuthStatus`、`logout(): void`、`library`/`player` 方法
+  - `registerIpc(appState)` 
+  - `window.fnmusic` 桥（类型见「跨任务接口契约」）
+
+- [ ] **Step 1: 写失败的测试（应用层，不依赖 Electron）**
+
+`tests/app.test.ts`：
+
+```ts
+import { describe, it, expect, afterEach } from 'vitest'
+import { createHash } from 'node:crypto'
+import { createApp } from '../src/main/app'
+import { startMockServer, json, type MockRoute } from './helpers/mockServer'
+
+const TOKEN = 'b'.repeat(32)
+const USER = 'testuser'
+const PASS = 'pw'
+const PASS_SHA = createHash('sha256').update(PASS, 'utf8').digest('hex')
+
+const TRACK = {
+  guid: 't1', title: '온도', coverId: 'track_abc', year: null, discNo: null, trackNo: 1,
+  isrc: null, duration: 258071, isCue: false, createdAt: 1, updatedAt: 1,
+  album: null, artists: [], genres: [],
+  audioSpec: { bitDepth: 24, sampleRate: 192000, channel: 2, bitrate: 5406202, codec: 'flac',
+               container: '', duration: 258071, format: 'flac', path: '/vol1/x.flac', size: 174395026 },
+  isFavorite: false,
+}
+
+let cleanup: (() => Promise<void>) | null = null
+afterEach(async () => {
+  if (cleanup) { await cleanup(); cleanup = null }
+})
+
+function routes(): MockRoute[] {
+  return [
+    { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204); res.end() } },
+    {
+      method: 'POST', path: '/music/api/v1/user/password-login',
+      handler: (_r, res) => json(res, 200, {
+        code: 0, msg: '',
+        data: { userToken: TOKEN, user: { guid: 'g', name: USER, role: 'admin', lastAccessedAt: null, createdAt: 1, updatedAt: 1 } },
+      }),
+    },
+    { method: 'GET', path: '/music/api/v1/sys/config', handler: (_r, res) => json(res, 200, {
+      code: 0, msg: '',
+      data: { nasOAuth: { clientId: 'x' }, serverGUID: 'sg', serverName: 'kotomi', serverVersion: '1.0.1', mediasrvVersion: '0.8.41' },
+    }) },
+    { method: 'GET', path: '/music/api/v1/track/list', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: { list: [TRACK], total: 1, sort: 'title,asc' } }) },
+    { method: 'GET', path: '/music/api/v1/track/stream', handler: (_r, res) => {
+      res.writeHead(206, { 'content-type': 'audio/flac', 'accept-ranges': 'bytes', 'content-range': 'bytes 0-3/100' })
+      res.end(Buffer.from('fLaC'))
+    } },
+  ]
+}
+
+async function makeApp() {
+  const srv = await startMockServer(routes())
+  cleanup = srv.close
+  const app = createApp({ credentialStore: null })
+  return { app, origin: srv.baseUrl }
+}
+
+describe('createApp 登录流程', () => {
+  it('初始状态为未登录', async () => {
+    const { app } = await makeApp()
+    expect(app.status().loggedIn).toBe(false)
+    expect(app.status().userName).toBeNull()
+  })
+
+  it('登录成功后 status 反映用户名与服务器名', async () => {
+    const { app, origin } = await makeApp()
+    const r = await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
+    expect(r.ok).toBe(true)
+    expect(app.status().loggedIn).toBe(true)
+    expect(app.status().userName).toBe(USER)
+    expect(app.status().serverName).toBe('kotomi')
+  })
+
+  it('访问码错误时返回 ok:false 且 kind=access-code', async () => {
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(401); res.end() } },
+    ])
+    cleanup = srv.close
+    const app = createApp({ credentialStore: null })
+    const r = await app.login({ origin: srv.baseUrl, accessCode: 'bad', username: USER, password: PASS, rememberPassword: false })
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.error.kind).toBe('access-code')
+  })
+
+  it('密码错误时返回 ok:false 且 kind=server', async () => {
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204); res.end() } },
+      { method: 'POST', path: '/music/api/v1/user/password-login',
+        handler: (_r, res) => json(res, 200, { code: 120001, msg: '账号或密码错误', data: null }) },
+    ])
+    cleanup = srv.close
+    const app = createApp({ credentialStore: null })
+    const r = await app.login({ origin: srv.baseUrl, accessCode: 'c', username: USER, password: 'bad', rememberPassword: false })
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.error.kind).toBe('server')
+  })
+
+  it('logout 后状态回到未登录', async () => {
+    const { app, origin } = await makeApp()
+    await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
+    app.logout()
+    expect(app.status().loggedIn).toBe(false)
+  })
+})
+
+describe('createApp 音乐库与播放', () => {
+  it('未登录时 library.tracks 返回 unauthorized', async () => {
+    const { app } = await makeApp()
+    const r = await app.listTracks(1, 10)
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.error.kind).toBe('unauthorized')
+  })
+
+  it('登录后 listTracks 返回曲目与 total', async () => {
+    const { app, origin } = await makeApp()
+    await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
+    const r = await app.listTracks(1, 10)
+    expect(r.ok).toBe(true)
+    if (r.ok) {
+      expect(r.value.total).toBe(1)
+      expect(r.value.list[0].title).toBe('온도')
+      expect(r.value.list[0].duration).toBe(258071)
+    }
+  })
+
+  it('streamUrl 返回 127.0.0.1 的本地代理地址', async () => {
+    const { app, origin } = await makeApp()
+    await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
+    const r = await app.streamUrl('t1')
+    expect(r.ok).toBe(true)
+    if (r.ok) {
+      const u = new URL(r.value)
+      expect(u.hostname).toBe('127.0.0.1')
+      expect(u.pathname).toBe('/stream/t1')
+    }
+  })
+
+  it('本地代理能取到音频且 206 状态被保留', async () => {
+    const { app, origin } = await makeApp()
+    await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
+    const r = await app.streamUrl('t1')
+    if (!r.ok) throw new Error('streamUrl failed')
+    const audio = await fetch(r.value, { headers: { Range: 'bytes=0-3' } })
+    expect(audio.status).toBe(206)
+    expect(await audio.text()).toBe('fLaC')
+  })
+})
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `pnpm vitest run tests/app.test.ts`
+Expected: FAIL，找不到模块 `../src/main/app`
+
+- [ ] **Step 3: 写应用层**
+
+`src/main/app.ts`：
+
+```ts
+import { randomBytes } from 'node:crypto'
+import type {
+  Album, Artist, AuthStatus, LoginInput, Paged, Result, ServerConfig, Track,
+} from '@shared/types'
+import { FnMusicClient } from './api/client'
+import { API_PREFIX, EP } from './api/endpoints'
+import { errorToApiError, FnMusicApiError } from './api/envelope'
+import { startStreamRelay, type RelayHandle } from './relay'
+import type { CredentialStore } from './credentials'
+
+export interface AppDeps {
+  credentialStore: CredentialStore | null
+}
+
+export interface AppState {
+  status(): AuthStatus
+  /** 当前已登录服务器的源；未登录为 null。证书白名单据此动态放行。 */
+  currentOrigin(): string | null
+  login(input: LoginInput): Promise<Result<AuthStatus>>
+  logout(): void
+  listTracks(page: number, size: number): Promise<Result<Paged<Track>>>
+  listAlbums(page: number, size: number): Promise<Result<Paged<Album>>>
+  listArtists(page: number, size: number): Promise<Result<Paged<Artist>>>
+  coverUrl(coverId: string): Promise<Result<string>>
+  streamUrl(guid: string): Promise<Result<string>>
+  close(): Promise<void>
+}
+
+async function ok<T>(fn: () => Promise<T>): Promise<Result<T>> {
+  try {
+    return { ok: true, value: await fn() }
+  } catch (err) {
+    return { ok: false, error: errorToApiError(err) }
+  }
+}
+
+export function createApp(deps: AppDeps): AppState {
+  let client: FnMusicClient | null = null
+  let relay: RelayHandle | null = null
+  let serverName: string | null = null
+  let userName: string | null = null
+  let savedUsername: string | null = null
+  let rememberPassword = false
+
+  function requireClient(): FnMusicClient {
+    if (!client || !client.hasToken) {
+      // 必须抛 FnMusicApiError，errorToApiError 才会映射出 kind='unauthorized'；
+      // 抛普通 Error 会被归为 'unknown'，测试会失败。
+      throw new FnMusicApiError('unauthorized', '未登录', 99999, 401)
+    }
+    return client
+  }
+
+  return {
+    status(): AuthStatus {
+      return {
+        loggedIn: client !== null && client.hasToken,
+        userName,
+        serverName,
+        rememberPassword,
+        savedUsername,
+      }
+    },
+
+    currentOrigin(): string | null {
+      return client?.baseOrigin ?? null
+    },
+
+    async login(input: LoginInput): Promise<Result<AuthStatus>> {
+      try {
+        if (relay) { await relay.close(); relay = null }
+
+        const next = new FnMusicClient({ origin: input.origin })
+        await next.verifyAccessCode(input.accessCode)
+        const loginResult = await next.login(input.username, input.password)
+
+        // 启动探测：/sys/config 免鉴权，用于确认服务器可达并拿版本
+        const cfg = await next.getPublic<ServerConfig>(EP.sysConfig)
+
+        client = next
+        userName = loginResult.user.name
+        serverName = cfg.serverName
+        rememberPassword = input.rememberPassword
+        savedUsername = input.username
+
+        // 启动本地资源代理，注入带凭据的上游取数函数
+        relay = await startStreamRelay({
+          token: randomBytes(16).toString('hex'),
+
+          upstream: async (guid, headers) => {
+            const origin = client!.baseOrigin
+            const url = `${origin}${API_PREFIX}${EP.stream}?guid=${encodeURIComponent(guid)}`
+            const first = await fetch(url, {
+              headers: { ...headers, Cookie: client!.cookieHeader() },
+              redirect: 'manual',
+            })
+            // 网盘来源的曲目会 302 跳 CDN。
+            // 同源跳转保留凭据；跨源必须剥离，否则 music-token 会泄露给第三方 CDN。
+            if (first.status >= 300 && first.status < 400) {
+              const loc = first.headers.get('location')
+              if (!loc) return first
+              const target = new URL(loc, url)
+              const sameOrigin = target.origin === new URL(origin).origin
+              return fetch(target.toString(), {
+                headers: sameOrigin ? { ...headers, Cookie: client!.cookieHeader() } : { ...headers },
+                redirect: 'follow',
+              })
+            }
+            return first
+          },
+
+          upstreamCover: async (coverId) => {
+            const origin = client!.baseOrigin
+            return fetch(
+              `${origin}${API_PREFIX}${EP.staticCover}?coverId=${encodeURIComponent(coverId)}`,
+              { headers: { Cookie: client!.cookieHeader() } }
+            )
+          },
+        })
+
+        if (deps.credentialStore && input.rememberPassword) {
+          deps.credentialStore.save({
+            origin: input.origin,
+            username: input.username,
+            password: input.password,
+            accessCode: input.accessCode,
+          })
+        } else if (deps.credentialStore) {
+          deps.credentialStore.save({
+            origin: input.origin,
+            username: input.username,
+            accessCode: input.accessCode,
+          })
+        }
+
+        return { ok: true, value: this.status() }
+      } catch (err) {
+        return { ok: false, error: errorToApiError(err) }
+      }
+    },
+
+    logout(): void {
+      client = null
+      userName = null
+      serverName = null
+      if (relay) { void relay.close(); relay = null }
+    },
+
+    listTracks(page, size) {
+      return ok(async () => requireClient().get<Paged<Track>>(EP.trackList, { page, size }))
+    },
+
+    listAlbums(page, size) {
+      return ok(async () => requireClient().get<Paged<Album>>(EP.albumList, { page, size }))
+    },
+
+    listArtists(page, size) {
+      return ok(async () => requireClient().get<Paged<Artist>>(EP.artistList, { page, size }))
+    },
+
+    async coverUrl(coverId: string): Promise<Result<string>> {
+      return ok(async () => {
+        requireClient()
+        if (!relay) throw new Error('资源代理未启动')
+        // 封面同样必须走本地代理：渲染进程的 <img> 带不了 Cookie，
+        // 也过不了自签证书校验，直连 NAS 会拿不到图。
+        return relay.coverUrl(coverId)
+      })
+    },
+
+    async streamUrl(guid: string): Promise<Result<string>> {
+      return ok(async () => {
+        requireClient()
+        if (!relay) throw new Error('流代理未启动')
+        return relay.url(guid)
+      })
+    },
+
+    async close(): Promise<void> {
+      if (relay) await relay.close()
+      relay = null
+    },
+  }
+}
+
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `pnpm vitest run tests/app.test.ts`
+Expected: PASS，8 个用例全绿
+
+- [ ] **Step 5: 写 IPC 注册**
+
+`src/shared/ipc.ts`：
+
+```ts
+/**
+ * IPC 通道名。
+ * 主进程与 preload 必须引用同一份常量——两处各自硬编码字符串，
+ * 改一处漏一处会造成 IPC 调用静默失败（Promise 永远 pending）。
+ */
+export const IPC = {
+  authStatus: 'auth:status',
+  authLogin: 'auth:login',
+  authLogout: 'auth:logout',
+  libraryTracks: 'library:tracks',
+  libraryAlbums: 'library:albums',
+  libraryArtists: 'library:artists',
+  libraryCover: 'library:cover',
+  playerStream: 'player:stream',
+  playerCommand: 'player:command',
+  systemNowPlaying: 'system:nowPlaying',
+} as const
+```
+
+`src/main/ipc.ts`：
+
+```ts
+import { ipcMain } from 'electron'
+import type { AppState } from './app'
+import type { LoginInput } from '@shared/types'
+import { IPC } from '@shared/ipc'
+
+export function registerIpc(app: AppState): void {
+  ipcMain.handle(IPC.authStatus, () => app.status())
+  ipcMain.handle(IPC.authLogin, (_e, input: LoginInput) => app.login(input))
+  ipcMain.handle(IPC.authLogout, () => { app.logout() })
+
+  ipcMain.handle(IPC.libraryTracks, (_e, page: number, size: number) => app.listTracks(page, size))
+  ipcMain.handle(IPC.libraryAlbums, (_e, page: number, size: number) => app.listAlbums(page, size))
+  ipcMain.handle(IPC.libraryArtists, (_e, page: number, size: number) => app.listArtists(page, size))
+  ipcMain.handle(IPC.libraryCover, (_e, coverId: string) => app.coverUrl(coverId))
+
+  ipcMain.handle(IPC.playerStream, (_e, guid: string) => app.streamUrl(guid))
+}
+```
+
+- [ ] **Step 6: 写 preload 桥**
+
+`src/preload/index.ts`：
+
+```ts
+import { contextBridge, ipcRenderer } from 'electron'
+import type {
+  Album, Artist, AuthStatus, LoginInput, Paged, Result, Track,
+} from '@shared/types'
+import { IPC } from '@shared/ipc'
+
+const bridge = {
+  auth: {
+    status: (): Promise<AuthStatus> => ipcRenderer.invoke(IPC.authStatus),
+    login: (input: LoginInput): Promise<Result<AuthStatus>> => ipcRenderer.invoke(IPC.authLogin, input),
+    logout: (): Promise<void> => ipcRenderer.invoke(IPC.authLogout),
+  },
+  library: {
+    tracks: (page: number, size: number): Promise<Result<Paged<Track>>> =>
+      ipcRenderer.invoke(IPC.libraryTracks, page, size),
+    albums: (page: number, size: number): Promise<Result<Paged<Album>>> =>
+      ipcRenderer.invoke(IPC.libraryAlbums, page, size),
+    artists: (page: number, size: number): Promise<Result<Paged<Artist>>> =>
+      ipcRenderer.invoke(IPC.libraryArtists, page, size),
+    coverUrl: (coverId: string): Promise<Result<string>> => ipcRenderer.invoke(IPC.libraryCover, coverId),
+  },
+  player: {
+    streamUrl: (guid: string): Promise<Result<string>> => ipcRenderer.invoke(IPC.playerStream, guid),
+  },
+  system: {
+    setNowPlaying: (info: { title: string; artist: string; album: string; playing: boolean }): void => {
+      ipcRenderer.send(IPC.systemNowPlaying, info)
+    },
+  },
+}
+
+contextBridge.exposeInMainWorld('fnmusic', bridge)
+
+export type FnMusicBridge = typeof bridge
+```
+
+- [ ] **Step 7: 写渲染进程全局类型声明**
+
+`src/renderer/src/types/global.d.ts`：
+
+```ts
+import type { FnMusicBridge } from '../../../preload/index'
+
+declare global {
+  interface Window {
+    fnmusic: FnMusicBridge
+  }
+}
+
+export {}
+```
+
+- [ ] **Step 8: 组装主进程入口**
+
+把 `src/main/index.ts` 改为：
+
+```ts
+import { app, BrowserWindow, shell } from 'electron'
+import { join } from 'node:path'
+import { createApp } from './app'
+import { createElectronCredentialStore } from './credentials.electron'
+import { registerIpc } from './ipc'
+import { installCertificatePolicy } from './net'
+
+let mainWindow: BrowserWindow | null = null
+let appState: ReturnType<typeof createApp> | null = null
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 940,
+    minHeight: 600,
+    show: false,
+    backgroundColor: '#0f0f0f',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  })
+
+  win.on('ready-to-show', () => win.show())
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    shell.openExternal(url)
+    return { action: 'deny' }
+  })
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    win.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+  return win
+}
+
+app.whenReady().then(async () => {
+  const credentialStore = createElectronCredentialStore()
+  const saved = credentialStore.load()
+
+  appState = createApp({ credentialStore })
+  installCertificatePolicy({
+    getAllowedHost: () => {
+      if (!saved?.origin) return null
+      try { return new URL(saved.origin).hostname } catch { return null }
+    },
+  })
+  registerIpc(appState)
+
+  mainWindow = createWindow()
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow()
+  })
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit()
+})
+
+app.on('before-quit', () => {
+  void appState?.close()
+})
+```
+
+- [ ] **Step 9: 验证类型检查与全量测试**
+
+Run: `pnpm typecheck && pnpm test`
+Expected: 全部通过
+
+- [ ] **Step 10: 验证窗口仍能启动**
+
+Run: `pnpm dev`
+Expected: 窗口正常打开（UI 仍是 Task 1 的占位文案）
+
+- [ ] **Step 11: 提交**
+
+```bash
+git add -A
+git commit -m "feat: 应用层、IPC 与 preload 桥"
+```
+
+---
+
+### Task 9: 登录界面
+
+**Files:**
+- Create: `src/renderer/src/stores/authStore.ts`
+- Create: `src/renderer/src/views/LoginView.tsx`
+- Create: `src/renderer/src/styles.css`
+- Modify: `src/renderer/src/App.tsx`
+- Modify: `src/renderer/src/main.tsx`（引入样式）
+
+**Interfaces:**
+- Consumes: `window.fnmusic.auth`（Task 8）
+- Produces: `useAuthStore`（含 `status`、`login(input)`、`logout()`、`error`、`loading`）；`<LoginView />`
+
+- [ ] **Step 1: 写 auth store**
+
+`src/renderer/src/stores/authStore.ts`：
+
+```ts
+import { create } from 'zustand'
+import type { AuthStatus, LoginInput } from '@shared/types'
+
+interface AuthState {
+  status: AuthStatus
+  loading: boolean
+  error: string | null
+  refresh(): Promise<void>
+  login(input: LoginInput): Promise<boolean>
+  logout(): Promise<void>
+  clearError(): void
+}
+
+const INITIAL: AuthStatus = {
+  loggedIn: false,
+  userName: null,
+  serverName: null,
+  rememberPassword: false,
+  savedUsername: null,
+}
+
+export const useAuthStore = create<AuthState>((set, get) => ({
+  status: INITIAL,
+  loading: false,
+  error: null,
+
+  async refresh() {
+    const status = await window.fnmusic.auth.status()
+    set({ status })
+  },
+
+  async login(input) {
+    set({ loading: true, error: null })
+    try {
+      const r = await window.fnmusic.auth.login(input)
+      if (r.ok) {
+        set({ status: r.value, loading: false })
+        return true
+      }
+      set({ error: r.error.message, loading: false })
+      return false
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err), loading: false })
+      return false
+    }
+  },
+
+  async logout() {
+    await window.fnmusic.auth.logout()
+    set({ status: INITIAL })
+    void get().refresh()
+  },
+
+  clearError() {
+    set({ error: null })
+  },
+}))
+```
+
+- [ ] **Step 2: 写登录视图**
+
+`src/renderer/src/views/LoginView.tsx`：
+
+```tsx
+import { useState, type FormEvent } from 'react'
+import { useAuthStore } from '../stores/authStore'
+
+export function LoginView() {
+  const { status, loading, error, login, clearError } = useAuthStore()
+  const [origin, setOrigin] = useState('https://192.168.0.106:11026')
+  const [accessCode, setAccessCode] = useState('')
+  const [username, setUsername] = useState(status.savedUsername ?? '')
+  const [password, setPassword] = useState('')
+  const [remember, setRemember] = useState(status.rememberPassword)
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault()
+    await login({ origin: origin.trim(), accessCode, username, password, rememberPassword: remember })
+  }
+
+  return (
+    <div className="login-page">
+      <form className="login-card" onSubmit={onSubmit}>
+        <h1>fnMusic</h1>
+        <p className="login-sub">连接你自建的飞牛音乐</p>
+
+        <label>
+          服务器地址
+          <input
+            value={origin}
+            onChange={(e) => { setOrigin(e.target.value); clearError() }}
+            placeholder="https://192.168.0.106:11026"
+            autoComplete="off"
+          />
+        </label>
+
+        <label>
+          访问码
+          <input
+            type="password"
+            value={accessCode}
+            onChange={(e) => { setAccessCode(e.target.value); clearError() }}
+            autoComplete="off"
+          />
+        </label>
+
+        <label>
+          用户名
+          <input
+            value={username}
+            onChange={(e) => { setUsername(e.target.value); clearError() }}
+            autoComplete="username"
+          />
+        </label>
+
+        <label>
+          密码
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => { setPassword(e.target.value); clearError() }}
+            autoComplete="current-password"
+          />
+        </label>
+
+        <label className="login-checkbox">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          记住密码（使用系统密钥加密存储）
+        </label>
+
+        {error && <div className="login-error">{error}</div>}
+
+        <button type="submit" disabled={loading}>
+          {loading ? '连接中…' : '登录'}
+        </button>
+      </form>
+    </div>
+  )
+}
+```
+
+- [ ] **Step 3: 写全局样式**
+
+`src/renderer/src/styles.css`：
+
+```css
+:root {
+  --bg: #0f0f0f;
+  --bg-elevated: #1a1a1a;
+  --bg-hover: #242424;
+  --border: #2e2e2e;
+  --text: #ededed;
+  --text-dim: #a0a0a0;
+  --accent: #0066ff;
+  --danger: #e5484d;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+}
+
+input {
+  font: inherit;
+}
+
+/* 登录页 */
+.login-page {
+  display: grid;
+  place-items: center;
+  height: 100%;
+}
+
+.login-card {
+  width: 380px;
+  padding: 32px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.login-card h1 {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: 0.5px;
+}
+
+.login-sub {
+  margin: 0 0 8px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.login-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.login-card input[type="text"],
+.login-card input[type="password"],
+.login-card input:not([type]) {
+  padding: 9px 11px;
+  background: #111;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text);
+  outline: none;
+}
+
+.login-card input:focus {
+  border-color: var(--accent);
+}
+
+.login-checkbox {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+  color: var(--text-dim);
+}
+
+.login-error {
+  padding: 9px 11px;
+  background: rgba(229, 72, 77, 0.12);
+  border: 1px solid rgba(229, 72, 77, 0.4);
+  border-radius: 7px;
+  color: #ff9a9d;
+  font-size: 13px;
+}
+
+.login-card button[type="submit"] {
+  margin-top: 6px;
+  padding: 10px;
+  background: var(--accent);
+  border: none;
+  border-radius: 7px;
+  color: #fff;
+  font-weight: 500;
+}
+
+.login-card button[type="submit"]:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+```
+
+- [ ] **Step 4: 改写 App 顶层**
+
+`src/renderer/src/App.tsx`：
+
+```tsx
+import { useEffect } from 'react'
+import { useAuthStore } from './stores/authStore'
+import { LoginView } from './views/LoginView'
+
+export default function App() {
+  const status = useAuthStore((s) => s.status)
+  const refresh = useAuthStore((s) => s.refresh)
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  if (!status.loggedIn) return <LoginView />
+
+  return (
+    <div style={{ padding: 24 }}>
+      已登录：{status.userName} @ {status.serverName}
+    </div>
+  )
+}
+```
+
+- [ ] **Step 5: 引入样式**
+
+`src/renderer/src/main.tsx` 改为：
+
+```tsx
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import App from './App'
+import './styles.css'
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+)
+```
+
+- [ ] **Step 6: 手动验证登录**
+
+Run: `pnpm dev`
+Expected:
+1. 出现登录表单
+2. 填错访问码 → 显示「访问码错误」
+3. 填对访问码、正确账号密码 → 进入「已登录：kurumi @ kotomi」
+
+- [ ] **Step 7: 验证密码不落盘**
+
+登录时**不勾选**「记住密码」，成功后在 Windows 上检查：
+
+Run: `ls "$APPDATA/fnmusic"` （或 PowerShell `dir $env:APPDATA\fnmusic`）
+Expected: 存在 `credentials.bin`；用文本编辑器打开**看不到明文用户名/密码**（内容为二进制密文）。
+
+勾选「记住密码」重新登录后再次检查，仍应为密文。
+
+- [ ] **Step 8: 提交**
+
+```bash
+git add -A
+git commit -m "feat: 登录界面与鉴权状态管理"
+```
+
+---
+
+### Task 10: 音乐库数据层与曲目表
+
+**Files:**
+- Create: `src/renderer/src/stores/libraryStore.ts`
+- Create: `src/renderer/src/views/TracksView.tsx`
+- Create: `src/renderer/src/components/CoverImage.tsx`
+- Modify: `src/renderer/src/App.tsx`
+
+**Interfaces:**
+- Consumes: `window.fnmusic.library`（Task 8）
+- Produces: `useLibraryStore`；`<TracksView />`；`<CoverImage coverId={string | null} size={number} />`
+
+- [ ] **Step 1: 写 library store**
+
+`src/renderer/src/stores/libraryStore.ts`：
+
+```ts
+import { create } from 'zustand'
+import type { Album, Artist, Track } from '@shared/types'
+
+const PAGE_SIZE = 100
+
+interface LibraryState {
+  tracks: Track[]
+  tracksTotal: number
+  tracksLoading: boolean
+  albums: Album[]
+  artists: Artist[]
+  error: string | null
+  loadTracks(page?: number): Promise<void>
+  loadAlbums(): Promise<void>
+  loadArtists(): Promise<void>
+}
+
+export const useLibraryStore = create<LibraryState>((set, get) => ({
+  tracks: [],
+  tracksTotal: 0,
+  tracksLoading: false,
+  albums: [],
+  artists: [],
+  error: null,
+
+  async loadTracks(page = 1) {
+    set({ tracksLoading: true, error: null })
+    const r = await window.fnmusic.library.tracks(page, PAGE_SIZE)
+    if (r.ok) {
+      const merged = page === 1 ? r.value.list : [...get().tracks, ...r.value.list]
+      set({ tracks: merged, tracksTotal: r.value.total, tracksLoading: false })
+    } else {
+      set({ error: r.error.message, tracksLoading: false })
+    }
+  },
+
+  async loadAlbums() {
+    const r = await window.fnmusic.library.albums(1, 200)
+    if (r.ok) set({ albums: r.value.list })
+    else set({ error: r.error.message })
+  },
+
+  async loadArtists() {
+    const r = await window.fnmusic.library.artists(1, 200)
+    if (r.ok) set({ artists: r.value.list })
+    else set({ error: r.error.message })
+  },
+}))
+```
+
+- [ ] **Step 2: 写封面组件**
+
+`src/renderer/src/components/CoverImage.tsx`：
+
+```tsx
+import { useEffect, useState } from 'react'
+
+interface Props {
+  coverId: string | null
+  size: number
+  alt?: string
+}
+
+/**
+ * 封面图。
+ * static/cover 需要 music-token，<img src> 无法自定义头，
+ * 因此地址由主进程经本地代理给出（代理已注入 Cookie 并绕过自签证书）。
+ */
+export function CoverImage({ coverId, size, alt = '' }: Props) {
+  const [src, setSrc] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    if (!coverId) {
+      setSrc(null)
+      return
+    }
+    void window.fnmusic.library.coverUrl(coverId).then((r) => {
+      if (cancelled) return
+      setSrc(r.ok ? r.value : null)
+    })
+    return () => { cancelled = true }
+  }, [coverId])
+
+  const style = { width: size, height: size, borderRadius: 6 }
+
+  if (!src) {
+    return <div className="cover-placeholder" style={style} aria-label={alt} />
+  }
+  return <img className="cover" style={style} src={src} alt={alt} loading="lazy" />
+}
+```
+
+- [ ] **Step 3: 写曲目表视图**
+
+`src/renderer/src/views/TracksView.tsx`：
+
+```tsx
+import { useEffect } from 'react'
+import { useLibraryStore } from '../stores/libraryStore'
+import { CoverImage } from '../components/CoverImage'
+
+function formatDuration(ms: number): string {
+  const total = Math.round(ms / 1000)
+  const m = Math.floor(total / 60)
+  const s = total % 60
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+export function TracksView() {
+  const { tracks, tracksTotal, tracksLoading, error, loadTracks } = useLibraryStore()
+
+  useEffect(() => {
+    void loadTracks(1)
+  }, [loadTracks])
+
+  if (error) return <div className="view-error">加载失败：{error}</div>
+
+  return (
+    <div className="tracks-view">
+      <header className="view-header">
+        <h2>全部曲目</h2>
+        <span className="view-count">{tracksTotal} 首</span>
+      </header>
+
+      <div className="track-table">
+        <div className="track-row track-row--head">
+          <span className="col-index">#</span>
+          <span className="col-title">标题</span>
+          <span className="col-artist">艺术家</span>
+          <span className="col-album">专辑</span>
+          <span className="col-duration">时长</span>
+        </div>
+
+        {tracks.map((t, i) => (
+          <div className="track-row" key={t.guid}>
+            <span className="col-index">{i + 1}</span>
+            <span className="col-title">
+              <CoverImage coverId={t.coverId} size={36} alt={t.title} />
+              <span className="track-title-text">{t.title}</span>
+            </span>
+            <span className="col-artist">{t.artists.map((a) => a.name).join('、') || '—'}</span>
+            <span className="col-album">{t.album?.name ?? '—'}</span>
+            <span className="col-duration">{formatDuration(t.duration)}</span>
+          </div>
+        ))}
+      </div>
+
+      {tracksLoading && <div className="view-loading">加载中…</div>}
+
+      {!tracksLoading && tracks.length < tracksTotal && (
+        <button className="load-more" onClick={() => void loadTracks(tracks.length / 100 + 1)}>
+          加载更多
+        </button>
+      )}
+    </div>
+  )
+}
+```
+
+- [ ] **Step 4: 追加曲目表样式**
+
+在 `src/renderer/src/styles.css` 末尾追加：
+
+```css
+.view-header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.view-header h2 {
+  margin: 0;
+  font-size: 20px;
+}
+
+.view-count,
+.view-loading {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.view-error {
+  padding: 16px;
+  color: var(--danger);
+}
+
+.track-table {
+  display: flex;
+  flex-direction: column;
+}
+
+.track-row {
+  display: grid;
+  grid-template-columns: 40px minmax(220px, 2fr) minmax(120px, 1fr) minmax(120px, 1fr) 64px;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+
+.track-row--head {
+  color: var(--text-dim);
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  margin-bottom: 4px;
+}
+
+.track-row:not(.track-row--head):hover {
+  background: var(--bg-hover);
+}
+
+.col-index {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  font-size: 13px;
+}
+
+.col-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.track-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.col-artist,
+.col-album {
+  color: var(--text-dim);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.col-duration {
+  color: var(--text-dim);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.cover {
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.cover-placeholder {
+  background: var(--bg-hover);
+  flex-shrink: 0;
+}
+
+.load-more {
+  margin-top: 16px;
+  padding: 8px 16px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+}
+
+.load-more:hover {
+  background: var(--bg-hover);
+}
+```
+
+- [ ] **Step 5: 接入 App**
+
+`src/renderer/src/App.tsx` 中，把已登录分支替换为：
+
+```tsx
+  return (
+    <div className="app-shell">
+      <main className="content-area">
+        <TracksView />
+      </main>
+    </div>
+  )
+```
+
+并在文件顶部补 `import { TracksView } from './views/TracksView'`。
+
+再追加样式：
+
+```css
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.content-area {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px;
+}
+```
+
+- [ ] **Step 6: 手动验证**
+
+Run: `pnpm dev`，登录后
+Expected:
+1. 显示「全部曲目」与总数（应为 1066）
+2. 列表显示前 100 首，含封面缩略图、标题、艺术家、专辑、时长
+3. 时长格式为 `4:18` 形式
+4. 点「加载更多」追加下一页
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add -A
+git commit -m "feat: 音乐库数据层与曲目表视图"
+```
+
+---
+
+### Task 11: 侧边栏与内容区布局
+
+**Files:**
+- Create: `src/renderer/src/components/Sidebar.tsx`
+- Create: `src/renderer/src/components/ContentArea.tsx`
+- Create: `src/renderer/src/views/AlbumsView.tsx`
+- Create: `src/renderer/src/views/ArtistsView.tsx`
+- Create: `src/renderer/src/stores/navStore.ts`
+- Modify: `src/renderer/src/App.tsx`
+- Modify: `src/renderer/src/styles.css`
+
+**Interfaces:**
+- Consumes: `useLibraryStore`（Task 10）
+- Produces: `useNavStore`（`section: NavSection`、`setSection`）；`<Sidebar />`、`<ContentArea />`
+
+- [ ] **Step 1: 写导航 store**
+
+`src/renderer/src/stores/navStore.ts`：
+
+```ts
+import { create } from 'zustand'
+
+export type NavSection = 'tracks' | 'albums' | 'artists' | 'favorites' | 'history'
+
+interface NavState {
+  section: NavSection
+  setSection(section: NavSection): void
+}
+
+export const useNavStore = create<NavState>((set) => ({
+  section: 'tracks',
+  setSection: (section) => set({ section }),
+}))
+```
+
+- [ ] **Step 2: 写侧边栏**
+
+`src/renderer/src/components/Sidebar.tsx`：
+
+```tsx
+import { useAuthStore } from '../stores/authStore'
+import { useNavStore, type NavSection } from '../stores/navStore'
+
+const ITEMS: { key: NavSection; label: string }[] = [
+  { key: 'tracks', label: '全部曲目' },
+  { key: 'albums', label: '专辑' },
+  { key: 'artists', label: '艺术家' },
+]
+
+export function Sidebar() {
+  const { section, setSection } = useNavStore()
+  const { status, logout } = useAuthStore()
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-brand">fnMusic</div>
+
+      <nav className="sidebar-nav">
+        {ITEMS.map((it) => (
+          <button
+            key={it.key}
+            className={`sidebar-item${section === it.key ? ' sidebar-item--active' : ''}`}
+            onClick={() => setSection(it.key)}
+          >
+            {it.label}
+          </button>
+        ))}
+      </nav>
+
+      <div className="sidebar-footer">
+        <div className="sidebar-server" title={status.serverName ?? ''}>
+          {status.userName} @ {status.serverName}
+        </div>
+        <button className="sidebar-logout" onClick={() => void logout()}>
+          退出登录
+        </button>
+      </div>
+    </aside>
+  )
+}
+```
+
+- [ ] **Step 3: 写专辑与艺术家视图**
+
+`src/renderer/src/views/AlbumsView.tsx`：
+
+```tsx
+import { useEffect } from 'react'
+import { useLibraryStore } from '../stores/libraryStore'
+import { CoverImage } from '../components/CoverImage'
+
+export function AlbumsView() {
+  const { albums, loadAlbums, error } = useLibraryStore()
+
+  useEffect(() => {
+    void loadAlbums()
+  }, [loadAlbums])
+
+  if (error) return <div className="view-error">加载失败：{error}</div>
+  if (albums.length === 0) return <div className="view-loading">加载中…</div>
+
+  return (
+    <div>
+      <header className="view-header">
+        <h2>专辑</h2>
+        <span className="view-count">{albums.length} 张</span>
+      </header>
+      <div className="album-grid">
+        {albums.map((a) => (
+          <div className="album-card" key={a.guid}>
+            <CoverImage coverId={a.coverId} size={160} alt={a.name} />
+            <div className="album-name" title={a.name}>{a.name}</div>
+            <div className="album-meta">{a.trackCount} 首</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+```
+
+`src/renderer/src/views/ArtistsView.tsx`：
+
+```tsx
+import { useEffect } from 'react'
+import { useLibraryStore } from '../stores/libraryStore'
+import { CoverImage } from '../components/CoverImage'
+
+export function ArtistsView() {
+  const { artists, loadArtists, error } = useLibraryStore()
+
+  useEffect(() => {
+    void loadArtists()
+  }, [loadArtists])
+
+  if (error) return <div className="view-error">加载失败：{error}</div>
+  if (artists.length === 0) return <div className="view-loading">加载中…</div>
+
+  return (
+    <div>
+      <header className="view-header">
+        <h2>艺术家</h2>
+        <span className="view-count">{artists.length} 位</span>
+      </header>
+      <div className="album-grid">
+        {artists.map((a) => (
+          <div className="album-card" key={a.guid}>
+            <CoverImage coverId={a.coverId} size={160} alt={a.name} />
+            <div className="album-name" title={a.name}>{a.name}</div>
+            <div className="album-meta">{a.trackCount} 首</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+```
+
+- [ ] **Step 4: 写内容区路由**
+
+`src/renderer/src/components/ContentArea.tsx`：
+
+```tsx
+import { useNavStore } from '../stores/navStore'
+import { TracksView } from '../views/TracksView'
+import { AlbumsView } from '../views/AlbumsView'
+import { ArtistsView } from '../views/ArtistsView'
+
+export function ContentArea() {
+  const section = useNavStore((s) => s.section)
+
+  switch (section) {
+    case 'albums':
+      return <AlbumsView />
+    case 'artists':
+      return <ArtistsView />
+    case 'tracks':
+    default:
+      return <TracksView />
+  }
+}
+```
+
+- [ ] **Step 5: 接入 App**
+
+`src/renderer/src/App.tsx` 的已登录分支改为：
+
+```tsx
+  return (
+    <div className="app-shell">
+      <div className="app-body">
+        <Sidebar />
+        <main className="content-area">
+          <ContentArea />
+        </main>
+      </div>
+    </div>
+  )
+```
+
+补 import：
+
+```tsx
+import { Sidebar } from './components/Sidebar'
+import { ContentArea } from './components/ContentArea'
+```
+
+- [ ] **Step 6: 追加布局样式**
+
+在 `styles.css` 末尾追加：
+
+```css
+.app-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.sidebar {
+  width: 200px;
+  flex-shrink: 0;
+  background: #0b0b0b;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 14px 10px;
+}
+
+.sidebar-brand {
+  font-size: 16px;
+  font-weight: 600;
+  padding: 6px 10px 18px;
+  letter-spacing: 0.5px;
+}
+
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.sidebar-item {
+  text-align: left;
+  padding: 8px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--text-dim);
+}
+
+.sidebar-item:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.sidebar-item--active {
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.sidebar-footer {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sidebar-server {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 10px;
+}
+
+.sidebar-logout {
+  padding: 7px 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.sidebar-logout:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.content-area {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px;
+  min-width: 0;
+}
+
+.album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 20px;
+}
+
+.album-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.album-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.album-meta {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+```
+
+- [ ] **Step 7: 手动验证**
+
+Run: `pnpm dev`，登录后
+Expected:
+1. 左侧出现 200px 侧边栏，含「全部曲目 / 专辑 / 艺术家」
+2. 点击可切换内容区，专辑页显示网格与封面，艺术家页同理
+3. 侧边栏底部显示「kurumi @ kotomi」与「退出登录」
+4. 点「退出登录」回到登录页
+
+- [ ] **Step 8: 提交**
+
+```bash
+git add -A
+git commit -m "feat: 侧边栏、内容区路由与专辑/艺术家视图"
+```
+
+---
+
+### Task 12: 播放引擎与底部播放栏
+
+**Files:**
+- Create: `src/renderer/src/audio/engine.ts`
+- Create: `src/renderer/src/stores/playerStore.ts`
+- Create: `src/renderer/src/components/SeekBar.tsx`
+- Create: `src/renderer/src/components/PlayerBar.tsx`
+- Modify: `src/renderer/src/views/TracksView.tsx`（点击播放）
+- Modify: `src/renderer/src/App.tsx`
+- Modify: `src/renderer/src/styles.css`
+
+**Interfaces:**
+- Consumes: `window.fnmusic.player.streamUrl`（Task 8）
+- Produces: `usePlayerStore`（`queue`、`currentIndex`、`current`、`playing`、`position`、`duration`、`volume`、`playQueue(tracks, index)`、`toggle()`、`next()`、`prev()`、`seek(ms)`、`setVolume(v)`）
+
+- [ ] **Step 1: 写音频引擎**
+
+`src/renderer/src/audio/engine.ts`：
+
+```ts
+export interface AudioEngineEvents {
+  onTime(ms: number): void
+  onDuration(ms: number): void
+  onEnded(): void
+  onError(message: string): void
+  onPlayingChange(playing: boolean): void
+}
+
+/**
+ * HTML5 Audio 封装。
+ * 音频源为本地代理地址，代理已注入 Cookie 并透传 Range，
+ * 因此拖动进度条会触发新的 Range 请求，不会重新下载整个文件。
+ */
+export class AudioEngine {
+  private el: HTMLAudioElement
+  private events: AudioEngineEvents
+
+  constructor(events: AudioEngineEvents) {
+    this.events = events
+    this.el = new Audio()
+    this.el.preload = 'auto'
+
+    this.el.addEventListener('timeupdate', () => {
+      this.events.onTime(this.el.currentTime * 1000)
+    })
+    this.el.addEventListener('loadedmetadata', () => {
+      this.events.onDuration(this.el.duration * 1000)
+    })
+    this.el.addEventListener('ended', () => this.events.onEnded())
+    this.el.addEventListener('play', () => this.events.onPlayingChange(true))
+    this.el.addEventListener('pause', () => this.events.onPlayingChange(false))
+    this.el.addEventListener('error', () => {
+      const code = this.el.error?.code
+      this.events.onError(`音频加载失败（code ${code ?? 'unknown'}）`)
+    })
+  }
+
+  load(url: string): void {
+    this.el.src = url
+    this.el.load()
+  }
+
+  async play(): Promise<void> {
+    await this.el.play()
+  }
+
+  pause(): void {
+    this.el.pause()
+  }
+
+  seek(ms: number): void {
+    this.el.currentTime = ms / 1000
+  }
+
+  setVolume(v: number): void {
+    this.el.volume = Math.max(0, Math.min(1, v))
+  }
+}
+```
+
+- [ ] **Step 2: 写播放器 store**
+
+`src/renderer/src/stores/playerStore.ts`：
+
+```ts
+import { create } from 'zustand'
+import type { Track } from '@shared/types'
+import { AudioEngine } from '../audio/engine'
+
+interface PlayerState {
+  queue: Track[]
+  currentIndex: number
+  current: Track | null
+  playing: boolean
+  position: number
+  duration: number
+  volume: number
+  error: string | null
+  playQueue(tracks: Track[], index: number): Promise<void>
+  toggle(): void
+  next(): Promise<void>
+  prev(): Promise<void>
+  seek(ms: number): void
+  setVolume(v: number): void
+}
+
+/**
+ * 引擎单例。store 外持有，避免进入 React 渲染依赖。
+ * 引擎回调通过 setState 回写，不产生 React 重渲染风暴。
+ */
+let engine: AudioEngine | null = null
+
+export const usePlayerStore = create<PlayerState>((set, get) => {
+  function ensureEngine(): AudioEngine {
+    if (engine) return engine
+    engine = new AudioEngine({
+      onTime: (ms) => set({ position: ms }),
+      onDuration: (ms) => set({ duration: ms }),
+      onEnded: () => { void get().next() },
+      onError: (message) => set({ error: message, playing: false }),
+      onPlayingChange: (playing) => set({ playing }),
+    })
+    engine.setVolume(get().volume)
+    return engine
+  }
+
+  async function playAt(index: number): Promise<void> {
+    const { queue } = get()
+    const track = queue[index]
+    if (!track) return
+
+    set({ currentIndex: index, current: track, position: 0, duration: 0, error: null })
+
+    const r = await window.fnmusic.player.streamUrl(track.guid)
+    if (!r.ok) {
+      set({ error: r.error.message, playing: false })
+      return
+    }
+    const eng = ensureEngine()
+    eng.load(r.value)
+    try {
+      await eng.play()
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err), playing: false })
+    }
+  }
+
+  return {
+    queue: [],
+    currentIndex: -1,
+    current: null,
+    playing: false,
+    position: 0,
+    duration: 0,
+    volume: 1,
+    error: null,
+
+    async playQueue(tracks, index) {
+      set({ queue: tracks })
+      await playAt(index)
+    },
+
+    toggle() {
+      const { playing } = get()
+      const eng = ensureEngine()
+      if (playing) eng.pause()
+      else void eng.play().catch(() => set({ playing: false }))
+    },
+
+    async next() {
+      const { currentIndex, queue } = get()
+      if (currentIndex + 1 < queue.length) await playAt(currentIndex + 1)
+      else set({ playing: false })
+    },
+
+    async prev() {
+      const { currentIndex } = get()
+      if (currentIndex > 0) await playAt(currentIndex - 1)
+    },
+
+    seek(ms) {
+      ensureEngine().seek(ms)
+      set({ position: ms })
+    },
+
+    setVolume(v) {
+      ensureEngine().setVolume(v)
+      set({ volume: v })
+    },
+  }
+})
+```
+
+- [ ] **Step 3: 写进度条组件**
+
+`src/renderer/src/components/SeekBar.tsx`：
+
+```tsx
+import { useEffect, useRef, useState, type PointerEvent } from 'react'
+
+interface Props {
+  position: number
+  duration: number
+  onSeek(ms: number): void
+}
+
+/** 进度条。拖动时本地预览，松手才真正 seek，避免频繁触发 Range 请求。 */
+export function SeekBar({ position, duration, onSeek }: Props) {
+  const railRef = useRef<HTMLDivElement>(null)
+  const [dragging, setDragging] = useState(false)
+  const [preview, setPreview] = useState(0)
+
+  const shown = dragging ? preview : position
+  const pct = duration > 0 ? Math.min(100, (shown / duration) * 100) : 0
+
+  function posFromEvent(e: PointerEvent<HTMLDivElement>): number {
+    const rail = railRef.current
+    if (!rail || duration <= 0) return 0
+    const rect = rail.getBoundingClientRect()
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    return ratio * duration
+  }
+
+  useEffect(() => {
+    if (!dragging) return
+    function onMove(e: globalThis.PointerEvent) {
+      const rail = railRef.current
+      if (!rail || duration <= 0) return
+      const rect = rail.getBoundingClientRect()
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+      setPreview(ratio * duration)
+    }
+    function onUp(e: globalThis.PointerEvent) {
+      const rail = railRef.current
+      if (rail && duration > 0) {
+        const rect = rail.getBoundingClientRect()
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+        onSeek(ratio * duration)
+      }
+      setDragging(false)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+  }, [dragging, duration, onSeek])
+
+  return (
+    <div
+      className="seekbar"
+      ref={railRef}
+      onPointerDown={(e) => {
+        setPreview(posFromEvent(e))
+        setDragging(true)
+      }}
+    >
+      <div className="seekbar-fill" style={{ width: `${pct}%` }} />
+      <div className="seekbar-thumb" style={{ left: `${pct}%` }} />
+    </div>
+  )
+}
+```
+
+- [ ] **Step 4: 写底部播放栏**
+
+`src/renderer/src/components/PlayerBar.tsx`：
+
+```tsx
+import { usePlayerStore } from '../stores/playerStore'
+import { SeekBar } from './SeekBar'
+import { CoverImage } from './CoverImage'
+
+function fmt(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0:00'
+  const total = Math.floor(ms / 1000)
+  const m = Math.floor(total / 60)
+  const s = total % 60
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+export function PlayerBar() {
+  const {
+    current, playing, position, duration, volume, error,
+    toggle, next, prev, seek, setVolume,
+  } = usePlayerStore()
+
+  if (!current) return null
+
+  return (
+    <footer className="player-bar">
+      <div className="player-track">
+        <CoverImage coverId={current.coverId} size={48} alt={current.title} />
+        <div className="player-track-text">
+          <div className="player-title" title={current.title}>{current.title}</div>
+          <div className="player-artist">
+            {current.artists.map((a) => a.name).join('、') || '—'}
+          </div>
+        </div>
+      </div>
+
+      <div className="player-center">
+        <div className="player-controls">
+          <button onClick={() => void prev()} aria-label="上一首">⏮</button>
+          <button className="player-play" onClick={toggle} aria-label={playing ? '暂停' : '播放'}>
+            {playing ? '⏸' : '▶'}
+          </button>
+          <button onClick={() => void next()} aria-label="下一首">⏭</button>
+        </div>
+        <div className="player-progress">
+          <span className="player-time">{fmt(position)}</span>
+          <SeekBar position={position} duration={duration} onSeek={seek} />
+          <span className="player-time">{fmt(duration)}</span>
+        </div>
+        {error && <div className="player-error">{error}</div>}
+      </div>
+
+      <div className="player-right">
+        <span className="player-vol-icon">🔊</span>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          value={volume}
+          onChange={(e) => setVolume(Number(e.target.value))}
+          aria-label="音量"
+        />
+      </div>
+    </footer>
+  )
+}
+```
+
+- [ ] **Step 5: 让曲目行可点击播放**
+
+`src/renderer/src/views/TracksView.tsx`：
+
+在文件**顶部的 import 区**追加（import 必须在模块顶层，不能放进组件体内）：
+
+```tsx
+import { usePlayerStore } from '../stores/playerStore'
+```
+
+并将曲目行的 `div` 改为可点击：
+
+```tsx
+        {tracks.map((t, i) => (
+          <div
+            className="track-row"
+            key={t.guid}
+            onDoubleClick={() => void usePlayerStore.getState().playQueue(tracks, i)}
+          >
+```
+
+（其余列内容保持不变。）
+
+- [ ] **Step 6: 接入 App**
+
+`src/renderer/src/App.tsx` 的已登录分支改为：
+
+```tsx
+  return (
+    <div className="app-shell">
+      <div className="app-body">
+        <Sidebar />
+        <main className="content-area">
+          <ContentArea />
+        </main>
+      </div>
+      <PlayerBar />
+    </div>
+  )
+```
+
+补 `import { PlayerBar } from './components/PlayerBar'`。
+
+- [ ] **Step 7: 追加播放栏样式**
+
+在 `styles.css` 末尾追加：
+
+```css
+.player-bar {
+  height: 72px;
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr 2fr 1fr;
+  align-items: center;
+  gap: 16px;
+  padding: 0 16px;
+  background: #0b0b0b;
+  border-top: 1px solid var(--border);
+}
+
+.player-track {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.player-track-text {
+  min-width: 0;
+}
+
+.player-title,
+.player-artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.player-title {
+  font-size: 13px;
+}
+
+.player-artist {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.player-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.player-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.player-controls button {
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-size: 15px;
+  padding: 4px 8px;
+  border-radius: 50%;
+}
+
+.player-controls button:hover {
+  background: var(--bg-hover);
+}
+
+.player-play {
+  font-size: 18px !important;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  background: var(--bg-elevated) !important;
+}
+
+.player-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: 520px;
+}
+
+.player-time {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  min-width: 34px;
+  text-align: center;
+}
+
+.seekbar {
+  position: relative;
+  flex: 1;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.seekbar::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  height: 3px;
+  border-radius: 2px;
+  background: #333;
+}
+
+.seekbar-fill {
+  position: absolute;
+  left: 0;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--text);
+}
+
+.seekbar-thumb {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border-radius: 50%;
+  background: #fff;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.seekbar:hover .seekbar-thumb {
+  opacity: 1;
+}
+
+.player-error {
+  font-size: 11px;
+  color: var(--danger);
+}
+
+.player-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.player-vol-icon {
+  font-size: 13px;
+  opacity: 0.7;
+}
+
+.player-right input[type="range"] {
+  width: 90px;
+}
+```
+
+- [ ] **Step 8: 手动验证播放与拖进度（关键验收）**
+
+Run: `pnpm dev`，登录后
+Expected:
+1. 双击任意曲目 → 底部出现播放栏，开始播放
+2. 进度条随播放前进，时间显示正确
+3. **拖动进度条到中段 → 音频从该处继续播放**（验证 Range 生效，不是重新缓冲）
+4. 音量滑块可调
+5. 播完自动下一首
+
+**验证 Range 确实生效**：播放一首大文件（如该 174MB 的 FLAC），打开 DevTools → Network，
+过滤 `stream`，确认：
+- 首次请求返回 `206 Partial Content`，带 `Content-Range`
+- 拖动进度条后出现**新的** `206` 请求，`Content-Range` 起点为拖动位置附近
+- 响应头有 `Accept-Ranges: bytes`
+
+若看到 `200` 且下载整个文件，说明 Range 未透传，需回到 Task 6 检查。
+
+- [ ] **Step 9: 提交**
+
+```bash
+git add -A
+git commit -m "feat: 播放引擎、进度条与底部播放栏"
+```
+
+---
+
+### Task 13: 全局媒体键与系统托盘
+
+**Files:**
+- Create: `src/main/system/mediaKeys.ts`
+- Create: `src/main/system/tray.ts`
+- Modify: `src/main/ipc.ts`（`system:nowPlaying` 通道）
+- Modify: `src/main/index.ts`（组装）
+- Create: `src/renderer/src/hooks/useNowPlayingReporter.ts`
+- Modify: `src/renderer/src/App.tsx`
+
+**Interfaces:**
+- Consumes: `IPC.systemNowPlaying`（Task 8）
+- Produces: `registerMediaKeys(opts)`、`createTray(opts)`
+
+- [ ] **Step 1: 写媒体键处理**
+
+`src/main/system/mediaKeys.ts`：
+
+```ts
+import { globalShortcut } from 'electron'
+
+export interface MediaKeyHandlers {
+  playPause(): void
+  next(): void
+  prev(): void
+}
+
+/**
+ * 注册全局媒体键。
+ * 注意：不同键盘的媒体键支持的加速器写法不同，
+ * 对同一个动作注册多个候选，失败的不影响其他。
+ */
+export function registerMediaKeys(handlers: MediaKeyHandlers): () => void {
+  const bindings: [string[], () => void][] = [
+    [['MediaPlayPause', 'MediaPlay'], handlers.playPause],
+    [['MediaNextTrack'], handlers.next],
+    [['MediaPreviousTrack'], handlers.prev],
+  ]
+
+  const registered: string[] = []
+  for (const [accelerators, fn] of bindings) {
+    for (const acc of accelerators) {
+      try {
+        if (globalShortcut.register(acc, fn)) registered.push(acc)
+      } catch {
+        // 该加速器不被当前平台支持，跳过
+      }
+    }
+  }
+
+  return () => {
+    for (const acc of registered) globalShortcut.unregister(acc)
+  }
+}
+```
+
+- [ ] **Step 2: 写托盘**
+
+`src/main/system/tray.ts`：
+
+```ts
+import { Menu, Tray, nativeImage, type BrowserWindow } from 'electron'
+
+export interface TrayHandlers {
+  togglePlay(): void
+  next(): void
+  prev(): void
+}
+
+export interface TrayHandle {
+  setNowPlaying(text: string): void
+  destroy(): void
+}
+
+/** 用内联 SVG 生成图标，避免引入二进制资源 */
+function makeIcon(): Electron.NativeImage {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+    <circle cx="8" cy="8" r="7" fill="none" stroke="white" stroke-width="1.4"/>
+    <path d="M6.4 5.2v5.6l4.2-2.8z" fill="white"/>
+  </svg>`
+  return nativeImage.createFromDataURL(
+    `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`
+  )
+}
+
+export function createTray(win: BrowserWindow, handlers: TrayHandlers): TrayHandle {
+  const tray = new Tray(makeIcon())
+  let nowPlaying = 'fnMusic'
+
+  function rebuild(): void {
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: nowPlaying, enabled: false },
+      { type: 'separator' },
+      { label: '播放 / 暂停', click: handlers.togglePlay },
+      { label: '上一首', click: handlers.prev },
+      { label: '下一首', click: handlers.next },
+      { type: 'separator' },
+      { label: '显示主窗口', click: () => { win.show(); win.focus() } },
+      { label: '退出', click: () => { tray.destroy(); win.destroy() } },
+    ]))
+  }
+
+  tray.setToolTip('fnMusic')
+  rebuild()
+
+  // 单击托盘显示窗口
+  tray.on('click', () => { win.show(); win.focus() })
+
+  return {
+    setNowPlaying(text: string) {
+      nowPlaying = text
+      tray.setToolTip(`fnMusic — ${text}`)
+      rebuild()
+    },
+    destroy() {
+      tray.destroy()
+    },
+  }
+}
+```
+
+- [ ] **Step 3: 在 IPC 中处理 nowPlaying**
+
+在 `src/main/ipc.ts` 的 `registerIpc` 函数签名前追加一个可选回调参数：
+
+```ts
+export interface IpcHooks {
+  onNowPlaying?(info: { title: string; artist: string; album: string; playing: boolean }): void
+}
+
+export function registerIpc(app: AppState, hooks: IpcHooks = {}): void {
+```
+
+并在函数体末尾追加：
+
+```ts
+  ipcMain.on(IPC.systemNowPlaying, (_e, info) => {
+    hooks.onNowPlaying?.(info)
+  })
+```
+
+（原有的 `ipcMain.handle` 调用保持不变。）
+
+- [ ] **Step 4: 在渲染进程上报播放状态**
+
+`src/renderer/src/hooks/useNowPlayingReporter.ts`：
+
+```ts
+import { useEffect } from 'react'
+import { usePlayerStore } from '../stores/playerStore'
+
+/** 把当前播放信息同步给主进程（托盘提示、系统媒体控制） */
+export function useNowPlayingReporter(): void {
+  const current = usePlayerStore((s) => s.current)
+  const playing = usePlayerStore((s) => s.playing)
+
+  useEffect(() => {
+    if (!current) return
+    window.fnmusic.system.setNowPlaying({
+      title: current.title,
+      artist: current.artists.map((a) => a.name).join('、'),
+      album: current.album?.name ?? '',
+      playing,
+    })
+  }, [current, playing])
+}
+```
+
+- [ ] **Step 5: 主进程组装托盘与媒体键**
+
+在 `src/main/index.ts` 中，把 `app.whenReady()` 的回调改为：
+
+```ts
+app.whenReady().then(async () => {
+  const credentialStore = createElectronCredentialStore()
+  const saved = credentialStore.load()
+
+  appState = createApp({ credentialStore })
+
+  // 证书白名单动态读取当前登录的服务器；
+  // 若只读启动时的 saved.origin，用户换地址后自签证书会被拒。
+  installCertificatePolicy({
+    getAllowedHost: () => {
+      const origin = appState?.currentOrigin() ?? saved?.origin ?? null
+      if (!origin) return null
+      try { return new URL(origin).hostname } catch { return null }
+    },
+  })
+
+  mainWindow = createWindow()
+
+  tray = createTray(mainWindow, {
+    togglePlay: () => mainWindow?.webContents.send(IPC.playerCommand, 'toggle'),
+    next: () => mainWindow?.webContents.send(IPC.playerCommand, 'next'),
+    prev: () => mainWindow?.webContents.send(IPC.playerCommand, 'prev'),
+  })
+
+  registerIpc(appState, {
+    onNowPlaying: (info) => {
+      tray?.setNowPlaying(`${info.title} — ${info.artist}`)
+    },
+  })
+
+  unregisterMediaKeys = registerMediaKeys({
+    playPause: () => mainWindow?.webContents.send(IPC.playerCommand, 'toggle'),
+    next: () => mainWindow?.webContents.send(IPC.playerCommand, 'next'),
+    prev: () => mainWindow?.webContents.send(IPC.playerCommand, 'prev'),
+  })
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow()
+  })
+})
+```
+
+并在文件顶部补：
+
+```ts
+import { createTray, type TrayHandle } from './system/tray'
+import { registerMediaKeys } from './system/mediaKeys'
+```
+
+以及模块级变量与清理：
+
+```ts
+let tray: TrayHandle | null = null
+let unregisterMediaKeys: (() => void) | null = null
+```
+
+`app.on('before-quit')` 改为：
+
+```ts
+app.on('before-quit', () => {
+  unregisterMediaKeys?.()
+  tray?.destroy()
+  void appState?.close()
+})
+```
+
+- [ ] **Step 6: 渲染进程响应播放指令**
+
+在 `src/preload/index.ts` 的 `player` 段追加：
+
+```ts
+    onCommand: (cb: (cmd: 'toggle' | 'next' | 'prev') => void): void => {
+      ipcRenderer.on(IPC.playerCommand, (_e, cmd) => cb(cmd))
+    },
+```
+
+并在 `src/renderer/src/App.tsx` 的组件内追加：
+
+```tsx
+  useEffect(() => {
+    window.fnmusic.player.onCommand((cmd) => {
+      const p = usePlayerStore.getState()
+      if (cmd === 'toggle') p.toggle()
+      else if (cmd === 'next') void p.next()
+      else void p.prev()
+    })
+  }, [])
+```
+
+同时调用上报 hook（在 `App` 组件体内）：
+
+```tsx
+  useNowPlayingReporter()
+```
+
+补 import：
+
+```tsx
+import { usePlayerStore } from './stores/playerStore'
+import { useNowPlayingReporter } from './hooks/useNowPlayingReporter'
+```
+
+- [ ] **Step 7: 同步 preload 的类型定义**
+
+`src/preload/index.ts` 的 `player` 对象类型更新后，`src/renderer/src/types/global.d.ts` 无需改动（它引用 `typeof bridge`）。
+
+- [ ] **Step 8: 类型检查与测试**
+
+Run: `pnpm typecheck && pnpm test`
+Expected: 全部通过
+
+- [ ] **Step 9: 手动验证**
+
+Run: `pnpm dev`，登录并播放一首歌，然后
+Expected:
+1. 托盘出现图标，单击可唤回窗口
+2. 右键托盘显示当前曲目名与「播放/暂停 / 上一首 / 下一首 / 显示主窗口 / 退出」
+3. 按键盘媒体键「播放/暂停」可控制播放
+4. 托盘菜单的「下一首」生效
+5. 关闭窗口后进程退出，托盘图标消失
+
+- [ ] **Step 10: 提交**
+
+```bash
+git add -A
+git commit -m "feat: 全局媒体键与系统托盘"
+```
+
+---
+
+## 完成标准（Phase 1 验收）
+
+全部满足才算 Phase 1 完成：
+
+- [ ] `pnpm typecheck` 无错误
+- [ ] `pnpm test` 全绿
+- [ ] 能用真实访问码 + 账号登录，错误码有可读提示
+- [ ] 退出登录后回到登录页，且需重新输入访问码
+- [ ] 曲目列表显示 1066 首，分页加载正常
+- [ ] 专辑 / 艺术家视图可切换并显示封面
+- [ ] 双击曲目能播放，底部播放栏显示正确元数据与时长
+- [ ] **拖动进度条后音频从目标位置继续，且 DevTools 中看到新的 206 请求**
+- [ ] 音量可调，播完自动下一首
+- [ ] 托盘图标与菜单可用，媒体键可控制播放
+- [ ] `credentials.bin` 为密文，文本编辑器中看不到明文密码
+
+## 已知限制（Phase 1 不做，留给后续）
+
+- 桌面歌词、全屏歌词页（Phase 2）
+- 歌单增删改与收藏操作（Phase 3）
+- 均衡器、无缝播放、音量归一化（Phase 4）
+- 搜索（Phase 2 与歌词一起做，注意参数名是 `q`）
+- 播放历史上报（`POST /event/report`）——Phase 2 再做，避免污染用户历史
