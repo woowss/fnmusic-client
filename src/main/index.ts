@@ -10,13 +10,16 @@ function createWindow(): BrowserWindow {
     show: false,
     backgroundColor: '#0f0f0f',
     webPreferences: {
-      // 必须是 .mjs：package.json 里 "type": "module" 会让 electron-vite
-      // 把 preload 输出成 index.mjs。写成 .js 路径解析不到，
-      // 窗口能开但 window.fnmusic 是 undefined，所有 IPC 调用全挂。
-      preload: join(__dirname, '../preload/index.mjs'),
+      // 必须与 electron.vite.config.ts 的 preload 输出格式配套：
+      // sandbox: true 的渲染进程不支持 ESM preload，因此 preload 构建为
+      // CommonJS 的 index.cjs。写成 .mjs 或 .js 都会路径/格式不匹配，
+      // 表现是窗口能开但 window.fnmusic 是 undefined，所有 IPC 静默失效。
+      preload: join(__dirname, '../preload/index.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // 开着沙箱。我们的 preload 只用 contextBridge / ipcRenderer，
+      // 不需要 Node 权限，没有理由放宽。
+      sandbox: true,
     },
   })
 
