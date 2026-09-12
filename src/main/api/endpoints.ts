@@ -1,0 +1,55 @@
+/** API 前缀。基址 = {origin}/music/api/v1 */
+export const API_PREFIX = '/music/api/v1'
+
+/**
+ * 访问码校验端点。
+ * 注意：在【站点根路径】，不在 API_PREFIX 下——放错会拿到 SPA 兜底页。
+ */
+export const ACCESS_CODE_PATH = '/access_code_verify'
+
+export const EP = {
+  // 免鉴权
+  sysConfig: '/sys/config',
+  initState: '/initialization/state',
+
+  // 账号
+  passwordLogin: '/user/password-login',
+  logout: '/user/logout',
+  me: '/user/me',
+  userList: '/user/list',
+
+  // 曲库
+  trackList: '/track/list',
+  trackMetadata: '/track/metadata',
+  albumList: '/album/list',
+  albumDetail: '/album/detail',
+  albumArtistDetail: '/album/artist-detail/list',
+  artistList: '/artist/list',
+  artistListAll: '/artist/list-all',
+  artistDetail: '/artist/detail',
+  trackAlbumDetail: '/track/album-detail/list',
+  trackArtistDetail: '/track/artist-detail/list',
+
+  // 歌单 / 收藏 / 历史
+  playlistList: '/playlist/list',
+  playlistDetail: '/playlist/detail',
+  favoriteList: '/favorite-track/list',
+  playHistoryList: '/play-history/list',
+
+  // 搜索（参数名是 q，不是 keyword；用 keyword 会返回 code 100002）
+  searchTrack: '/search/track',
+  searchAlbum: '/search/album',
+  searchArtist: '/search/artist',
+  searchSuggest: '/search/suggest',
+
+  // 播放
+  stream: '/track/stream',
+  transcode: '/track/transcode',
+  transcodeHeartbeat: '/track/transcode/heartbeat',
+  transcodeQuit: '/track/transcode/quit',
+  hlsPreset: (guid: string) => `/track/hls/${guid}/preset.m3u8`,
+
+  // 歌词 / 封面（歌词参数名是 trackGUID，不是 guid；用 guid 会返回 code 100002）
+  lyricList: '/lyric/list',
+  staticCover: '/static/cover',
+} as const
