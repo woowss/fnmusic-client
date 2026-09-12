@@ -126,18 +126,40 @@ function encodeBase64(value) {
 > **踩坑记录**：`/health` 不存在，用它做基址探测锚点会导致定位失败（v1/v2 探针都栽在这里）。
 > 正确的锚点是 `/track/list` —— 未登录时返回 `code 99999`，能拿到 JSON 即证明命中了后端。
 
-### 3.3 尚待实测（需要登录态）
+### 3.3 登录态验证结果（B1–B6 全部解决）
 
-| # | 待验证 | 影响 |
+| # | 待验证 | 结论 |
 |---|---|---|
-| B1 | `POST /user/password-login` 的请求/响应字段名，token 字段名叫什么 | 登录实现 |
-| B2 | 各列表端点的真实字段名（`guid`/`title`/`durationMs`/`artists`…） | 数据模型 |
-| B3 | `GET /track/stream?guid=` **是否支持 Range**（`Accept-Ranges` / `206`） | 拖进度条能力 |
-| B4 | `GET /lyric/list` 返回结构（是否含逐字） | 歌词功能上限 |
-| B5 | `GET /static/cover` 的参数与返回格式 | 封面显示 |
-| B6 | `POST /track/transcode` 的返回（HLS 地址） | 音质/转码 |
+| B1 | 登录字段与 token 字段名 | **✅** token = `data.userToken`（32 字符），在 JSON body 而非 Set-Cookie |
+| B2 | 列表端点真实字段名 | **✅** 见 `docs/api-contract.md` §3；`duration` 为**毫秒**，`album`/`artists` 内嵌 |
+| B3 | `track/stream` 是否支持 Range | **✅ 完整支持**：`206` + `Accept-Ranges: bytes` + `Content-Range` |
+| B4 | 歌词是否含逐字 | **❌ 只有行级 LRC，无逐字**（见下） |
+| B5 | `static/cover` 返回 | **✅** `image/png`，支持 Range 与缓存 |
+| B6 | `track/transcode` 返回 | **✅** `{status, hlsTime, url}`，url 指向 HLS m3u8 |
 
-**Phase 0 剩余产物**：`docs/api-contract.md`，记录上述 B1–B6 的真实请求与响应样本（凭据脱敏）。
+**鉴权方式实测**：`Cookie: music-token=<token>` 有效；`Bearer`、`X-API-Key`、`Cookie: token` 均无效。
+
+**免鉴权端点**：`/sys/config`、`/initialization/state` 无需 token——用于启动时探测服务器可达性与版本，
+替代不存在的 `/health`。
+
+### 3.4 ⚠️ 重要约束：逐字歌词不可得
+
+`lyric/list` 返回的 `content` 是**标准行级 LRC**，只有行时间戳，没有词级时间标签。
+`isLRC: true`、`offset: 0`。
+
+这直接影响用户选定的「歌词体验」目标：**逐字滚动歌词无法由服务端数据实现**。
+
+可行路径（Phase 2 需决策）：
+
+- **A. 接受行级歌词**，把体验做在别处（歌词匹配纠错、偏移调整、全屏歌词、桌面歌词）
+- **B. 接入第三方歌词源**（`FnMusicEnhance` 插件提供多平台逐字歌词：QQ 的 QRC、酷狗的 KRC、
+  汽水的 timed-lyrics），代价是引入额外服务端依赖
+- **C. 客户端对齐已有逐字数据**：若用户曲库中部分文件自带内嵌逐字歌词，可解析后使用
+
+**本实例规模**（用于性能设计）：曲目 1,066 / 专辑 429 / 艺术家 491 / 收藏 393 / 播放历史 1,016，
+1 个共享音乐库。列表必须分页 + 虚拟滚动。
+
+**Phase 0 产物**：`docs/api-contract.md` —— 完整契约，含实测请求/响应样本与错误码。
 
 ---
 
@@ -309,9 +331,9 @@ function encodeBase64(value) {
 
 | 阶段 | 内容 | 完成标准 |
 |---|---|---|
-| **Phase 0** | 契约验证 | `docs/api-contract.md` 记录真实请求/响应；上述 A1–A9 全部有结论 |
-| **Phase 1** | 能听歌 | 访问码+登录、音乐库浏览、播放、底部播放栏、侧边栏布局、全局媒体键、托盘 |
-| **Phase 2** | 歌词 | 行级/逐字歌词、桌面歌词窗口、歌词匹配与纠错 |
+| **Phase 0** | 契约验证 | ✅ **已完成** —— `docs/api-contract.md` |
+| **Phase 1** | 能听歌 | 访问码+登录、音乐库浏览、播放（含 Range 拖进度）、底部播放栏、侧边栏布局、全局媒体键、托盘 |
+| **Phase 2** | 歌词 | 行级 LRC 渲染、桌面歌词窗口、歌词匹配与纠错、偏移调整（逐字需先决策 §3.4 A/B/C） |
 | **Phase 3** | 库管理 | 歌单增删改、收藏、智能歌单、批量编辑 |
 | **Phase 4** | 音质与观感 | 均衡器、无缝播放、淡入淡出、音量归一化、主题与视觉打磨 |
 
@@ -335,7 +357,7 @@ function encodeBase64(value) {
 
 | 风险 | 影响 | 缓解 |
 |---|---|---|
-| 接口为逆向所得，官方升级可能变更 | 高 | 端点集中于 `ApiClient` 单文件；启动时探测 `/health` 与契约版本；失败时降级提示 |
+| 接口为逆向所得，官方升级可能变更 | 高 | 端点集中于 `ApiClient` 单文件；启动时用 `/sys/config` 探测服务器版本（`serverVersion`/`mediasrvVersion`），版本不符时降级提示 |
 | 自签证书 | 中 | 仅在 `certificate-error` 中对用户配置的主机放行，**不全局关闭校验** |
 | 访问码/密码泄露 | 高 | `safeStorage` 加密；凭据只存主进程；日志脱敏；密码默认不持久化 |
 | 本地流代理被本机其他程序滥用 | 中 | 仅绑定 `127.0.0.1`、随机端口、一次性校验 token |
@@ -346,14 +368,16 @@ function encodeBase64(value) {
 
 ## 10. 未决问题
 
-**已在 Phase 0 解决**：API 基址、访问码机制（cookie 放行）、鉴权失败形态、响应信封、路由结构、
-权威端点清单（82 条）。
+**Phase 0 已全部解决**：API 基址、访问码机制、鉴权方式与失败形态、响应信封、路由结构、
+权威端点清单（82 条）、数据模型、Range 支持、歌词形式、封面、转码、服务器版本、库规模。
 
-**仍待实测**（需登录态，见 §3.3）：
+**进入 Phase 2 前需要决策**：
 
-1. 登录请求/响应的确切字段名，token 字段叫什么（B1）——阻塞登录实现
-2. 各列表端点的真实字段名（B2）——阻塞数据模型与 UI
-3. `track/stream` 是否支持 Range（B3）——决定拖进度条是否需要自建缓存层
-4. `lyric/list` 是否返回逐字歌词（B4）——决定歌词功能上限（Phase 2 的核心卖点）
-5. `static/cover` 的参数与返回（B5）
-6. `track/transcode` 的返回形式（B6）
+1. **逐字歌词走哪条路**（§3.4 的 A/B/C）——影响 Phase 2 是否引入服务端依赖
+2. 是否实现 Phase 3 的歌单写操作（当前库中歌单数为 0，用户可能不用官方歌单体系）
+3. 音频输出设备选择是否需要（Electron 下多设备切换需额外处理）
+
+**实现期需注意**：
+
+- `lyric/list` 的参数名是 `trackGUID`；`search/*` 的参数名是 `q`——两者都容易写错
+- 全量刷新艺术家可一次拉完（491 条 / 80KB），曲目必须分页
