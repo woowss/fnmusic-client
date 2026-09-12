@@ -741,7 +741,10 @@ describe('parseEnvelope', () => {
   })
 
   it('隔离 code 分支：HTTP 200 + code 99999 即判定 unauthorized', () => {
-    const err = captureError(() => parseEnvelope(200, { code: 99999, msg: 'INVALID TOKEN', data: null }))
+    // msg 必须【不】含 INVALID TOKEN。
+    // 若同时带上那串文本，本条会被 msg 分支兜住，
+    // code 分支被改坏时它依然绿——名义上隔离，实际没有。
+    const err = captureError(() => parseEnvelope(200, { code: 99999, msg: 'boom', data: null }))
     expect(err.kind).toBe('unauthorized')
     expect(err.code).toBe(99999)
   })
@@ -885,7 +888,7 @@ export function errorToApiError(err: unknown): ApiError {
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `pnpm vitest run tests/envelope.test.ts`
-Expected: PASS，16 个用例全绿，输出无警告
+Expected: PASS，14 个用例全绿，输出无警告
 
 - [ ] **Step 6: 类型检查**
 
