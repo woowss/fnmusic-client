@@ -11,24 +11,8 @@ const TOKEN = 'a'.repeat(32)
 /** 访问码 cookie 的值：契约规定由服务端在 /access_code_verify 成功时 Set-Cookie 下发 */
 const ACCESS_COOKIE = 'ac123'
 
-/**
- * 本文件所有响应都带 Connection: close。
- *
- * 实测踩过：本文件单独运行时，会以约 1/8~1/40 的概率红一条，失败点是传输层
- * （FnMusicApiError: fetch failed），与断言逻辑无关——即「测试自己会红」这种
- * 最坏的抖动。最符合的机制：fetch 用的 undici 连接池是进程级的、按 origin
- * (host:port) 复用 keep-alive 连接；而每个用例都新起一个端口随机的 mock 服务端，
- * 上一个用例 close() 掐断连接后端口很可能被下一个用例重新拿到，于是从池子里
- * 取到一条已被对端关闭的连接。（本机动态端口范围仅 14k 且 TIME_WAIT 常驻 1.3k+，
- * 属高 churn 环境，易于放大这类竞态。）
- * 只改测试夹具加上本头（连接不再进池）后，同一文件连跑 60 次零抖动。
- * 注意：这是**测试夹具**的抗抖动措施，客户端本身【不该】带 Connection: close。
- */
 function json(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    connection: 'close',
-  })
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
   res.end(JSON.stringify(payload))
 }
 
@@ -51,7 +35,7 @@ function routes(cap: Captured): MockRoute[] {
       method: 'GET',
       path: '/access_code_verify',
       handler: (_r, res) => {
-        res.writeHead(204, { 'set-cookie': `os-access-code=${ACCESS_COOKIE}; Path=/`, connection: 'close' })
+        res.writeHead(204, { 'set-cookie': `os-access-code=${ACCESS_COOKIE}; Path=/` })
         res.end()
       },
     },
@@ -144,7 +128,7 @@ describe('FnMusicClient.login', () => {
     // （"登录失败 = 鉴权失败" 是很自然的错法）照样能通过，而后果是上层
     // 触发重新登录循环——这正是本任务要避免的。
     const srv = await startMockServer([
-      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204, { connection: 'close' }); res.end() } },
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204); res.end() } },
       {
         method: 'POST', path: '/music/api/v1/user/password-login',
         handler: (_r, res) => json(res, 200, { code: 120001, msg: '账号或密码错误', data: null }),
@@ -162,7 +146,7 @@ describe('FnMusicClient.login', () => {
     // 守卫：少了这道判断，jar 里会出现字面量 undefined 的 music-token，
     // hasToken 变 true、后续请求全部 401，故障点与原因相隔极远。
     const srv = await startMockServer([
-      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204, { connection: 'close' }); res.end() } },
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204); res.end() } },
       {
         method: 'POST', path: '/music/api/v1/user/password-login',
         handler: (_r, res) => json(res, 200, { code: 0, msg: '', data: { user: null } }),
@@ -250,5 +234,24 @@ describe('FnMusicClient 鉴权请求', () => {
     expect(cap.postBody).toBe('{"reason":"quit"}')
     expect(cap.postContentType).toContain('application/json')
     expect(cap.postCookie).toContain(`music-token=${TOKEN}`)
+  })
+
+  it('响应体不是 JSON 时归为 server，而不是让 SyntaxError 逃逸', async () => {
+    // 隔离 readJson 的 try/catch。删掉它，JSON.parse 会抛 SyntaxError，
+    // 直接穿透 login()/get() 的错误分类，调用方拿到的是一个
+    // 与 ApiError 无关的异常。
+    const srv = await startMockServer([
+      {
+        method: 'GET',
+        path: '/music/api/v1/track/list',
+        handler: (_r, res) => {
+          res.writeHead(200, { 'content-type': 'text/html' })
+          res.end('<html>not json</html>')
+        },
+      },
+    ])
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'server' })
   })
 })
