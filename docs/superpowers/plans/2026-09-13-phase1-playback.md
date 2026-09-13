@@ -5284,6 +5284,57 @@ git commit -m "feat: 播放引擎、进度条与底部播放栏"
 
 ### Task 13: 全局媒体键与系统托盘
 
+## 评审修复要求（Task 13 第一轮）
+
+**R1（Important）托盘图标必须是 PNG，不能是 SVG——并加非空断言。**
+计划里的 `makeIcon()` 用 SVG data URL，**实测产出空图标**：
+```
+nativeImage.createFromDataURL('data:image/svg+xml;base64,...')
+  → isEmpty() === true, getSize() === { width: 0, height: 0 }
+```
+`nativeImage` 只解 PNG/JPEG。**而空白图标没有任何断言能发现**——
+托盘对象照常构造、`Tray.prototype.*` 照常被调用，运行时取证全绿，
+只是屏幕上什么都没有。这恰好是 Phase 1 验收标准「托盘图标与菜单可用」点名的那一项。
+改为内联 PNG（16×16 + `@2x` 的 32×32），并在 `makeIcon()` 里加
+`if (icon.isEmpty()) throw` 让同类失败永远不可能再静默。
+（计划已把两个已验证非空的 base64 常量写进代码块。）
+
+**R2（Minor）新增的 `ipcMain.on` 处理器要校验载荷形状。**
+它把渲染进程传来的 `info` 不加校验地交给 `hooks.onNowPlaying`，
+后者直接取 `${info.title}`。渲染进程若有 bug 传了 `null`，会在 EventEmitter
+监听器里抛出 → 主进程未捕获异常，没有 try/catch 也没有 `Result` 兜底。
+而该文件的注释恰恰承诺「畸形输入不会造成这种后果」。
+
+**R3（Minor）托盘 `destroy()` 要幂等。**
+用户从托盘菜单点「退出」时，`tray.destroy()` 被调一次，
+随后 `window-all-closed → app.quit() → before-quit` 又调一次，
+而模块级变量从未置空。取证的断言只覆盖了 `app.quit()` 那条路径，
+**用户真正走的那条没被覆盖**。加一个 `destroyed` 标志，或去掉菜单项里那次
+（`before-quit` 已经覆盖）。
+
+**R4（Minor）macOS 的 `activate` 不会重新指向托盘。**
+`createTray(win, …)` 闭包捕获的是当时的 window；`activate` 换掉 `mainWindow`
+后，托盘的「显示主窗口」与单击会 `show()` 一个已销毁的窗口。
+本项目只做 Windows，但这是 Phase 2 的工单而非报告脚注——
+修法是把签名从 `BrowserWindow` 换成 `getWindow()` 访问器。
+
+**R5（Minor）登出状态下按媒体键会往一个看不见的槽位写错误。**
+`toggle()` 在空队列时会 `play()` 一个没有 src 的元素 → 被拒绝 → 写 `error`。
+媒体键在整个进程生命周期内都注册着，所以**在登录页也能触发**。
+加一句 `if (!get().current) return` 即可关掉这一族。
+
+**R6（Minor）`MediaKeyRegistration` 有第三种不可见状态**：
+因已被占用而跳过的加速器既不在 `registered` 也不在 `failed`。
+今天的调用方只有一个，但类型是导出的，读起来像穷举。
+
+**R7（Minor）`PLAYER=1` 那条偶发断言不是本任务的回归，是 Task 12 的断言设计问题。**
+它测的是媒体时间（300ms 拖动窗口内元素 currentTime 走了 +5.28s），
+在忙的机器上会因墙钟延迟而红。改为断言「**是否发生了 seek**」而不是「走了多少秒」：
+检查拖动窗口内没有针对拖动偏移量的新 `streamRequests`，
+或断言 `aria-valuenow` 未变。**重跑才过不算绿**，要记为未决项。
+
+---
+
 **Files:**
 - Create: `src/main/system/mediaKeys.ts`
 - Create: `src/main/system/tray.ts`
@@ -5356,15 +5407,34 @@ export interface TrayHandle {
   destroy(): void
 }
 
-/** 用内联 SVG 生成图标，避免引入二进制资源 */
+/**
+ * 托盘图标：内联 PNG，避免引入二进制资源文件。
+ *
+ * 【必须用 PNG，不能用 SVG】。实测（Electron 33）：
+ *   nativeImage.createFromDataURL('data:image/svg+xml;base64,...')
+ *   → isEmpty() === true，尺寸 0x0 —— 图标是空白的。
+ * nativeImage 只解 PNG / JPEG；SVG 没有解码器。
+ * 而空白图标没有任何断言能发现：托盘对象照常构造、方法照常调用，
+ * 只是屏幕上什么都看不到。
+ *
+ * 同时必须有 `data:image/png;base64,` 前缀：裸 base64 同样是空的。
+ * 下面两个 base64 是程序生成的 16x16 白色圆环+播放三角，已实测非空。
+ */
+const ICON_16_PNG = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAnUlEQVR42q1TwQ3EIAxjhIzQEToSI9wIbMAIjJQRboSO4PbhSC4Hn4NIkVAwdmIgAUiDPADkZ12YmbUfbF8wAA3zaMQMCU4Al4AdQGW61C9iXwQmh10BnYALiSlBk8M28SWEXMZJYVjE2SnapJOII9HhUFdgYaufAUl0kQMImtUTRHwpFHuV9bKFYHmEZROXr3HLQ1p+yls+01/f+QYKO12S8bIuFAAAAABJRU5ErkJggg=='
+
+const ICON_32_PNG = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABE0lEQVR42tWXURHDIAyGKwEJSEACUpCAhDmohEiohElASiX8u93Ru94WMmB0YdzxUkj6JSQhLAAWzdmy2QAIAAhAwvtIeS3kvcMAnspWADvqx55lzLcAsfHHHEjsBSCMG9QKkARlW7bKA3B5+vxtE+RSLQAJVtiKmLEfdIgAsXCOviPFfCF+YgnAMAJ7dnFvnruCTsMBrAytH1BsPKN3fQXgrKeBFY9KXjg2BIbSChbdG71jGf3hDEBMqtW4dKvMjIVJUToDJClSK860JkUjVxeOxZbg80KxuQn1n5MrArhOgCPAOBD3VwA/PwL1IFRPQ/VCpF6K1S+jKa5j9YZkipZsiqZ0irZ8iofJFE+zKR6nl84Hk6h4gpeTYAsAAAAASUVORK5CYII='
+
 function makeIcon(): Electron.NativeImage {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-    <circle cx="8" cy="8" r="7" fill="none" stroke="white" stroke-width="1.4"/>
-    <path d="M6.4 5.2v5.6l4.2-2.8z" fill="white"/>
-  </svg>`
-  return nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`
-  )
+  const icon = nativeImage.createFromDataURL(`data:image/png;base64,${ICON_16_PNG}`)
+  // 高分屏用 @2x 变体，否则 16x16 被放大后发虚
+  icon.addRepresentation({ scaleFactor: 2, dataURL: `data:image/png;base64,${ICON_32_PNG}` })
+
+  // 失败必须【响】而不是静默：空图标只会表现成「托盘里什么都没有」，
+  // 而那是本项目里最难归因的一类症状。
+  if (icon.isEmpty()) {
+    throw new Error('托盘图标为空——检查内联 PNG 是否合法且带 data:image/png;base64, 前缀')
+  }
+  return icon
 }
 
 export function createTray(win: BrowserWindow, handlers: TrayHandlers): TrayHandle {
