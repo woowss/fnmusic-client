@@ -25,6 +25,11 @@
  *                                         滚动归零（R7）——错误分槽的现场靠脚本内部的
  *                                         failTrackList / failAlbumList / slowFailNextTrackList
  *                                         三个开关来造，见第 6 步之后的注释。
+ *   PLAYER=1                            播放引擎 / 进度条 / 底部播放栏（Task 12）
+ *
+ * PLAYER 模式的要害是**拖动进度条必须另发一次 Range 请求**——那正是 Task 6 本地代理
+ * 存在的理由。mock 的 /music/api/v1/track/stream 会按 §4.1 的契约回 206 + Accept-Ranges
+ * + Content-Range，并把每一次收到的 Range 头原样记下来，跑完打印成请求序列。
  */
 
 import { spawn } from 'node:child_process'
@@ -78,6 +83,29 @@ const MISSING_COVER_ID = 'cover-missing'
  * 设 SHELL_NAV=1 时跑 Task 11 的侧边栏 / 内容区路由验证。
  */
 const SHELL_NAV = process.env.SHELL_NAV === '1'
+
+/**
+ * 设 PLAYER=1 时跑 Task 12 的播放验证。
+ */
+const PLAYER = process.env.PLAYER === '1'
+
+// ---------- 假音频（Task 12） ----------
+//
+// 三首特制的曲目，按 guid 区分形态：
+//   track-guid-1 → 长（30 分钟静音 PCM）：拖动进度条时缓冲里不可能有目标偏移，
+//                  才会逼出一次新的 Range 请求
+//   track-guid-2 → 短（1.2 秒）：播完就 ended，用来验证自动下一首
+//   track-guid-4 → 垃圾字节：解不出来，用来验证错误会浮到界面上
+// 其余曲目一律按「长」处理。
+//
+// 字节全部是 PCM 静音（0），所以验证过程不会真的吵到人；
+// 而且整个「文件」是按 Range 现场生成的，不占内存。
+const LONG_SECONDS = 1800
+const SHORT_SECONDS = 1.2
+const WAV_RATE = 44100
+const WAV_CHANNELS = 2
+const WAV_BITS = 16
+const WAV_DATA_BYTES_PER_SEC = WAV_RATE * WAV_CHANNELS * (WAV_BITS / 8)
 
 /** Task 11 的假曲库：专辑 12 张（每 4 张有一张没封面）、艺术家 5 位 */
 const TOTAL_ALBUMS = 12
@@ -149,6 +177,48 @@ function json(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
+/**
+ * 造一个 44 字节的 WAV 头（PCM）。
+ * 时长由 data 段长度推出，Chromium 靠它拿到 duration——进度条没有时长就不可拖。
+ */
+function wavHeader(dataBytes) {
+  const h = Buffer.alloc(44)
+  const blockAlign = WAV_CHANNELS * (WAV_BITS / 8)
+  h.write('RIFF', 0, 'ascii')
+  h.writeUInt32LE(36 + dataBytes, 4)
+  h.write('WAVE', 8, 'ascii')
+  h.write('fmt ', 12, 'ascii')
+  h.writeUInt32LE(16, 16)
+  h.writeUInt16LE(1, 20)                                   // PCM
+  h.writeUInt16LE(WAV_CHANNELS, 22)
+  h.writeUInt32LE(WAV_RATE, 24)
+  h.writeUInt32LE(WAV_RATE * blockAlign, 28)
+  h.writeUInt16LE(blockAlign, 32)
+  h.writeUInt16LE(WAV_BITS, 34)
+  h.write('data', 36, 'ascii')
+  h.writeUInt32LE(dataBytes, 40)
+  return h
+}
+
+/** 取虚拟 WAV 的 [offset, offset+len) 字节：44 字节头之后全是 0（静音） */
+function wavSlice(header, offset, len) {
+  const buf = Buffer.alloc(len)
+  const from = Math.max(offset, 0)
+  const to = offset + len
+  if (from < header.length) {
+    const n = Math.min(to, header.length) - from
+    header.copy(buf, from - offset, from, from + n)
+  }
+  return buf
+}
+
+/** 按 guid 决定这一首要放什么 */
+function streamKind(guid) {
+  if (guid === 'track-guid-2') return 'short'
+  if (guid === 'track-guid-4') return 'garbage'
+  return 'long'
+}
+
 /** 1×1 的合法 PNG，用作封面字节 */
 const FAKE_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -169,6 +239,13 @@ const seen = {
   albumPages: [], albumSizes: [], artistPages: [], artistSizes: [],
   /** R1(b)：慢失败的那次曲目请求「发出去了」几次、「失败响应落地了」几次 */
   trackSlowRequested: 0, trackSlowFailed: 0,
+  /**
+   * Task 12：每次 /track/stream 收到的 guid 与 Range 头（原样），
+   * 以及实际回出去的区间与状态码。拖进度条是否真的另发了 Range 请求，
+   * 全靠这两条序列对照着看。
+   */
+  streamRequests: [],
+  streamServed: [],
 }
 
 /** 造一首假曲目。字段形状对齐 @shared/types 的 Track。 */
@@ -349,6 +426,82 @@ async function startMockNas() {
       const list = []
       for (let n = start + 1; n <= Math.min(start + size, TOTAL_ARTISTS); n++) list.push(fakeArtist(n))
       json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_ARTISTS } })
+      return
+    }
+    // ---- Task 12：音频流（§4.1：支持 Range，206 + Accept-Ranges + Content-Range） ----
+    if (url.pathname === '/music/api/v1/track/stream') {
+      const guid = url.searchParams.get('guid') ?? ''
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : null
+      // 原样记下来：跑完要打印这条序列，证明拖动确实另发了一次带新起点的 Range。
+      // cookie 也一起记：Range 请求必须是【带凭据的】，否则证明不了走的是代理。
+      seen.streamRequests.push({
+        guid, range: rangeHeader,
+        cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : null,
+      })
+
+      if (streamKind(guid) === 'garbage') {
+        // 解不出来的字节：<audio> 只会给一个 error 事件，不会静默无声。
+        const body = Buffer.alloc(2048)
+        for (let i = 0; i < body.length; i++) body[i] = (i * 37) & 0xff
+        res.writeHead(200, {
+          'content-type': 'audio/wav', 'content-length': String(body.length), 'accept-ranges': 'bytes',
+        })
+        res.end(body)
+        return
+      }
+
+      const seconds = streamKind(guid) === 'short' ? SHORT_SECONDS : LONG_SECONDS
+      const dataBytes = Math.round(seconds * WAV_DATA_BYTES_PER_SEC)
+      const header = wavHeader(dataBytes)
+      const total = header.length + dataBytes
+
+      let status = 200
+      let start = 0
+      let end = total - 1
+      if (rangeHeader) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim())
+        if (!m) {
+          res.writeHead(416, { 'content-range': `bytes */${total}` })
+          res.end()
+          return
+        }
+        const s = m[1] === '' ? null : Number(m[1])
+        const e = m[2] === '' ? null : Number(m[2])
+        if (s === null) { start = Math.max(0, total - (e ?? 0)); end = total - 1 }
+        else { start = s; end = e === null ? total - 1 : Math.min(e, total - 1) }
+        if (start >= total || start > end) {
+          res.writeHead(416, { 'content-range': `bytes */${total}` })
+          res.end()
+          return
+        }
+        status = 206
+      }
+
+      const outHeaders = {
+        'content-type': 'audio/wav',
+        'content-length': String(end - start + 1),
+        'accept-ranges': 'bytes',
+      }
+      if (status === 206) outHeaders['content-range'] = `bytes ${start}-${end}/${total}`
+      seen.streamServed.push({ guid, status, start, end, total, range: rangeHeader })
+      res.writeHead(status, outHeaders)
+      if (req.method === 'HEAD') { res.end(); return }
+
+      // 静音 PCM 现场生成：整个「文件」不落内存，想多大就多大。
+      // 必须等 drain——不背压的话 300MB 会一瞬间灌进 Node 的写缓冲。
+      let closed = false
+      res.on('close', () => { closed = true })
+      let pos = start
+      const step = () => {
+        while (pos <= end && !closed) {
+          const n = Math.min(64 * 1024, end - pos + 1)
+          const ok = res.write(wavSlice(header, pos, n))
+          pos += n
+          if (!ok) { res.once('drain', step); return }
+        }
+        if (!closed) res.end()
+      }
+      step()
       return
     }
     if (url.pathname === '/music/api/v1/static/cover') {
@@ -594,6 +747,17 @@ async function finishMode(verdict) {
   console.log(`track/list 的 page 参数: ${JSON.stringify(seen.trackPages)}`)
   if (seen.albumList) console.log(`album/list 的 page 参数: ${JSON.stringify(seen.albumPages)} size: ${JSON.stringify(seen.albumSizes)}`)
   if (seen.artistList) console.log(`artist/list 的 page 参数: ${JSON.stringify(seen.artistPages)} size: ${JSON.stringify(seen.artistSizes)}`)
+  if (seen.streamRequests.length) {
+    console.log('\nmock 收到的 /track/stream 请求序列（guid + 原样的 Range 头）:')
+    seen.streamRequests.forEach((r, i) => {
+      console.log(`  #${i + 1} guid=${r.guid} range=${r.range ?? '（无）'}`)
+      console.log(`      cookie=${r.cookie ?? '（无）'}`)
+    })
+    console.log('mock 实际回出去的区间:')
+    seen.streamServed.forEach((s, i) => {
+      console.log(`  #${i + 1} ${s.status} ${s.guid} bytes ${s.start}-${s.end}/${s.total}`)
+    })
+  }
   try { app.kill() } catch { /* 已退出 */ }
   await new Promise((r) => server.close(r))
   process.exit(modeOk ? 0 : 1)
@@ -1127,6 +1291,297 @@ try {
     assert('恢复后渲染进程 localStorage / sessionStorage 仍为空', finalSnapshot.localStorage === 0 && finalSnapshot.sessionStorage === 0, `${finalSnapshot.localStorage}/${finalSnapshot.sessionStorage}`)
 
     await finishMode('侧边栏可切换内容区（曲目/专辑/艺术家），三资源错误分槽，登出走 authStore.logout()→libraryStore.reset()')
+  }
+
+  // ======================================================================
+  // Task 12：播放引擎 / 进度条 / 底部播放栏
+  //
+  // 这一节的重头戏是**拖动进度条必须另发一次 Range 请求**。
+  // 它是 Task 6 那个本地代理存在的全部理由，也是最容易被静默破坏的性质：
+  // 代理一旦把 Range 头丢掉、或者把 206 降级成 200，进度条看上去照常动，
+  // 实际却在从 0 重新下载整个文件——只有 mock 这一侧的请求序列看得见。
+  // ======================================================================
+  if (PLAYER) {
+    const rowsReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`播放验证前置：曲目表渲染 ${PAGE_SIZE} 行`, rowsReady === true)
+    assert('双击之前没有播放栏', (await evaluate(ws, `document.querySelector('.player-bar') === null`)) === true)
+
+    // 引擎的 <audio> 元素不在 DOM 里（new Audio() 不挂载），从外面看不见它。
+    // 包一层 window.Audio，把造出来的元素收进 __audioEls：音量、currentTime、
+    // 以及「引擎是不是每次渲染都重建元素」都靠它来查。只在这条验证路径里包。
+    const patched = await evaluate(ws, `(() => {
+      window.__audioEls = []
+      const Orig = window.Audio
+      function Wrapped(...args) {
+        const el = new Orig(...args)
+        window.__audioEls.push(el)
+        return el
+      }
+      Wrapped.prototype = Orig.prototype
+      window.Audio = Wrapped
+      return window.Audio === Wrapped
+    })()`)
+    assert('能把渲染进程的 window.Audio 包一层（否则元素无从观察）', patched === true, patched)
+
+    // 播放中画面一直在重绘（进度条每 250ms 动一次），截图偶尔会超过 cdp() 默认的 20 秒。
+    // 这是抓图超时，不是断言失败——给足时间，别让它把整轮验证带走。
+    const shot = async (name) => {
+      const r = await cdp(ws, 'Page.captureScreenshot', { format: 'png' }, 60_000)
+      writeFileSync(`probe-output/${name}.png`, Buffer.from(r.data, 'base64'))
+      console.log(`\n截图: probe-output/${name}.png`)
+    }
+
+    /** 播放栏 + 音频元素的合并快照 */
+    const PLAYER_SNAPSHOT = `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const bar = document.querySelector('.player-bar')
+      const fill = document.querySelector('.seekbar-fill')
+      const el = window.__audioEls && window.__audioEls[0]
+      const rail = document.querySelector('.seekbar')
+      return {
+        barPresent: !!bar,
+        title: text(document.querySelector('.player-title')),
+        titleAttr: document.querySelector('.player-title')?.getAttribute('title') ?? null,
+        artist: text(document.querySelector('.player-artist')),
+        times: [...document.querySelectorAll('.player-time')].map(e => e.textContent.trim()),
+        playLabel: document.querySelector('.player-play')?.getAttribute('aria-label') ?? null,
+        fillPct: fill ? fill.style.width : null,
+        thumbLeft: document.querySelector('.seekbar-thumb')?.style.left ?? null,
+        error: text(document.querySelector('.player-error')),
+        volSliderValue: document.querySelector('.player-right input[type=range]')?.value ?? null,
+        barHeight: bar ? Math.round(bar.getBoundingClientRect().height) : null,
+        barTop: bar ? Math.round(bar.getBoundingClientRect().top) : null,
+        barBorderTop: bar ? getComputedStyle(bar).borderTopWidth : null,
+        barGrid: bar ? getComputedStyle(bar).gridTemplateColumns : null,
+        contentOverflowY: getComputedStyle(document.querySelector('.content-area')).overflowY,
+        horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        audioCount: window.__audioEls ? window.__audioEls.length : -1,
+        audio: el ? {
+          src: el.src,
+          currentTime: Math.round(el.currentTime * 1000) / 1000,
+          duration: Number.isFinite(el.duration) ? Math.round(el.duration * 1000) / 1000 : null,
+          volume: el.volume,
+          paused: el.paused,
+          readyState: el.readyState,
+          errorCode: el.error ? el.error.code : null,
+        } : null,
+        coverPlaceholder: !!document.querySelector('.player-track .cover-placeholder'),
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`
+
+    // ---- 1. 双击第 1 行 → 播放栏出现、标题/歌手正确、真的开始播 ----
+    // track-guid-1 是 30 分钟静音 PCM：足够长，缓冲里不可能装着拖动目标处的那一帧。
+    await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[0].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+
+    const barShown = await waitFor(ws, `document.querySelector('.player-bar') !== null`, 10_000)
+    const playing = await waitFor(ws, `window.__audioEls[0] && window.__audioEls[0].currentTime > 0.3`, 15_000)
+    const p1 = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 双击第 1 行后的播放栏快照:\n${JSON.stringify(p1, null, 2)}`)
+    console.log(`mock 此时收到的 /track/stream: ${JSON.stringify(seen.streamRequests)}`)
+
+    console.log('\n[T12] 断言（双击起播）:')
+    assert('双击曲目行后出现底部播放栏', barShown === true && p1.barPresent === true)
+    assert('播放栏标题是第 1 首', p1.title === '测试曲目 0001', p1.title)
+    assert('标题带 title（长名截断后仍可读）', p1.titleAttr === '测试曲目 0001', p1.titleAttr)
+    assert('播放栏歌手正确（单艺术家）', p1.artist === '歌手丙', p1.artist)
+    assert('音频真的在走（currentTime 已超过 0.3s）', playing === true, p1.audio?.currentTime)
+    assert('引擎拿到了时长（进度条可拖的前提）', p1.audio?.duration !== null && p1.audio.duration > 60, p1.audio?.duration)
+    assert('播放中（元素未暂停、按钮变成「暂停」）', p1.audio?.paused === false && p1.playLabel === '暂停', `${p1.audio?.paused}/${p1.playLabel}`)
+    assert('音频地址走本地代理（127.0.0.1 的 /stream/，不是 mock 服务端）',
+      (() => {
+        if (typeof p1.audio?.src !== 'string') return false
+        const u = new URL(p1.audio.src)
+        return u.hostname === '127.0.0.1' && u.origin !== mockOrigin && u.pathname.startsWith('/stream/')
+      })(), p1.audio?.src)
+    assert('mock 侧确实收到了流请求，且带 music-token（代理注入了凭据）',
+      seen.streamRequests.length > 0 && seen.streamRequests[0].cookie?.includes('music-token') === true,
+      seen.streamRequests[0]?.cookie)
+    assert('首次流请求带 Range，且 mock 回的是 206 + Content-Range',
+      seen.streamRequests[0]?.range !== null
+      && seen.streamServed[0]?.status === 206
+      && seen.streamServed[0]?.range !== null,
+      seen.streamServed[0])
+    // 边框宽度按设备像素取整：这台机器 1px 的边框实测算出 0.666667px
+    // （缩放 1.5），所以只断言「有边框」，不钉死 1px。
+    assert('播放栏高 72px、有上边框', p1.barHeight === 72 && parseFloat(p1.barBorderTop) > 0, `${p1.barHeight}/${p1.barBorderTop}`)
+    assert('内容区仍可滚动（播放栏没有把布局挤坏）', p1.contentOverflowY === 'auto' && p1.horizontalOverflow === false, p1.contentOverflowY)
+    assert('引擎只有一个 <audio> 元素（没有被 React 渲染反复重建）', p1.audioCount === 1, p1.audioCount)
+    assert('渲染进程 localStorage / sessionStorage 为空', p1.storageKeys === 0, p1.storageKeys)
+
+    mkdirSync('probe-output', { recursive: true })
+    await shot('player-bar')
+
+    // ---- 2. 进度条随播放前进 ----
+    const pctOf = (s) => (s === null || s === undefined ? null : Number(String(s).replace('%', '')))
+    const firstFill = pctOf(p1.fillPct) ?? 0
+    const advanced = await waitFor(ws, `(() => {
+      const f = document.querySelector('.seekbar-fill')
+      return !!f && parseFloat(f.style.width) > ${firstFill}
+    })()`, 10_000)
+    const p2 = await evaluate(ws, PLAYER_SNAPSHOT)
+    // 左侧时间是整秒显示的，起播 0.4 秒时它还是 0:00；等它真的翻到 1 秒再断言，
+    // 否则「时间在走」这条会变成一个假的失败。
+    const timeAdvanced = await waitFor(ws, `(() => {
+      const t = document.querySelector('.player-time')
+      return !!t && t.textContent.trim() !== '0:00'
+    })()`, 10_000)
+    const p2b = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 进度条: ${p1.fillPct} → ${p2b.fillPct}，时间显示 ${JSON.stringify(p1.times)} → ${JSON.stringify(p2b.times)}`)
+
+    console.log('\n[T12] 断言（进度条前进）:')
+    assert('进度条填充宽度随播放增长（不是钉死在 0）', advanced === true && pctOf(p2.fillPct) > firstFill, `${p1.fillPct} → ${p2.fillPct}`)
+    assert('左侧时间在走（m:ss 格式）', timeAdvanced === true && p2b.times[0] !== p1.times[0] && /^\d+:\d{2}$/.test(p2b.times[0]), `${p1.times[0]} → ${p2b.times[0]}`)
+    assert('右侧显示总时长（30:00）', p2b.times[1] === '30:00', p2b.times[1])
+
+    // ---- 3. 拖动进度条 → 必须另发一次带新起点的 Range 请求（本节的关键验收） ----
+    const railBox = await evaluate(ws, `(() => {
+      const r = document.querySelector('.seekbar').getBoundingClientRect()
+      return { left: r.left, y: r.top + r.height / 2, width: r.width }
+    })()`)
+    const requestsBeforeSeek = seen.streamRequests.length
+    const fromX = railBox.left + railBox.width * 0.2
+    const toX = railBox.left + railBox.width * 0.6
+    console.log(`\n[T12] 拖动进度条: 从 x=${Math.round(fromX)} 拖到 x=${Math.round(toX)}（轨道 ${Math.round(railBox.left)}..${Math.round(railBox.left + railBox.width)}，约 20% → 60%）`)
+
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: fromX, y: railBox.y, button: 'left', buttons: 1, clickCount: 1 })
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: fromX + (toX - fromX) / 2, y: railBox.y, button: 'left', buttons: 1 })
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: toX, y: railBox.y, button: 'left', buttons: 1 })
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: toX, y: railBox.y, button: 'left', buttons: 0, clickCount: 1 })
+
+    const newRangeRequest = await waitForMock(() => seen.streamRequests.length > requestsBeforeSeek, 15_000)
+    await sleep(500)
+    const p3 = await evaluate(ws, PLAYER_SNAPSHOT)
+    const seekRequests = seen.streamRequests.slice(requestsBeforeSeek)
+    const seekServed = seen.streamServed.slice(requestsBeforeSeek)
+    const expectedStart = Math.round(railBox.width > 0 ? 0.6 * (p3.audio?.duration ?? 0) * WAV_DATA_BYTES_PER_SEC : 0)
+
+    console.log(`\n[T12] 拖动后 mock 新收到的 /track/stream 请求（共 ${seekRequests.length} 条）:`)
+    seekRequests.forEach((r, i) => console.log(`  #${i + 1} guid=${r.guid} Range=${r.range ?? '（无）'}`))
+    console.log(`[T12] mock 为新请求回的响应: ${JSON.stringify(seekServed.map((s) => ({ status: s.status, start: s.start, end: s.end, total: s.total })))}`)
+    console.log(`[T12] 拖动落点约在总长的 60% ≈ 字节 ${expectedStart}（30 分钟 × 176400 B/s × 0.6）`)
+    console.log(`[T12] 拖动后的播放状态: ${JSON.stringify({ fillPct: p3.fillPct, times: p3.times, currentTime: p3.audio?.currentTime, duration: p3.audio?.duration })}`)
+
+    // 只认「起点大于 0」的那条：重新从头拉一条 bytes=0- 不算数，
+    // 那正是「代理没透传 Range」时会发生的事。
+    const rangedSeek = seekRequests.find((r) => Number(/^bytes=(\d+)-/.exec(r.range ?? '')?.[1] ?? 0) > 0)
+    const seekStart = rangedSeek ? Number(/^bytes=(\d+)-/.exec(rangedSeek.range)[1]) : null
+
+    console.log('\n[T12] 断言（拖进度条必须另发 Range 请求）:')
+    assert('拖动后 mock 确实收到了【新的】/track/stream 请求', newRangeRequest === true && seekRequests.length > 0, seekRequests)
+    assert('新请求带 Range 头（不是无 Range 的全量重下）', rangedSeek !== undefined, seekRequests.map((r) => r.range))
+    assert('新 Range 的起点是拖动落点附近（不是又从头开始）',
+      seekStart !== null && seekStart > 0.3 * expectedStart && seekStart < 1.5 * expectedStart,
+      `Range 起点 ${seekStart} vs 期望 ≈ ${expectedStart}`)
+    assert('mock 对新请求回 206 而不是 200（Content-Range 起点即 Range 起点）',
+      seekServed.some((s) => s.status === 206 && s.start === seekStart), seekServed)
+    assert('拖动后播放头真的跳到了目标处（不是慢慢播过去的）',
+      (p3.audio?.currentTime ?? 0) > 0.3 * (p3.audio?.duration ?? 0), `${p3.audio?.currentTime} / ${p3.audio?.duration}`)
+    assert('拖动后进度条填充过半（UI 与播放头一致）', pctOf(p3.fillPct) > 50, p3.fillPct)
+    assert('拖动过程中没有报错', p3.error === null, p3.error)
+
+    await shot('player-seek')
+
+    // ---- 4. 音量滑块改的是 <audio> 元素的 volume ----
+    await evaluate(ws, `(() => {
+      const el = document.querySelector('.player-right input[type=range]')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, '0.35')
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      return true
+    })()`)
+    const volApplied = await waitFor(ws, `window.__audioEls[0] && Math.abs(window.__audioEls[0].volume - 0.35) < 0.001`, 8000)
+    const p4 = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 音量: 滑块=${p4.volSliderValue} <audio>.volume=${p4.audio?.volume}`)
+
+    console.log('\n[T12] 断言（音量）:')
+    assert('拖音量滑块改了音频元素的 volume（不是只改了自己的 state）', volApplied === true && p4.audio?.volume === 0.35, p4.audio?.volume)
+    assert('音量滑块自身的值同步为 0.35', p4.volSliderValue === '0.35', p4.volSliderValue)
+
+    // 顺手把元素音量降到 0：后面的用例还要继续放，别让机器真的出声。
+    // （字节本身是静音 PCM，这一步是双保险。）
+    await evaluate(ws, `(() => {
+      const el = document.querySelector('.player-right input[type=range]')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, '0')
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      return true
+    })()`)
+    const silenced = await waitFor(ws, `window.__audioEls[0] && window.__audioEls[0].volume === 0`, 5000)
+    assert('能把元素音量压到 0（验证过程真的出声时用它静音）', silenced === true, (await evaluate(ws, `window.__audioEls[0].volume`)))
+
+    // ---- 5. 播完自动下一首 ----
+    // 双击第 2 行（track-guid-2，1.2 秒的短文件）。真的播到 ended，
+    // 不是手动把 ended 事件打进去——那只能证明监听器接上了，证明不了「播到头会翻页」。
+    const beforeAdvance = seen.streamRequests.length
+    await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[1].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const secondLoaded = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0002'`, 10_000)
+    console.log(`\n[T12] 双击第 2 行（1.2 秒的短文件）: 播放栏标题已切到第 2 首 = ${secondLoaded}`)
+
+    const advancedToNext = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0003'`, 20_000)
+    const p5 = await evaluate(ws, PLAYER_SNAPSHOT)
+    const advanceRequests = seen.streamRequests.slice(beforeAdvance)
+    console.log(`[T12] 自动续播: 标题=${p5.title} 元素 currentTime=${p5.audio?.currentTime} duration=${p5.audio?.duration} 播放中=${p5.audio?.paused === false}`)
+    console.log(`[T12] 这一段的 /track/stream 请求: ${JSON.stringify(advanceRequests.map((r) => ({ guid: r.guid, range: r.range })))}`)
+
+    console.log('\n[T12] 断言（自动下一首）:')
+    assert('双击第 2 行后播放栏切到第 2 首', secondLoaded === true)
+    assert('1.2 秒的曲目播完后自动切到第 3 首（真的走进了 ended，不是手动触发）', advancedToNext === true, p5.title)
+    assert('第 3 首也真的起播了（换源播放成功，不是停在上一首的残骸）',
+      p5.audio?.paused === false && (p5.audio?.duration ?? 0) > 60 && p5.audio?.src?.includes('track-guid-3') === true,
+      `${p5.audio?.paused}/${p5.audio?.duration}/${p5.audio?.src}`)
+    assert('自动续播期间没有报错', p5.error === null, p5.error)
+    assert('全程只有一个 <audio> 元素（换曲没有重建引擎）', p5.audioCount === 1, p5.audioCount)
+
+    // ---- 6. 错误路径：解不出来的流必须浮到界面上 ----
+    // track-guid-4 是垃圾字节。以前最糟的形态是「点了没反应」——静默无声。
+    await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[3].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const errorShown = await waitFor(ws, `document.querySelector('.player-error') !== null`, 15_000)
+    const p6 = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 双击第 4 行（坏流）后:\n${JSON.stringify({ title: p6.title, error: p6.error, playLabel: p6.playLabel, paused: p6.audio?.paused, errorCode: p6.audio?.errorCode, src: p6.audio?.src }, null, 2)}`)
+    console.log(`[T12] mock 收到的最后一条流请求: ${JSON.stringify(seen.streamRequests[seen.streamRequests.length - 1])}`)
+
+    console.log('\n[T12] 断言（错误路径）:')
+    assert('坏流在界面上报错（不是静默什么都不发生）', errorShown === true && typeof p6.error === 'string' && p6.error.length > 0, p6.error)
+    assert('报错文案点名了失败（音频加载失败 / 媒体错误）',
+      p6.error.includes('音频加载失败') || /media|source|supported|load/i.test(p6.error), p6.error)
+    assert('错误时按钮回到「播放」（不能假装还在播）', p6.playLabel === '播放', p6.playLabel)
+    assert('坏流确实打到 mock 上了（不是本地就被拦下）',
+      seen.streamRequests.some((r) => r.guid === 'track-guid-4'), seen.streamRequests.map((r) => r.guid))
+    assert('播放栏仍在（报错不等于把播放器整个拆掉）', p6.barPresent === true)
+    assert('渲染进程 localStorage / sessionStorage 为空', p6.storageKeys === 0, p6.storageKeys)
+
+    await shot('player-error')
+
+    // ---- 7. 顺带观察（不断言）：登出之后播放器会怎样 ----
+    // Task 12 的范围里没有「登出要停播」，但这是唯一能顺手拍到的事实：
+    // playerStore 不随 authStore.logout() / libraryStore.reset() 复位。
+    // 只打印，不判失败——它属于「已知边界」，不属于本任务的验收。
+    await evaluate(ws, `document.querySelector('.sidebar-logout').click(); true`)
+    const backToLogin2 = await waitFor(ws, `document.querySelector('.login-card') !== null`, 12_000)
+    await sleep(1500)
+    const afterLogout = await evaluate(ws, `(() => {
+      const el = window.__audioEls && window.__audioEls[0]
+      return {
+        loginCard: !!document.querySelector('.login-card'),
+        playerBar: !!document.querySelector('.player-bar'),
+        sidebar: !!document.querySelector('.sidebar'),
+        audio: el ? { src: el.src, paused: el.paused, currentTime: Math.round(el.currentTime * 1000) / 1000, errorCode: el.error ? el.error.code : null } : null,
+      }
+    })()`)
+    console.log(`\n[T12] 观察（非断言）：登出回到登录页=${backToLogin2}，之后的播放器状态:\n${JSON.stringify(afterLogout, null, 2)}`)
+
+    await finishMode('播放引擎可用：双击起播、进度条前进、拖进度条另发 Range、音量生效、播完自动下一首、坏流报错')
   }
 
   // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，

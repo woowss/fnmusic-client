@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
 import { CoverImage } from '../components/CoverImage'
 import { LoadError } from '../components/LoadError'
+import { usePlayerStore } from '../stores/playerStore'
 
 function formatDuration(ms: number): string {
   const total = Math.round(ms / 1000)
@@ -74,7 +75,11 @@ export function TracksView() {
         </div>
 
         {tracks.map((t, i) => (
-          <div className="track-row" key={t.guid}>
+          <div
+            className="track-row"
+            key={t.guid}
+            onDoubleClick={() => void usePlayerStore.getState().playQueue(tracks, i)}
+          >
             <span className="col-index">{i + 1}</span>
             <span className="col-title">
               <CoverImage coverId={t.coverId} size={36} alt={t.title} />
