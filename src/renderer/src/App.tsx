@@ -1,7 +1,8 @@
 import { useEffect } from 'react'
 import { useAuthStore } from './stores/authStore'
 import { LoginView } from './views/LoginView'
-import { TracksView } from './views/TracksView'
+import { Sidebar } from './components/Sidebar'
+import { ContentArea } from './components/ContentArea'
 
 export default function App() {
   const status = useAuthStore((s) => s.status)
@@ -15,9 +16,12 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <main className="content-area">
-        <TracksView />
-      </main>
+      <div className="app-body">
+        <Sidebar />
+        <main className="content-area">
+          <ContentArea />
+        </main>
+      </div>
     </div>
   )
 }

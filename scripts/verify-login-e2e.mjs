@@ -20,6 +20,7 @@
  *   FAIL_PAGE=2                         第 2 页第一次失败（重试即成功）→ R1
  *   SHORT_PAGE=2 SHORT_SIZE=40          第 2 页少返 40 行 → R2
  *   MISSING_COVER=1                     部分封面 coverId 在上游 404 → R4
+ *   SHELL_NAV=1                         侧边栏 / 内容区路由 / 专辑·艺术家视图 / 登出（Task 11）
  */
 
 import { spawn } from 'node:child_process'
@@ -69,6 +70,28 @@ const SHORT_SIZE = Number(process.env.SHORT_SIZE ?? '40')
 const MISSING_COVER = process.env.MISSING_COVER === '1'
 const MISSING_COVER_ID = 'cover-missing'
 
+/**
+ * 设 SHELL_NAV=1 时跑 Task 11 的侧边栏 / 内容区路由验证。
+ */
+const SHELL_NAV = process.env.SHELL_NAV === '1'
+
+/** Task 11 的假曲库：专辑 12 张（每 4 张有一张没封面）、艺术家 5 位 */
+const TOTAL_ALBUMS = 12
+const TOTAL_ARTISTS = 5
+const NO_COVER_ALBUMS = Math.floor(TOTAL_ALBUMS / 4)     // n % 4 === 0 → coverId 为 null
+const IMG_ALBUMS = TOTAL_ALBUMS - NO_COVER_ALBUMS
+
+/**
+ * SHELL_NAV 专用的开关：由主流程在「点退出登录之前」打开，
+ * 让【下一个会话】的 /track/list 全部失败。
+ *
+ * 用来把「登出确实走了 authStore.logout() → libraryStore.reset()」变成 DOM 上
+ * 看得见的事实：reset 过 → 上一个会话的 100 行已清空，第 1 页失败只能渲染整屏
+ * 错误框（R17 分支，不渲染计数）；没 reset → 那 100 行还在屏幕上，
+ * 走的是「已有行」的行内提示条分支。
+ */
+let failTrackList = false
+
 /** 一首曲目的封面形态：none = 没有 coverId；missing = 有 coverId 但上游 404；ok = 正常 */
 function coverKind(n) {
   if (n % 7 === 0) return 'none'
@@ -117,6 +140,9 @@ const seen = {
   cover404: 0,
   /** FAIL_PAGE 只拒绝第一次，重试必须能拿到那一页 */
   trackFailed: [],
+  /** Task 11：专辑 / 艺术家端点各被调了几次、带的什么分页参数 */
+  albumList: 0, artistList: 0,
+  albumPages: [], albumSizes: [], artistPages: [], artistSizes: [],
 }
 
 /** 造一首假曲目。字段形状对齐 @shared/types 的 Track。 */
@@ -149,6 +175,35 @@ function fakeTrack(n) {
       path: '/music/fake.flac', size: 1,
     },
     isFavorite: false,
+  }
+}
+
+/** 造一张假专辑。字段形状对齐 @shared/types 的 Album。 */
+function fakeAlbum(n) {
+  return {
+    guid: `album-guid-${n}`,
+    name: `测试专辑 ${String(n).padStart(2, '0')}`,
+    // 每 4 张放一张没有封面的，用来验证占位块这条分支也走到
+    coverId: n % 4 === 0 ? null : 'cover-alpha',
+    releaseDate: null,
+    barcode: null,
+    createdAt: 1,
+    updatedAt: 2,
+    artists: [{ guid: 'artist-guid-1', name: '测试艺术家 1', coverId: null, createdAt: 1, updatedAt: 2 }],
+    trackCount: n * 3,
+  }
+}
+
+/** 造一位假艺术家。字段形状对齐 @shared/types 的 Artist。 */
+function fakeArtist(n) {
+  return {
+    guid: `artist-guid-${n}`,
+    name: `测试艺术家 ${n}`,
+    coverId: 'cover-alpha',
+    createdAt: 1,
+    updatedAt: 2,
+    trackCount: n * 10,
+    albumCount: n,
   }
 }
 
@@ -203,7 +258,7 @@ async function startMockNas() {
       // FAIL_TRACKS：永远失败（开机时 NAS 不可达就是这个形状）。
       // FAIL_TRACKS_ONCE：只失败第一次，用来验证「重试真的能救回来」，
       // 而不只是「重试按钮存在」。
-      if (FAIL_TRACKS || (FAIL_TRACKS_ONCE && seen.trackList === 1)) {
+      if (FAIL_TRACKS || (FAIL_TRACKS_ONCE && seen.trackList === 1) || failTrackList) {
         json(res, 200, { code: 100002, msg: 'mock 参数错误', data: null })
         return
       }
@@ -221,6 +276,30 @@ async function startMockNas() {
       for (let n = start + 1; n <= Math.min(start + returned, TOTAL_TRACKS); n++) list.push(fakeTrack(n))
       seen.trackReturned.push(list.length)
       json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_TRACKS } })
+      return
+    }
+    if (url.pathname === '/music/api/v1/album/list') {
+      seen.albumList += 1
+      const page = Number(url.searchParams.get('page') ?? '1')
+      const size = Number(url.searchParams.get('size') ?? '0')
+      seen.albumPages.push(page)
+      seen.albumSizes.push(size)
+      const start = (page - 1) * size
+      const list = []
+      for (let n = start + 1; n <= Math.min(start + size, TOTAL_ALBUMS); n++) list.push(fakeAlbum(n))
+      json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_ALBUMS } })
+      return
+    }
+    if (url.pathname === '/music/api/v1/artist/list') {
+      seen.artistList += 1
+      const page = Number(url.searchParams.get('page') ?? '1')
+      const size = Number(url.searchParams.get('size') ?? '0')
+      seen.artistPages.push(page)
+      seen.artistSizes.push(size)
+      const start = (page - 1) * size
+      const list = []
+      for (let n = start + 1; n <= Math.min(start + size, TOTAL_ARTISTS); n++) list.push(fakeArtist(n))
+      json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_ARTISTS } })
       return
     }
     if (url.pathname === '/music/api/v1/static/cover') {
@@ -329,6 +408,27 @@ const SNAPSHOT = `(() => {
   }
 })()`
 
+/** 填登录表单并提交（用 React 的原生 setter 触发 onChange）。 */
+async function fillAndSubmitLogin(ws) {
+  const fill = await evaluate(ws, `(() => {
+    const set = (el, v) => {
+      const proto = el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, v)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    const inputs = [...document.querySelectorAll('.login-card input')]
+    if (inputs.length < 4) return 'input 数量不对: ' + inputs.length
+    set(inputs[0], ${JSON.stringify(mockOrigin)})
+    set(inputs[1], ${JSON.stringify(FAKE_CODE)})
+    set(inputs[2], ${JSON.stringify(FAKE_USER)})
+    set(inputs[3], ${JSON.stringify(FAKE_PASS)})
+    return 'filled'
+  })()`)
+  await evaluate(ws, `document.querySelector('.login-card button[type=submit]').click(); true`)
+  return fill
+}
+
 async function findPage() {
   for (let i = 0; i < 40; i++) {
     await sleep(500)
@@ -364,8 +464,13 @@ function assert(label, cond, detail) {
 async function finishMode(verdict) {
   const modeOk = failures.length === 0
   console.log(`\n结论: ${modeOk ? `✅ ${verdict}` : `❌ 有 ${failures.length} 条断言未通过: ${failures.join('; ')}`}`)
-  console.log(`\nmock NAS 收到的请求: ${JSON.stringify({ track_list: seen.trackList, static_cover: seen.cover, cover_404: seen.cover404 })}`)
+  console.log(`\nmock NAS 收到的请求: ${JSON.stringify({
+    track_list: seen.trackList, static_cover: seen.cover, cover_404: seen.cover404,
+    album_list: seen.albumList, artist_list: seen.artistList,
+  })}`)
   console.log(`track/list 的 page 参数: ${JSON.stringify(seen.trackPages)}`)
+  if (seen.albumList) console.log(`album/list 的 page 参数: ${JSON.stringify(seen.albumPages)} size: ${JSON.stringify(seen.albumSizes)}`)
+  if (seen.artistList) console.log(`artist/list 的 page 参数: ${JSON.stringify(seen.artistPages)} size: ${JSON.stringify(seen.artistSizes)}`)
   try { app.kill() } catch { /* 已退出 */ }
   await new Promise((r) => server.close(r))
   process.exit(modeOk ? 0 : 1)
@@ -384,30 +489,351 @@ try {
   const before = await evaluate(ws, `document.body.innerText.trim()`)
   console.log(`\n登录前界面:\n${before.split('\n').map((l) => '  ' + l).join('\n')}`)
 
-  // 填表（用 React 的原生 setter 触发 onChange）
-  const fill = await evaluate(ws, `(() => {
-    const set = (el, v) => {
-      const proto = el instanceof HTMLTextAreaElement
-        ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
-      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, v)
-      el.dispatchEvent(new Event('input', { bubbles: true }))
-    }
-    const inputs = [...document.querySelectorAll('.login-card input')]
-    if (inputs.length < 4) return 'input 数量不对: ' + inputs.length
-    set(inputs[0], ${JSON.stringify(mockOrigin)})
-    set(inputs[1], ${JSON.stringify(FAKE_CODE)})
-    set(inputs[2], ${JSON.stringify(FAKE_USER)})
-    set(inputs[3], ${JSON.stringify(FAKE_PASS)})
-    return 'filled'
-  })()`)
+  // 填表并提交
+  const fill = await fillAndSubmitLogin(ws)
   console.log(`\n填表: ${fill}`)
-
-  // 提交
-  await evaluate(ws, `document.querySelector('.login-card button[type=submit]').click(); true`)
 
   // 等主界面出现
   const transitioned = await waitFor(ws, `!document.querySelector('.login-card')`, 12000)
   assert('登录后离开登录页', transitioned === true)
+
+  // ---- Task 11：侧边栏、内容区路由、专辑/艺术家视图、登出 ----
+  if (SHELL_NAV) {
+    const firstPage = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`登录后默认落在「全部曲目」，渲染 ${PAGE_SIZE} 行`, firstPage === true)
+
+    // ---- 1. 侧边栏骨架 ----
+    const shell = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const bar = document.querySelector('.sidebar')
+      const items = [...document.querySelectorAll('.sidebar-item')]
+      const box = (el) => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } }
+      return {
+        brand: text(document.querySelector('.sidebar-brand')),
+        items: items.map(e => e.textContent.trim()),
+        activeItems: items.filter(e => e.classList.contains('sidebar-item--active')).map(e => e.textContent.trim()),
+        server: text(document.querySelector('.sidebar-server')),
+        serverTitle: document.querySelector('.sidebar-server')?.getAttribute('title') ?? null,
+        logoutText: text(document.querySelector('.sidebar-logout')),
+        barBox: bar ? box(bar) : null,
+        contentBox: document.querySelector('.content-area') ? box(document.querySelector('.content-area')) : null,
+        barBg: bar ? getComputedStyle(bar).backgroundColor : null,
+        barBorderRight: bar ? getComputedStyle(bar).borderRightWidth : null,
+        bodyDisplay: getComputedStyle(document.querySelector('.app-body')).display,
+        contentOverflowY: document.querySelector('.content-area') ? getComputedStyle(document.querySelector('.content-area')).overflowY : null,
+        viewportWidth: window.innerWidth,
+        horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\n[T11] 侧边栏快照:\n${JSON.stringify(shell, null, 2)}`)
+
+    console.log('\n[T11] 断言（侧边栏）:')
+    assert('侧边栏品牌为 fnMusic', shell.brand === 'fnMusic', shell.brand)
+    assert('侧边栏条目为「全部曲目 / 专辑 / 艺术家」', JSON.stringify(shell.items) === JSON.stringify(['全部曲目', '专辑', '艺术家']), shell.items)
+    assert('默认激活项是「全部曲目」且只有一个', JSON.stringify(shell.activeItems) === JSON.stringify(['全部曲目']), shell.activeItems)
+    assert('侧边栏宽 200px', shell.barBox?.w === 200, shell.barBox)
+    assert('侧边栏底部显示「testuser @ mock-nas」', shell.server === `${FAKE_USER} @ ${SERVER_NAME}`, shell.server)
+    assert('服务器文案的 title 为服务器名（截断时仍可读）', shell.serverTitle === SERVER_NAME, shell.serverTitle)
+    assert('存在「退出登录」控件', shell.logoutText === '退出登录', shell.logoutText)
+    assert('app-body 是横向 flex 布局', shell.bodyDisplay === 'flex', shell.bodyDisplay)
+    assert('内容区纵向可滚动', shell.contentOverflowY === 'auto', shell.contentOverflowY)
+    assert('渲染进程 localStorage / sessionStorage 为空', shell.storageKeys === 0, shell.storageKeys)
+
+    // ---- 2. 点「专辑」 ----
+    const albumCovers = IMG_ALBUMS
+    await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '专辑').click(); true`)
+    const albumsSettled = await waitFor(
+      ws,
+      `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS}
+       && document.querySelectorAll('img.cover').length === ${albumCovers}
+       && [...document.querySelectorAll('img.cover')].every(i => i.complete && i.naturalWidth > 0)`,
+      15_000
+    )
+    const albums = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const cards = [...document.querySelectorAll('.album-card')]
+      const items = [...document.querySelectorAll('.sidebar-item')]
+      const area = document.querySelector('.content-area')
+      return {
+        heading: text(document.querySelector('.view-header h2')),
+        count: text(document.querySelector('.view-count')),
+        activeItems: items.filter(e => e.classList.contains('sidebar-item--active')).map(e => e.textContent.trim()),
+        cardCount: cards.length,
+        firstCard: cards.length ? {
+          name: text(cards[0].querySelector('.album-name')),
+          nameTitle: cards[0].querySelector('.album-name')?.getAttribute('title') ?? null,
+          meta: text(cards[0].querySelector('.album-meta')),
+          imgSrc: cards[0].querySelector('img.cover')?.getAttribute('src') ?? null,
+          imgBox: (() => { const r = cards[0].querySelector('img.cover').getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } })(),
+        } : null,
+        lastCardName: cards.length ? text(cards[cards.length - 1].querySelector('.album-name')) : null,
+        coverImgs: document.querySelectorAll('img.cover').length,
+        coverPlaceholders: document.querySelectorAll('.cover-placeholder').length,
+        brokenImgs: [...document.querySelectorAll('img.cover')].filter(i => i.complete && i.naturalWidth === 0).length,
+        gridColumns: getComputedStyle(document.querySelector('.album-grid')).gridTemplateColumns,
+        trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        loadMorePresent: !!document.querySelector('.load-more'),
+        errorBox: text(document.querySelector('.view-error')),
+        scrolled: area.scrollTop,
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\n[T11] 专辑页快照:\n${JSON.stringify(albums, null, 2)}`)
+    console.log(`mock 收到的 album/list: ${seen.albumList} 次，page=${JSON.stringify(seen.albumPages)} size=${JSON.stringify(seen.albumSizes)}`)
+
+    console.log('\n[T11] 断言（专辑页）:')
+    assert('内容区切到专辑页（标题「专辑」）', albums.heading === '专辑', albums.heading)
+    assert(`计数显示 ${TOTAL_ALBUMS} 张`, albums.count === `${TOTAL_ALBUMS} 张`, albums.count)
+    assert('激活项切到「专辑」', JSON.stringify(albums.activeItems) === JSON.stringify(['专辑']), albums.activeItems)
+    assert(`专辑网格渲染 ${TOTAL_ALBUMS} 张卡片`, albumsSettled === true && albums.cardCount === TOTAL_ALBUMS, albums.cardCount)
+    assert('卡片名与首尾顺序正确', albums.firstCard?.name === '测试专辑 01' && albums.lastCardName === '测试专辑 12', `${albums.firstCard?.name} .. ${albums.lastCardName}`)
+    assert('名字带 title（长名截断后仍可读）', albums.firstCard?.nameTitle === '测试专辑 01', albums.firstCard?.nameTitle)
+    assert('曲目数来自 trackCount（首张 3 首）', albums.firstCard?.meta === '3 首', albums.firstCard?.meta)
+    assert(`有封面的 ${albumCovers} 张渲染为缩略图且真的加载成功`, albums.coverImgs === albumCovers && albums.brokenImgs === 0, `${albums.coverImgs} broken=${albums.brokenImgs}`)
+    assert(`无封面的 ${NO_COVER_ALBUMS} 张渲染为占位块`, albums.coverPlaceholders === NO_COVER_ALBUMS, albums.coverPlaceholders)
+    assert('封面为 160×160', albums.firstCard?.imgBox?.w === 160 && albums.firstCard?.imgBox?.h === 160, albums.firstCard?.imgBox)
+    assert('封面地址走本地代理（127.0.0.1，不是 mock 服务端）',
+      (() => { const s = albums.firstCard?.imgSrc; if (!s) return false; const u = new URL(s); return u.hostname === '127.0.0.1' && u.origin !== mockOrigin })() === true,
+      albums.firstCard?.imgSrc)
+    assert('网格是多列布局（不是单列堆叠）', (albums.gridColumns ?? '').trim().split(/\s+/).length > 1, albums.gridColumns)
+    assert('切走后曲目表已卸载（没有残留行 / 没有「加载更多」）', albums.trackRows === 0 && albums.loadMorePresent === false, `${albums.trackRows}/${albums.loadMorePresent}`)
+    assert('专辑页无错误', albums.errorBox === null, albums.errorBox)
+    assert('album/list 只被调用 1 次，page=1 size=200', seen.albumList === 1 && seen.albumPages[0] === 1 && seen.albumSizes[0] === 200, `${seen.albumList} ${seen.albumPages} ${seen.albumSizes}`)
+    assert('切到专辑页不影响 track/list（没有被重新拉取）', seen.trackList === 1, seen.trackList)
+    assert('渲染进程 localStorage / sessionStorage 为空', albums.storageKeys === 0, albums.storageKeys)
+
+    mkdirSync('probe-output', { recursive: true })
+    const shotAlbums = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/shell-albums.png', Buffer.from(shotAlbums.data, 'base64'))
+    console.log('\n截图: probe-output/shell-albums.png')
+
+    // ---- 3. 点「艺术家」 ----
+    await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '艺术家').click(); true`)
+    const artistsSettled = await waitFor(
+      ws,
+      `document.querySelectorAll('.album-card').length === ${TOTAL_ARTISTS}
+       && [...document.querySelectorAll('img.cover')].length === ${TOTAL_ARTISTS}
+       && [...document.querySelectorAll('img.cover')].every(i => i.complete && i.naturalWidth > 0)`,
+      15_000
+    )
+    const artists = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const cards = [...document.querySelectorAll('.album-card')]
+      const items = [...document.querySelectorAll('.sidebar-item')]
+      return {
+        heading: text(document.querySelector('.view-header h2')),
+        count: text(document.querySelector('.view-count')),
+        activeItems: items.filter(e => e.classList.contains('sidebar-item--active')).map(e => e.textContent.trim()),
+        cardCount: cards.length,
+        names: cards.map(c => text(c.querySelector('.album-name'))),
+        metas: cards.map(c => text(c.querySelector('.album-meta'))),
+        coverImgs: document.querySelectorAll('img.cover').length,
+        coverPlaceholders: document.querySelectorAll('.cover-placeholder').length,
+        gridColumns: getComputedStyle(document.querySelector('.album-grid')).gridTemplateColumns,
+        trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        errorBox: text(document.querySelector('.view-error')),
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\n[T11] 艺术家页快照:\n${JSON.stringify(artists, null, 2)}`)
+    console.log(`mock 收到的 artist/list: ${seen.artistList} 次，page=${JSON.stringify(seen.artistPages)} size=${JSON.stringify(seen.artistSizes)}`)
+
+    console.log('\n[T11] 断言（艺术家页）:')
+    assert('内容区切到艺术家页（标题「艺术家」）', artists.heading === '艺术家', artists.heading)
+    assert(`计数显示 ${TOTAL_ARTISTS} 位`, artists.count === `${TOTAL_ARTISTS} 位`, artists.count)
+    assert('激活项切到「艺术家」', JSON.stringify(artists.activeItems) === JSON.stringify(['艺术家']), artists.activeItems)
+    assert(`艺术家网格渲染 ${TOTAL_ARTISTS} 张卡片且顺序正确`,
+      artistsSettled === true && JSON.stringify(artists.names) === JSON.stringify(Array.from({ length: TOTAL_ARTISTS }, (_, i) => `测试艺术家 ${i + 1}`)),
+      artists.names)
+    assert('曲目数来自 artist.trackCount（首位 10 首）', artists.metas[0] === '10 首', artists.metas[0])
+    assert(`封面 ${TOTAL_ARTISTS} 张全部渲染为缩略图、无占位块`, artists.coverImgs === TOTAL_ARTISTS && artists.coverPlaceholders === 0, `${artists.coverImgs}/${artists.coverPlaceholders}`)
+    assert('艺术家页也是多列网格', (artists.gridColumns ?? '').trim().split(/\s+/).length > 1, artists.gridColumns)
+    assert('专辑卡片已被替换（没有残留专辑名）', !artists.names.includes('测试专辑 01'), artists.names)
+    assert('艺术家页无曲目行残留', artists.trackRows === 0, artists.trackRows)
+    assert('艺术家页无错误', artists.errorBox === null, artists.errorBox)
+    assert('artist/list 只被调用 1 次，page=1 size=200', seen.artistList === 1 && seen.artistPages[0] === 1 && seen.artistSizes[0] === 200, `${seen.artistList} ${seen.artistPages} ${seen.artistSizes}`)
+    assert('切到艺术家页不影响 track/list', seen.trackList === 1, seen.trackList)
+    assert('渲染进程 localStorage / sessionStorage 为空', artists.storageKeys === 0, artists.storageKeys)
+
+    const shotArtists = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/shell-artists.png', Buffer.from(shotArtists.data, 'base64'))
+    console.log('\n截图: probe-output/shell-artists.png')
+
+    // ---- 4. 点回「全部曲目」：必须回到曲目表且不重复行 ----
+    await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '全部曲目').click(); true`)
+    const backToTracks = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    const tracks = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const titles = rows.map(r => r.querySelector('.track-title-text').textContent.trim())
+      return {
+        heading: text(document.querySelector('.view-header h2')),
+        count: text(document.querySelector('.view-count')),
+        activeItems: [...document.querySelectorAll('.sidebar-item')].filter(e => e.classList.contains('sidebar-item--active')).map(e => e.textContent.trim()),
+        rowCount: rows.length,
+        firstTitle: titles[0],
+        lastTitle: titles[titles.length - 1],
+        uniqueTitles: new Set(titles).size,
+        duplicateTitles: [...new Set(titles.filter((x, i) => titles.indexOf(x) !== i))],
+        titleMatchesIndex: titles.every((t, i) => t === '测试曲目 ' + String(i + 1).padStart(4, '0')),
+        albumCards: document.querySelectorAll('.album-card').length,
+        coverImgs: document.querySelectorAll('img.cover').length,
+        errorBox: text(document.querySelector('.view-error')),
+        banner: text(document.querySelector('.view-error-banner')),
+        loadMorePresent: !!document.querySelector('.load-more'),
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\n[T11] 切回全部曲目快照:\n${JSON.stringify(tracks, null, 2)}`)
+    console.log(`mock 收到的 /track/list 页码: ${JSON.stringify(seen.trackPages)}`)
+
+    console.log('\n[T11] 断言（切回全部曲目）:')
+    assert('内容区切回曲目表（标题「全部曲目」）', tracks.heading === '全部曲目', tracks.heading)
+    assert('激活项回到「全部曲目」', JSON.stringify(tracks.activeItems) === JSON.stringify(['全部曲目']), tracks.activeItems)
+    assert(`重新渲染 ${PAGE_SIZE} 行（第 1 页）`, backToTracks === true && tracks.rowCount === PAGE_SIZE, tracks.rowCount)
+    assert('没有任何标题出现两次（没有重复行）', tracks.duplicateTitles.length === 0 && tracks.uniqueTitles === tracks.rowCount, tracks.duplicateTitles)
+    assert('第 N 行仍是第 N 首（顺序未乱、未重复追加）', tracks.titleMatchesIndex === true)
+    assert('首行是第 1 首、末行是第 100 首', tracks.firstTitle === '测试曲目 0001' && tracks.lastTitle === `测试曲目 ${String(PAGE_SIZE).padStart(4, '0')}`, `${tracks.firstTitle} .. ${tracks.lastTitle}`)
+    assert('专辑卡片已卸载', tracks.albumCards === 0, tracks.albumCards)
+    assert('总数显示不变', tracks.count === `${TOTAL_TRACKS} 首`, tracks.count)
+    assert('返回曲目表无错误', tracks.errorBox === null && tracks.banner === null, `${tracks.errorBox} | ${tracks.banner}`)
+    assert('「加载更多」回来了（1066 > 100）', tracks.loadMorePresent === true)
+    assert('渲染进程 localStorage / sessionStorage 为空', tracks.storageKeys === 0, tracks.storageKeys)
+
+    const shotBack = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/shell-back-to-tracks.png', Buffer.from(shotBack.data, 'base64'))
+    console.log('\n截图: probe-output/shell-back-to-tracks.png')
+
+    // ---- 5. 退出登录 ----
+    // 关键一击：把「登出按钮确实走了 authStore.logout()」变成 DOM 上看得见的事实。
+    //   - 只调 window.fnmusic.auth.logout()（绕过 authStore）时，主进程会话清了，
+    //     但渲染进程的 status 还是 loggedIn —— App 会一直停在主界面，
+    //     登录页永远不出现。所以「点完回到登录页」本身就排除了直连的写法。
+    //   - 再把【下一个会话】的 /track/list 全部打成失败：reset() 跑过 →
+    //     上个会话的 100 行已被清空，第 1 页失败只能渲染整屏错误框；
+    //     没 reset → 那 100 行还在，走的是「已有行」的行内提示条分支。
+    const logoutPresent = await evaluate(ws, `(() => {
+      const b = document.querySelector('.sidebar-logout')
+      return { present: !!b, text: b ? b.textContent.trim() : null }
+    })()`)
+    assert('侧边栏里有「退出登录」控件', logoutPresent.present === true && logoutPresent.text === '退出登录', logoutPresent.text)
+
+    failTrackList = true
+    await evaluate(ws, `document.querySelector('.sidebar-logout').click(); true`)
+    const backToLogin = await waitFor(ws, `document.querySelector('.login-card') !== null`, 12_000)
+    assert('点「退出登录」后回到登录页（证明走的是 authStore.logout，而非直连 IPC）', backToLogin === true)
+
+    const loggedOut = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      return {
+        loginCard: !!document.querySelector('.login-card'),
+        sidebar: !!document.querySelector('.sidebar'),
+        contentArea: !!document.querySelector('.content-area'),
+        trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        errorBox: text(document.querySelector('.login-error')),
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\n[T11] 登出后快照:\n${JSON.stringify(loggedOut, null, 2)}`)
+    assert('登出后主界面（侧边栏 / 内容区）已卸载', loggedOut.sidebar === false && loggedOut.contentArea === false)
+    assert('登出后曲目行不再存在于 DOM', loggedOut.trackRows === 0, loggedOut.trackRows)
+    assert('登出没有报错', loggedOut.errorBox === null, loggedOut.errorBox)
+    assert('渲染进程 localStorage / sessionStorage 为空', loggedOut.storageKeys === 0, loggedOut.storageKeys)
+
+    const shotLogin = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/shell-logged-out.png', Buffer.from(shotLogin.data, 'base64'))
+    console.log('\n截图: probe-output/shell-logged-out.png')
+
+    // ---- 6. 重新登录：上一个会话的曲目必须已被 reset() 清空 ----
+    const tracksBefore = seen.trackList
+    await fillAndSubmitLogin(ws)
+    const relogged = await waitFor(ws, `document.querySelector('.sidebar') !== null`, 12_000)
+    assert('可以再次登录（回到主界面）', relogged === true)
+
+    // 这一轮的 /track/list 全部失败（failTrackList 仍开着）。
+    // 界面的形状就是 reset() 有没有跑过的判据：
+    //   跑过 → tracks 为空 → 整屏 .view-error，且【不渲染计数】（R17）
+    //   没跑 → 上一个会话的 100 行仍在 → .view-error-banner + 100 行
+    const staleCheck = await waitFor(ws, `document.querySelector('.view-error') !== null`, 15_000)
+    const afterRelogin = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const err = document.querySelector('.view-error')
+      const retry = document.querySelector('.retry')
+      return {
+        fullScreenError: text(err),
+        errorRole: err ? err.getAttribute('role') : null,
+        banner: text(document.querySelector('.view-error-banner')),
+        retryPresent: !!retry,
+        retryText: text(retry),
+        retryDisabled: retry ? retry.disabled : null,
+        rowCount: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        count: text(document.querySelector('.view-count')),
+        countNodePresent: !!document.querySelector('.view-count'),
+        albumCards: document.querySelectorAll('.album-card').length,
+        sidebar: !!document.querySelector('.sidebar'),
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\n[T11] 重新登录后（/track/list 全部失败）:\n${JSON.stringify(afterRelogin, null, 2)}`)
+    console.log(`mock 收到的 /track/list 页码: ${JSON.stringify(seen.trackPages)}（重新登录后又发了 ${seen.trackList - tracksBefore} 次）`)
+
+    console.log('\n[T11] 断言（重新登录后：上一个会话的曲目已被清空）:')
+    assert('新会话确实又调了一次 /track/list', seen.trackList > tracksBefore, seen.trackList)
+    assert('新会话的曲目请求失败 → 渲染整屏错误框', staleCheck === true && afterRelogin.fullScreenError?.startsWith('加载失败：') === true, afterRelogin.fullScreenError)
+    assert('错误框是 role=alert', afterRelogin.errorRole === 'alert', afterRelogin.errorRole)
+    // 这两条合起来就是 reset() 的判据：没有 reset 的话，上一个服务器的 100 行会先渲染出来，
+    // 走的是「已有行」的分支（行数 > 0、有 .view-error-banner、且渲染计数）。
+    assert('R10：上一个会话的曲目行没有留在屏幕上（reset() 把 tracks 清空了）', afterRelogin.rowCount === 0, afterRelogin.rowCount)
+    assert('R10：走的是整屏错误分支，不是「已有行」的行内提示条分支（reset() 把 error/lastPage 一起清了）',
+      afterRelogin.banner === null && afterRelogin.countNodePresent === false, `${afterRelogin.banner} | count=${afterRelogin.count}`)
+    assert('错误态下仍有「重试」且可点', afterRelogin.retryPresent === true && afterRelogin.retryText === '重试' && afterRelogin.retryDisabled === false, `${afterRelogin.retryText}/${afterRelogin.retryDisabled}`)
+    assert('上一个会话的专辑数据也没有被带过来', afterRelogin.albumCards === 0, afterRelogin.albumCards)
+    assert('渲染进程 localStorage / sessionStorage 为空', afterRelogin.storageKeys === 0, afterRelogin.storageKeys)
+
+    const shotRelogin = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/shell-relogin-reset.png', Buffer.from(shotRelogin.data, 'base64'))
+    console.log('\n截图: probe-output/shell-relogin-reset.png')
+
+    // ---- 已知缺陷的现场取证（只打印、不断言） ----
+    // error 是三个加载器共用的一个槽位，而 loadAlbums / loadArtists 与 loadTracks
+    // 不同：它们【不清空】error。AlbumsView 又是无条件 `if (error) return ...`，
+    // 于是「error 已被置位」+「专辑加载成功」同时成立时，专辑页会渲染成一个
+    // 没有重试入口的整屏错误——即使 albums 已经在 store 里。
+    // 此刻恰好是这个条件（曲目失败把 error 置位，而 album/list 正常），
+    // 所以顺手把现象记下来：修好之后这里会变成「12 张卡片」。
+    await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '专辑').click(); true`)
+    await waitFor(ws, `document.querySelector('.view-error') !== null || document.querySelectorAll('.album-card').length > 0`, 12_000)
+    const staleErrorProbe = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      return {
+        fullScreenError: text(document.querySelector('.view-error')),
+        retryPresent: !!document.querySelector('.retry'),
+        albumCards: document.querySelectorAll('.album-card').length,
+        heading: text(document.querySelector('.view-header h2')),
+        count: text(document.querySelector('.view-count')),
+      }
+    })()`)
+    console.log(`\n[T11] ⚠️ 已知缺陷现场取证（error 已被置位 + 专辑加载成功）:\n${JSON.stringify(staleErrorProbe, null, 2)}`)
+    console.log('  （专辑页无重试入口：loadAlbums 成功但不清 error，AlbumsView 无条件按 error 短路——见报告「自审发现」）')
+
+    // 回到曲目表：loadTracks 会在开头清 error，这样下面第 7 步的「重试」才对得上
+    await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '全部曲目').click(); true`)
+    await waitFor(ws, `document.querySelector('.view-error') !== null && document.querySelector('.sidebar') !== null`, 12_000)
+
+    // ---- 7. 关掉失败开关，点「重试」应能恢复 ----
+    failTrackList = false
+    await evaluate(ws, `document.querySelector('.retry').click(); true`)
+    const recovered = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`关掉失败开关后点「重试」恢复为 ${PAGE_SIZE} 行`, recovered === true)
+    const finalSnapshot = await evaluate(ws, SNAPSHOT)
+    console.log(`\n[T11] 恢复后的快照（节选）:\n${JSON.stringify({ rowCount: finalSnapshot.rowCount, first: finalSnapshot.first?.title, lastTitle: finalSnapshot.lastTitle, count: finalSnapshot.count, errorBox: finalSnapshot.errorBox }, null, 2)}`)
+    assert('恢复后错误框消失', finalSnapshot.errorBox === null, finalSnapshot.errorBox)
+    assert('恢复后总数正确', finalSnapshot.count === `${TOTAL_TRACKS} 首`, finalSnapshot.count)
+    assert('恢复后渲染进程 localStorage / sessionStorage 仍为空', finalSnapshot.localStorage === 0 && finalSnapshot.sessionStorage === 0, `${finalSnapshot.localStorage}/${finalSnapshot.sessionStorage}`)
+
+    await finishMode('侧边栏可切换内容区（曲目/专辑/艺术家），登出走 authStore.logout()→libraryStore.reset()')
+  }
 
   // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，
   // **且必须带「重试」**——开机时 NAS 不可达（第 1 页就失败）是最常见的失败，
