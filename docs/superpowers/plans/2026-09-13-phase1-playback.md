@@ -4674,6 +4674,57 @@ git commit -m "feat: 侧边栏、内容区路由与专辑/艺术家视图"
 
 ### Task 12: 播放引擎与底部播放栏
 
+## 评审修复要求（Task 12 第一轮）
+
+三条 Important，都属于同一类：**播放器对外宣称的状态与实际不符**。
+
+**R1（Important）`streamUrl` 失败时必须停掉当前音轨。**
+`playAt` 在 await 之前就写了 `current`，而 `!r.ok` 分支只设 `error`/`playing:false`，
+**从不碰引擎**。后果：上一首继续在响（从未暂停），`timeupdate` 仍在写 `position`
+而 `duration` 停在 0（界面显示 `1:23 / 0:00`），且点 ▶ 是对一个已在播放的元素调 `play()`
+——**不触发 `play` 事件**，于是 `playing` 永远回不到 true，按钮卡死。
+首次就失败时引擎没有 `src`，▶ 直接是死的。
+修：`!r.ok` 时 `pause()` 并清掉引擎的 `src`；或让 `toggle`/`play` 在 `error` 非空时早退。
+（验证脚本覆盖不到这条：它的 `streamUrl` 永远成功，43/43 只覆盖了解码失败路径。）
+
+**R2（Important）队尾按 ⏭ 不能只改 `playing` 而不暂停。**
+`next()` 在队尾执行 `set({ playing: false })` 却没有 `pause()`：
+音轨还在响，按钮翻成 ▶，而且因为 R1 同样的原因（对已播放元素调 `play()` 不触发 `play` 事件），
+**这一首从此无法暂停**。修：队尾时 `pause()` 并同步 `playing`。
+
+**R3（Important）登出必须重置 `playerStore`。**
+`current` 会存活，`error` 只在 `playAt` 里被清，于是重新登录后
+上一会话的曲目连同陈旧错误信息一起出现在播放栏。
+修：加 `playerStore.reset()`，并接进 `authStore.logout()` 的既有清理链
+（那里已经在调 `libraryStore.reset()`）。这是本任务自己新建的状态，不该推给 Task 13。
+
+**R4（Minor）补一个请求代次守卫，关掉 `ended` 与 ⏭ 的子帧竞态。**
+`playAt` 在首个 await 前同步写 `currentIndex`，所以两次 `next()` 不会从同一索引各自前进；
+但 ⏭ 的点击若落在 `ended` 任务的同一个 turn 窗口内，会连跳两首。参照 `libraryStore` 的做法。
+
+**R5（Minor）SeekBar 需要键盘可达。**
+当前是一个裸 `div`，没有 `role="slider"` / `tabIndex` / `aria-valuenow` / 键盘处理，
+**键盘用户完全无法拖动进度**。而播放/音量控件都有 aria-label，对比之下更像疏漏而非取舍。
+
+**R6（Minor）引擎的错误文案是死代码。**
+`engine.ts` 写的 `音频加载失败（code N）` 随后被 `play()` 的拒绝覆盖成浏览器英文
+DOMException（实测输出里胜出的是 `Failed to load because no supported source was found.`）。
+`playAt` 的 catch 里仅在 `error` 仍为空时才写。
+
+**R7（Minor）拖动被取消时进度条会冻住。**
+没有 `pointercancel` 监听也没有 `setPointerCapture`：指针丢失时 `dragging` 停在 true，
+轨道卡在过期预览上直到下一次点击。
+
+**R8（Minor）`prev()` 在索引 0 时是静默空操作**，通常约定是重播当前曲目。
+
+**R9（Minor）验证脚本两处收紧。**
+- `mock 对新请求回 206 而不是 200` 是在断言 mock 自己控制的东西，属同义反复；
+  真正承重的是 mock 记下的 `Range` 头与 `<audio>.currentTime`。
+- 查找器**主动忽略** `bytes=0-` 而不是失败，于是「既重新下载又 seek」的实现也能过。
+  改为断言 seek 窗口内**不存在** `bytes=0-`，才真正证明「不是重新下载」。
+
+---
+
 **Files:**
 - Create: `src/renderer/src/audio/engine.ts`
 - Create: `src/renderer/src/stores/playerStore.ts`
