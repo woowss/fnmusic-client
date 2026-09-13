@@ -2541,7 +2541,12 @@ export interface CertificatePolicyOptions {
 /** 调用方提供的取主机函数可能抛出；抛出按「未配置」处理（fail closed） */
 function safeAllowedHost(opts: CertificatePolicyOptions): string | null {
   try {
-    return opts.getAllowedHost()
+    const v: unknown = opts.getAllowedHost()
+    // 类型系统声明了 string | null，但 Task 8 接的是【用户可编辑的配置文件】。
+    // 手改成数字（如 host: 11026）会让 normalizeHost 抛 TypeError，
+    // 而那不在 try 内 —— 与「getAllowedHost 抛出」是同一个失败模式，
+    // 只是换了输入：callback 不会被调用，请求挂住，异常冒成未捕获异常。
+    return typeof v === 'string' ? v : null
   } catch {
     return null
   }
@@ -2573,7 +2578,13 @@ export function isAllowedHost(host: string | null, allowed: string | null): bool
   // 注意是 falsy 判断而非 null 判断：空串同样是「没配置」，
   // 而 '' === '' 会让它意外走进放行分支。
   if (!host || !allowed) return false
-  return normalizeHost(host) === normalizeHost(allowed)
+  const h = normalizeHost(host)
+  const a = normalizeHost(allowed)
+  // 归一化【之后】还要再判一次空：normalizeHost 可能把不同的非空输入
+  // 都塌缩成空串（'.' 会被 URL 解析出 hostname '.'，再去根点就成了 ''），
+  // 那会让两个无关的值相等。归一化后的空 host 一律拒绝。
+  if (h === '' || a === '') return false
+  return h === a
 }
 
 let installed = false
@@ -2727,7 +2738,7 @@ describe('installCertificatePolicy', () => {
     const net = await loadNet()
     net.installCertificatePolicy({ getAllowedHost: () => null })
     const f = fire('https://nas.local/')
-    f.run(null)
+    f.run()
     expect(f.allowed).toBe(false)
   })
 
@@ -2858,6 +2869,16 @@ git commit -m "feat: 凭据加密存储与自签证书限定策略"
   - `createApp(deps): AppState`，含 `login(input): Promise<Result<AuthStatus>>`、`status(): AuthStatus`、`logout(): void`、`library`/`player` 方法
   - `registerIpc(appState)` 
   - `window.fnmusic` 桥（类型见「跨任务接口契约」）
+
+> **接线 `installCertificatePolicy` 时的两条硬要求**（Task 7 评审留的残余）：
+>
+> 1. `getAllowedHost` 的返回值来自**用户可编辑的配置**，必须当作不可信输入。
+>    `net.ts` 的 `safeAllowedHost` 已加非字符串守卫，但 `app.ts` 侧也应只传
+>    `typeof === 'string'` 的值，或干脆传规范化后的 hostname。
+> 2. `credentials.electron.ts` 用了 `app.getPath('userData')`，**必须在
+>    `app.whenReady()` 之后**构造，否则抛。
+> 3. `installCertificatePolicy` 是幂等的（重复调用只装一次监听器但会更新选项），
+>    调用一次即可，不要放进登录流程里反复调。
 
 - [ ] **Step 1: 写失败的测试（应用层，不依赖 Electron）**
 
