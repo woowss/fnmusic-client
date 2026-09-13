@@ -350,6 +350,37 @@ describe('startStreamRelay', () => {
     expect(r.status).toBe(200)
   })
 
+  it('客户端在等待上游期间就断开，同样不泄漏', async () => {
+    // 隔离「close 监听器挂在 await 之后」这个窗口。
+    // 客户端在 await 上游期间断开时，'close' 事件已经发生过且不会重放；
+    // 若只用 `let clientGone = false` 初始化，这个窗口会被完全漏掉，
+    // 挂起与未 cancel 的 reader 原样复现。
+    let cancelled = false
+
+    const slowUpstream = async (): Promise<Response> => {
+      // 模拟一次到 NAS 的网络往返
+      await new Promise((r) => setTimeout(r, 400))
+      return new Response(
+        new ReadableStream({
+          pull(controller) { controller.enqueue(new Uint8Array(256 * 1024)) },
+          cancel() { cancelled = true },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/flac', 'accept-ranges': 'bytes' } }
+      )
+    }
+
+    handle = await launch({ upstream: slowUpstream })
+
+    const ac = new AbortController()
+    const pending = fetch(handle.url('g1'), { signal: ac.signal }).catch(() => null)
+    await new Promise((r) => setTimeout(r, 100))   // 此刻仍在 await 上游
+    ac.abort()
+    await pending
+    await new Promise((r) => setTimeout(r, 600))
+
+    expect(cancelled).toBe(true)
+  })
+
   it('客户端断开时取消上游 reader，不留挂起的连接', async () => {
     // 隔离 drain/close 竞争与 finally 里的 reader.cancel()。
     // 只等 drain 的实现：客户端断开后 socket 被销毁，write 恒返回 false，

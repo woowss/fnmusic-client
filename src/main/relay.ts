@@ -100,8 +100,19 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
       // 只等 drain 会把本 handler 永久挂起，reader.cancel() 永远不执行，
       // 带着 music-token 的上游连接就会一直挂到 undici 的 bodyTimeout（约 5 分钟）。
       // 因此必须同时监听 'close'。
-      let clientGone = false
-      res.on('close', () => { clientGone = true })
+      //
+      // 【必须用 res.destroyed 初始化，而不是 false】：
+      // 到这里之前已经 await 过一次上游请求（一次到 NAS 的网络往返）。
+      // 客户端若在那个窗口内断开，'close' 事件早已发生过且不会重放，
+      // 后挂的监听器永远收不到——同一个泄漏会原样复现。
+      let clientGone = res.destroyed
+      const onClose = () => {
+        clientGone = true
+        // 若此刻正挂在对上游的 read 上，cancel 能让它立刻返回；
+        // 否则要等到下一个 chunk 或者 bodyTimeout 才发现客户端已经走了。
+        void reader.cancel().catch(() => { /* 已结束，忽略 */ })
+      }
+      res.on('close', onClose)
 
       try {
         for (;;) {
@@ -122,7 +133,9 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
           }
         }
       } finally {
-        // 无论正常读完、客户端断开还是中途抛错，都必须释放上游 reader。
+        // 无论正常读完、客户端断开还是中途抛错，都必须释放上游 reader，
+        // 且监听器不能活得比 handler 久。
+        res.off('close', onClose)
         await reader.cancel().catch(() => { /* 已结束，忽略 */ })
       }
 
