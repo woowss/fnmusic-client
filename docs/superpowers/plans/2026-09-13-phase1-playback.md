@@ -2854,6 +2854,50 @@ git commit -m "feat: 凭据加密存储与自签证书限定策略"
 
 ### Task 8: IPC 层与 preload 桥
 
+## 评审修复要求（Task 8 第一轮）
+
+**R1（Important）凭据注入闭包必须被测试。**
+`app.ts` 给 relay 的上游请求注入 `Cookie`，并在 302 时按同源/跨源决定是否保留它——
+这是整个流代理存在的理由（`<audio>`/`<img>` 自己带不了头）。
+而**当前 mock 的 handler 从不读 `req`：删掉三处 `Cookie`、或把剥离逻辑写反，
+153 个测试全绿**。必须：
+- 让 stream / cover 的 mock 路由断言收到 `Cookie` 含 `music-token=`
+- 补跨源 302 用例：第二跳的 mock 服务端**必须收不到** cookie
+- 补同源 302 用例：第二跳**必须收到** cookie
+
+（「永远保留」那个方向最危险：会把 music-token 交给任意 CDN 主机。）
+
+**R2（Important）`ipc.ts` 与 `preload/index.ts` 并非无法测试。**
+Task 7 的评审已证伪过同一说法——`tests/net.test.ts` 里就有可用的 `vi.mock('electron')` 设施。
+这两个文件至少有两条安全声明需要回归网：
+- `preload` **不暴露 `ipcRenderer`**（只暴露包装好的函数）
+- 8 条 channel → `AppState` 方法的映射正确
+
+新建 `tests/ipc.test.ts` 与 `tests/preload.test.ts`，用同一套 mock 手法。
+
+**R3（Important，plan-mandated）`app.ts` 必须读回已存凭据。**
+Task 9 的 `LoginView` 用 `status.savedUsername` / `status.rememberPassword` 预填表单，
+但 `app.ts` 从不调 `credentialStore.load()`，两个字段永远是 `null` / `false`——预填是死代码。
+在 `createApp` 里读取一次，**只回填用户名与布尔位**，口令与访问码仍留在主进程。
+
+**R4（Important）`credentialStore.save()` 抛错不应把已成功的登录报成失败。**
+当前 save 在状态提交与 relay 启动【之后】执行；它抛出时 catch 返回 `ok:false`，
+而 `status().loggedIn` 已是 `true`——自相矛盾。用 try/catch 包住 save：
+记账失败只意味着「下次要重新登录」，本次会话照常可用。
+
+**R5（Minor）`login()` 失败时清掉 `client`。**
+避免留下「`loggedIn: true` 但 relay 已关」的半状态（Phase 1 的 UI 走不到，
+但 Task 10+ 加服务器切换就会）。
+
+**R6（Minor）`page` / `size` 与 `?coverId=` 的参数传递无覆盖。**
+mock 只按 `pathname` 匹配，丢参数或写反都看不出来。每个端点各加一条捕获断言。
+
+**R7（Minor）并发登录会泄漏一个监听端口。**
+其 token 从未下发，不构成凭据泄漏，但那个孤儿代理会注入**当前**会话的凭据。
+加一个登录代次计数或在途登录守卫。
+
+---
+
 **Files:**
 - Create: `src/shared/ipc.ts`（通道名常量，主进程与 preload 共用，避免两处硬编码不一致）
 - Create: `src/main/app.ts`（应用级单例：客户端、流代理、凭据、登录态）
