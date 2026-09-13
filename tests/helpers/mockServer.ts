@@ -19,7 +19,7 @@ export interface MockServer {
  * （cause.message === 'bad port'），因此监听在这些端口上的 mock 服务端
  * 一定会让用例以 `fetch failed` 变红——和被测代码毫无关系。
  */
-const FETCH_BLOCKED_PORTS = new Set([
+export const FETCH_BLOCKED_PORTS = new Set([
   21, 22, 23, 25, 53, 69, 110, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
   526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995,
   1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,

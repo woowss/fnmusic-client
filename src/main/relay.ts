@@ -1,0 +1,127 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+
+export interface RelayHandle {
+  port: number
+  /** 带一次性令牌的本地播放地址 */
+  url(guid: string): string
+  /** 带一次性令牌的本地封面地址 */
+  coverUrl(coverId: string): string
+  close(): Promise<void>
+}
+
+export interface RelayDeps {
+  /** 音频上游，签名与 fetch 子集一致，便于测试 */
+  upstream: (guid: string, headers: Record<string, string>) => Promise<Response>
+  /** 封面上游 */
+  upstreamCover: (coverId: string) => Promise<Response>
+  /** 一次性令牌，请求必须带 ?t=<token> */
+  token: string
+  /** 测试用；生产不传（等价 0），由系统分配随机端口 */
+  bindPort?: number
+}
+
+/** 只转发这些请求头。整体转发 req.headers 会把同源 cookie / 内部头一并带出去。 */
+const FORWARD_REQUEST_HEADERS = ['range', 'if-range', 'if-none-match', 'if-modified-since']
+/** 只回传这些响应头。缺了 content-range / accept-ranges，播放器就无法拖进度。 */
+const FORWARD_RESPONSE_HEADERS = [
+  'content-type', 'content-length', 'content-range',
+  'accept-ranges', 'etag', 'last-modified', 'cache-control',
+]
+
+const STREAM_ROUTE = /^\/stream\/([^/]+)$/
+const COVER_ROUTE = /^\/cover\/([^/]+)$/
+
+/**
+ * 本地音频流代理。
+ *
+ * 存在的理由：<audio> 元素无法自定义请求头，而 track/stream 需要
+ * Cookie: music-token；实例多为自签证书，渲染进程直连还会被证书校验拦住。
+ * 代理只绑 127.0.0.1 并在主进程内注入凭据。
+ *
+ * 必须原样透传 Range / 206，否则大 FLAC 拖进度条会失效
+ * （播放器退化成从 0 重新下载，而不是跳到目标偏移）。
+ */
+export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+
+      // 先鉴权再路由：未鉴权的请求既不暴露路由表，也不会打到上游。
+      if (url.searchParams.get('t') !== deps.token) {
+        res.writeHead(403)
+        res.end()
+        return
+      }
+
+      type Route = { kind: 'stream'; id: string } | { kind: 'cover'; id: string }
+      let route: Route | null = null
+
+      const streamMatch = STREAM_ROUTE.exec(url.pathname)
+      const coverMatch = COVER_ROUTE.exec(url.pathname)
+      if (streamMatch) route = { kind: 'stream', id: decodeURIComponent(streamMatch[1]) }
+      else if (coverMatch) route = { kind: 'cover', id: decodeURIComponent(coverMatch[1]) }
+
+      if (!route) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+
+      const fwd: Record<string, string> = {}
+      for (const h of FORWARD_REQUEST_HEADERS) {
+        const v = req.headers[h]
+        // 同名头重复时 Node 给数组；Range 只认单值，多值一律丢弃。
+        if (typeof v === 'string') fwd[h] = v
+      }
+
+      const upstreamRes = route.kind === 'stream'
+        ? await deps.upstream(route.id, fwd)
+        : await deps.upstreamCover(route.id)
+
+      const outHeaders: Record<string, string> = {}
+      for (const h of FORWARD_RESPONSE_HEADERS) {
+        const v = upstreamRes.headers.get(h)
+        if (v !== null) outHeaders[h] = v
+      }
+
+      // 状态码原样透传：206 / 404 / 401 都必须能被渲染进程看见。
+      res.writeHead(upstreamRes.status, outHeaders)
+
+      if (req.method === 'HEAD' || !upstreamRes.body) {
+        res.end()
+        return
+      }
+
+      const reader = upstreamRes.body.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!res.write(Buffer.from(value))) {
+          // 大 FLAC 整段推流时必然触发背压，不等待 drain 会让内存无限增长。
+          await new Promise<void>((r) => res.once('drain', () => r()))
+        }
+      }
+      res.end()
+    } catch (err) {
+      // 上游不可达时给一个明确的状态码，别让 <audio> 挂在那里等。
+      if (!res.headersSent) res.writeHead(502)
+      res.end(String((err as Error).message ?? err))
+    }
+  })
+
+  await new Promise<void>((resolve) => server.listen(deps.bindPort ?? 0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  return {
+    port,
+    url: (guid: string) => `http://127.0.0.1:${port}/stream/${encodeURIComponent(guid)}?t=${deps.token}`,
+    coverUrl: (coverId: string) => `http://127.0.0.1:${port}/cover/${encodeURIComponent(coverId)}?t=${deps.token}`,
+    close: () => new Promise<void>((r) => {
+      // 先断开在途连接：<audio> 还在拉流时只调 server.close() 会一直等那条连接
+      // （实测不返回），而 app 层登出 / 换服务器都会 await 这里 —— 会直接挂住。
+      server.closeAllConnections()
+      server.close(() => r())
+    }),
+  }
+}
