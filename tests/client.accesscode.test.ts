@@ -257,7 +257,10 @@ describe('FnMusicClient.verifyAccessCode', () => {
     ])
 
     const client = new FnMusicClient({ origin: srv.baseUrl })
-    // 302 不在 2xx 内，落到「其他非 2xx」分支 → kind=server
-    await expect(client.verifyAccessCode('any')).rejects.toMatchObject({ kind: 'server' })
+    // 302 不在 2xx 内，落到「其他非 2xx」分支 → kind=server。
+    // 必须【同时】断言 status：只断言 kind 的话，302 / 404 / 500 都映射到
+    // 'server'，一旦 /login 路由写错、302 跟到 mock 的 404 兜底，
+    // 本用例会因错误的原因而通过，上面那个变异就静默存活了。
+    await expect(client.verifyAccessCode('any')).rejects.toMatchObject({ kind: 'server', status: 302 })
   })
 })
