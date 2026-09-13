@@ -77,8 +77,7 @@ app.whenReady().then(async () => {
     },
   })
 
-  const win = createWindow()
-  mainWindow = win
+  mainWindow = createWindow()
 
   // 托盘与媒体键都只发指令，不碰业务：播放状态一律由渲染进程的 playerStore
   // 决定。主进程若自己去改播放，就会造出「界面说暂停、引擎还在放」这类
@@ -87,7 +86,9 @@ app.whenReady().then(async () => {
     mainWindow?.webContents.send(IPC.playerCommand, cmd)
   }
 
-  tray = createTray(win, {
+  // 传访问器而不是 win 本身：activate（macOS 关窗不退出）会把 mainWindow 换成新窗口，
+  // 托盘的单击与「显示主窗口」必须指向当时那个，而不是创建托盘时的那个。
+  tray = createTray(() => mainWindow, {
     togglePlay: () => sendCommand('toggle'),
     next: () => sendCommand('next'),
     prev: () => sendCommand('prev'),
@@ -106,9 +107,14 @@ app.whenReady().then(async () => {
     next: () => sendCommand('next'),
     prev: () => sendCommand('prev'),
   })
+  // 第三态（本进程此前已占住的，见 MediaKeyRegistration.skipped）只在非空时打出来：
+  // 今天只有一个调用方，它必然为空，不必每行日志都带一个空段。
+  const skippedLog = mediaKeys.skipped.length
+    ? `；本进程此前已占住: ${mediaKeys.skipped.join(', ')}`
+    : ''
   console.log(
     `媒体键已注册: ${mediaKeys.registered.join(', ') || '（无）'}` +
-    `；未注册: ${mediaKeys.failed.join(', ') || '（无）'}`
+    `；未注册: ${mediaKeys.failed.join(', ') || '（无）'}${skippedLog}`
   )
 
   app.on('activate', () => {

@@ -12,6 +12,15 @@ export interface MediaKeyRegistration {
   /** 本次调用没能拿到的加速器：被占用，或当前平台不认识这个写法 */
   failed: string[]
   /**
+   * 本次调用**刻意没去碰**的加速器：本模块此前已经占住它们了（见 owned）。
+   *
+   * 第三态必须显式列出来，不能只靠前两份名单读出来「剩下的都在这里」：
+   * 前两份说的是「这一次调用对每个候选做了什么」，而这一条说的是
+   * 「本可以做、但为了不拆掉第一次的回调而放弃」。今天的调用方只有一个，
+   * 这一项必然为空——但类型是导出的，读的人不该以为 registered + failed 就是全部。
+   */
+  skipped: string[]
+  /**
    * 注销本次拿到的加速器，重复调用无害。
    * 刻意返回对象而不是裸函数：注册结果是运行期唯一能证明「哪些媒体键真的生效」的
    * 东西，没有它就只能靠「没报错」推断——那正是本项目一直在避免的证据形态。
@@ -43,9 +52,13 @@ export function registerMediaKeys(handlers: MediaKeyHandlers): MediaKeyRegistrat
 
   const registered: string[] = []
   const failed: string[] = []
+  const skipped: string[] = []
   for (const [accelerators, fn] of bindings) {
     for (const acc of accelerators) {
-      if (owned.has(acc)) continue
+      if (owned.has(acc)) {
+        skipped.push(acc)
+        continue
+      }
       try {
         if (globalShortcut.register(acc, fn)) {
           owned.add(acc)
@@ -63,6 +76,7 @@ export function registerMediaKeys(handlers: MediaKeyHandlers): MediaKeyRegistrat
   return {
     registered,
     failed,
+    skipped,
     unregister() {
       for (const acc of registered) {
         // 已经注销过（或被别的持有者接管）的不再碰

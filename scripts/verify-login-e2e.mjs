@@ -61,6 +61,17 @@
  *      进程把「播放/暂停」占住，验证「有加速器拿不到时应用照常启动」。
  *   4. playerCommand 的往返是真的端到端：主进程 webContents.send → preload
  *      监听器 → playerStore → <audio> 元素，全程用渲染进程的 CDP 断言。
+ *
+ * SYSTEM 模式同时覆盖评审修复要求里的现场（R1 / R2 / R3 / R5）：
+ *   - R1：托盘图标是不是空白，**没有任何断言能发现**（托盘照常构造、方法照常被调）。
+ *         这里从运行时产物 out/main/index.js 里取出图标用的 base64，用主进程里
+ *         同一个 nativeImage 解一遍，并拿旧的 SVG 写法做判别力自检（必须是 0×0）。
+ *   - R2：从渲染进程真的发三条畸形的 system:nowPlaying（含 null），
+ *         再看主进程的未捕获异常记录——记录器自己先被一条人造异常验证过。
+ *   - R3：退出走**用户真正走的那条路**（托盘菜单的「退出」），
+ *         而不是 app.quit()：前者会销毁两次托盘（菜单一次、before-quit 一次）。
+ *   - R5：双击任何一行之前先发一条 toggle：那时候没有当前曲目，
+ *         引擎不该被建出来（登录页上按媒体键就是这个状态）。
  */
 
 import { spawn } from 'node:child_process'
@@ -843,7 +854,13 @@ const PROBE_INSTALL = `(() => {
   const fs = require('fs')
   const p = globalThis.__fnmusicProbe = {
     tooltips: [], menus: [], trayDestroyed: 0, unregistered: [], quit: null,
+    /* R2：主进程的未捕获异常。渲染进程的畸形载荷若能把它顶出来，
+       会在 EventEmitter 的监听器里抛——没有 try/catch 也没有 Result 兜底。 */
+    errors: [],
   }
+  process.on('uncaughtException', (err) => {
+    p.errors.push(String((err && err.message) || err))
+  })
   const origTip = Tray.prototype.setToolTip
   Tray.prototype.setToolTip = function (text) {
     p.tooltips.push(text)
@@ -1972,11 +1989,41 @@ try {
     console.log(`\n[T12] 拖动取消: 拖动中 fill=${duringDrag.fillPct}（预览）→ 取消后 fill=${afterCancel.fillPct}（应为实时位置）→ 松手后 fill=${afterRelease.fillPct}`)
     console.log(`[T12] 播放头: 拖动前 ${beforeCancel.audio?.currentTime}s → 取消后 ${afterCancel.audio?.currentTime}s（15% 落点约 ${Math.round(0.15 * (afterCancel.audio?.duration ?? 0))}s）`)
 
+    // R7：判据从「元素时间没动」换成「**有没有为这个落点真正 seek 过**」。
+    // 旧写法拿墙钟做窗口（拖动前记到多少秒、250ms 后差不到 1.5 秒），
+    // 机器一忙就会假红——实测抖动过一次：beforeCancel 记到 5.498s，
+    // 250ms 后拖动中变成 10.779s（+5.28s，恰好是上一次方向键 seek 的落地时延），
+    // 重跑才过。而「重跑才过」不算绿。
+    // 三条新判据与墙钟无关：seek 会另发一次指向落点的 Range 请求（播放本身不会），
+    // 播放头与 aria-valuenow 都不该出现在落点附近。
+    const dragLandingSec = 0.15 * (duringDrag.audio?.duration ?? 0)
+    const landingByte = 44 + dragLandingSec * WAV_DATA_BYTES_PER_SEC
+    const requestsDuringDrag = seen.streamRequests.slice(beforeCancelRequests)
+    /** 「这个窗口里有没有一条请求是奔着落点去的」——seek 会另发一条，播放本身不会 */
+    const soughtTo = (win, landingBytes) => win.some((r) => {
+      const s = rangeStart(r)
+      return s !== null && s > 0.5 * landingBytes
+    })
+    console.log(`\n[R7] 拖动窗口内 mock 新收到的请求: ${JSON.stringify(requestsDuringDrag.map((r) => r.range))}`)
+    console.log(`[R7] 落点 ≈ ${Math.round(dragLandingSec)}s（约 ${Math.round(landingByte)} 字节）；播放头 ${duringDrag.audio?.currentTime}s，aria-valuenow=${duringDrag.rail?.ariaValueNow}`)
+
+    // 判别力自检：同一套判据去量**第 3 节真的提交了 seek 的那次拖动**（落点 60%），
+    // 必须判成「发生了 seek」。否则上面那条只是因为判据永远返回 false 才绿的。
+    console.log(`[R7] 判别力自检: 第 3 节的已提交拖动（落点≈${expectedStart} 字节）→ 判成发生了 seek？${soughtTo(seekRequests, expectedStart)}；本次被取消的拖动 → ${soughtTo(requestsDuringDrag, landingByte)}`)
+
     console.log('\n[T12] 断言（R7：拖动被取消）:')
-    assert('R7：拖动过程中只改预览、不提交 seek（fill 走预览、元素没动）',
+    // 注意：这里**不能**用 aria-valuenow 当判据。实测拖动中它读到的是
+    // 270000（= 15% 落点）：SeekBar 让 role=slider 的值跟着拖动预览走，
+    // 那是有意为之的无障碍行为，不是「提交了 seek」的证据。
+    // 承重的两条是「没有发往落点的 Range 请求」与「元素播放头不在落点上」。
+    assert('R7：拖动过程中只改预览、不提交 seek（fill 走预览、没有发往落点的 Range 请求、元素播放头也没跳到落点）',
       Math.abs((pctOf(duringDrag.fillPct) ?? 0) - 15) < 3
-      && Math.abs((duringDrag.audio?.currentTime ?? 0) - (beforeCancel.audio?.currentTime ?? 0)) < 1.5,
-      `fill=${duringDrag.fillPct} t=${duringDrag.audio?.currentTime}`)
+      && soughtTo(requestsDuringDrag, landingByte) === false
+      && (duringDrag.audio?.currentTime ?? Infinity) < 0.5 * dragLandingSec,
+      `fill=${duringDrag.fillPct} t=${duringDrag.audio?.currentTime} 落点≈${Math.round(dragLandingSec)}s 期间新请求=${JSON.stringify(requestsDuringDrag.map((r) => r.range))}`)
+    assert('R7 判别力：同一套判据在「真的提交了 seek」的那次拖动上必须判成发生了 seek',
+      soughtTo(seekRequests, expectedStart) === true,
+      `第 3 节落点≈${expectedStart} 字节，窗口=${JSON.stringify(seekRequests.map((r) => r.range))}`)
     assert('R7：pointercancel 之后轨道回到实时位置（dragging 没有卡在 true）',
       livePct !== null && Math.abs(livePct - 15) > 3, `${duringDrag.fillPct} → ${afterCancel.fillPct}`)
     assert('R7：取消不提交落点（播放头没有跳到 15% 处，也没有为此发新的 Range 请求）',
@@ -2217,11 +2264,95 @@ try {
     assert('主进程 inspector 可达（--inspect）', mainTarget !== null, mainTarget?.url)
     const mws = mainTarget?.webSocketDebuggerUrl
 
+    // ---- 1b. R5：还没有任何当前曲目时收到「播放/暂停」不该建引擎 ----
+    // 全局媒体键在整个进程生命周期内都注册着，**登录页上也能按到**：那一刻
+    // current 是 null、队列是空的。没有守卫时 toggle() 会 ensureEngine() →
+    // 对一个没有 src 的元素调 play() → 被拒 → 把 error 写进一个界面上看不见的
+    // 槽位（登录页根本没有播放栏）。这条在**双击任何一行之前**跑，正是那个状态；
+    // 登录页那一路走的是同一个 store 状态（reset() 也把 current 置 null），
+    // 见 src/renderer/src/stores/playerStore.test.ts 里的单测。
+    const emptyToggleSent = await sendCommand('toggle')
+    await sleep(1200)
+    const audioAfterEmptyToggle = await evaluate(ws, `window.__audioEls.length`)
+    const barAfterEmptyToggle = await evaluate(ws, `document.querySelector('.player-bar') === null`)
+    console.log(`\n[T13][R5] 空队列时收到 toggle 之后: __audioEls=${audioAfterEmptyToggle}，还没有播放栏=${barAfterEmptyToggle}`)
+
+    console.log('\n[T13] 断言（R5：空队列的媒体键指令不发散）:')
+    assert('R5：空队列时收到 toggle 连引擎都不建（__audioEls 仍是 0，也就没有 play() 被拒、没有 error）',
+      emptyToggleSent === 'sent' && audioAfterEmptyToggle === 0, audioAfterEmptyToggle)
+
     // 注意：探针是在应用起来之后才装的，所以**初始**那条工具提示与初始菜单
     // 抓不到。要断言的是「现在播放的这一首有没有报到托盘」，那是 setNowPlaying
     // 之后的每一次改写，全都会被记下来。
     const installed = await evalMain(mws, PROBE_INSTALL)
     assert('探针已装进主进程（Tray / globalShortcut 的调用被记录）', installed === 'installed', installed)
+
+    // ---- R1：托盘图标必须是 PNG，而且真的解得出像素 ----
+    // 空白图标是**没有任何断言能发现**的那类缺陷：托盘对象照常构造、
+    // Tray.prototype.* 照常被调用、别的取证全绿，只是通知区里什么都没有。
+    // 所以这里不查模块自报的字段，而是从**真正跑起来的那份产物**里取出图标用的
+    // base64，用主进程里同一个 nativeImage 解一遍——包括 makeIcon() 里那句
+    // addRepresentation({ scaleFactor: 2 })。
+    // 判别力自检：旧的 SVG 写法拿同一个 API 解出来必须是空图（0×0），
+    // 否则这条断言证明不了「修复前会红」。
+    const iconCheck = await evalMain(mws, `(() => {
+      const { nativeImage, app } = require('electron')
+      const fs = require('fs')
+      const path = require('path')
+      const file = path.join(app.getAppPath(), 'out', 'main', 'index.js')
+      const src = fs.readFileSync(file, 'utf8')
+      // 产物里的 PNG 常量一定以 PNG magic 的 base64 开头，前后引号不定，所以从标记处往两边找
+      const marker = 'iVBORw0KGgo'
+      const consts = []
+      let from = 0
+      for (;;) {
+        const at = src.indexOf(marker, from)
+        if (at < 0) break
+        const quote = src[at - 1]
+        const end = src.indexOf(quote, at)
+        consts.push(src.slice(at, end))
+        from = end
+      }
+      const decoded = consts.map((b64) => {
+        const img = nativeImage.createFromDataURL('data:image/png;base64,' + b64)
+        const s = img.getSize()
+        return { empty: img.isEmpty(), w: s.width, h: s.height }
+      })
+      const icon = consts.length >= 2
+        ? (function () {
+          const i = nativeImage.createFromDataURL('data:image/png;base64,' + consts[0])
+          i.addRepresentation({ scaleFactor: 2, dataURL: 'data:image/png;base64,' + consts[1] })
+          const s = i.getSize()
+          return { empty: i.isEmpty(), w: s.width, h: s.height, scales: i.getScaleFactors() }
+        })()
+        : null
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="none" stroke="white" stroke-width="1.4"/><path d="M6.4 5.2v5.6l4.2-2.8z" fill="white"/></svg>'
+      const svgImg = nativeImage.createFromDataURL('data:image/svg+xml;base64,' + Buffer.from(svg, 'utf8').toString('base64'))
+      return {
+        file, pngConsts: consts.length, decoded, icon,
+        hasPngPrefix: src.includes('data:image/png;base64,'),
+        hasSvg: src.includes('svg+xml'),
+        svg: { empty: svgImg.isEmpty(), w: svgImg.getSize().width, h: svgImg.getSize().height },
+      }
+    })()`)
+    console.log(`\n[T13][R1] 托盘图标取证（从运行时产物 ${iconCheck?.file} 里取出图标常量，用同一个 nativeImage 解）:\n${JSON.stringify(iconCheck, null, 2)}`)
+
+    console.log('\n[T13] 断言（R1：托盘图标必须非空）:')
+    assert('R1：产物里的图标是 PNG（带 data:image/png;base64, 前缀，且不含 svg+xml）',
+      iconCheck?.hasPngPrefix === true && iconCheck?.hasSvg === false,
+      { png前缀: iconCheck?.hasPngPrefix, svg: iconCheck?.hasSvg })
+    assert('R1：两个图标常量解出来都非空，且分别是 16×16 与 32×32',
+      iconCheck?.decoded?.length === 2
+      && iconCheck.decoded.every((d) => d.empty === false)
+      && iconCheck.decoded[0].w === 16 && iconCheck.decoded[0].h === 16
+      && iconCheck.decoded[1].w === 32 && iconCheck.decoded[1].h === 32,
+      iconCheck?.decoded)
+    assert('R1：makeIcon() 拼出来的那张图标非空、16×16，且带 @2x（scaleFactor=2）',
+      iconCheck?.icon?.empty === false && iconCheck.icon.w === 16 && iconCheck.icon.h === 16
+      && JSON.stringify(iconCheck.icon.scales) === JSON.stringify([1, 2]),
+      iconCheck?.icon)
+    assert('R1 判别力自检：旧的 SVG 写法用同一个 API 解出来就是空图（0×0）——修复前这几条必红',
+      iconCheck?.svg?.empty === true && iconCheck.svg.w === 0 && iconCheck.svg.h === 0, iconCheck?.svg)
 
     // ---- 2. 媒体键的注册结果 ----
     const keyState = await evalMain(mws, `(() => {
@@ -2276,6 +2407,40 @@ try {
       lastTip === 'fnMusic — 测试曲目 0001 — 歌手丙', lastTip)
     assert('托盘菜单第一项就是当前曲目，且菜单结构与顺序正确',
       JSON.stringify(lastMenu) === JSON.stringify(['测试曲目 0001 — 歌手丙', 'separator', ...TRAY_MENU_TAIL]), lastMenu)
+
+    // ---- 3b. R2：畸形的 system:nowPlaying 载荷不许把主进程顶出未捕获异常 ----
+    // 渲染进程传 null 时，主进程若不校验形状就会在 EventEmitter 的监听器里
+    // 对 null 取属性（`${info.title}`）——没有 try/catch，也没有 Result 能吸收。
+    // 这里从渲染进程真的发三条畸形载荷过去，再看主进程记下的未捕获异常。
+    // 探针的自检：先自己造一条未捕获异常，证明记录器确实抓得到东西
+    // （否则「errors 为空」可能只是记录器没装上）。
+    await evalMain(mws, `(() => { setTimeout(() => { throw new Error('探针自检') }, 0); return 'scheduled' })()`)
+    await sleep(300)
+    const sentMalformed = await evaluate(ws, `(() => {
+      const s = window.fnmusic.system
+      s.setNowPlaying(null)
+      s.setNowPlaying('不是对象')
+      s.setNowPlaying({ title: 1 })
+      return true
+    })()`)
+    await sleep(500)
+    const errorsAfterMalformed = await evalMain(mws, `globalThis.__fnmusicProbe.errors`)
+    // 再发一条形状正确的：畸形的那几条不许把这条通道弄死（校验不是一味丢弃）
+    await evaluate(ws, `(window.fnmusic.system.setNowPlaying({
+      title: '校验后的正常载荷', artist: '甲', album: '乙', playing: false,
+    }), true)`)
+    const validArrived = await waitForMain(
+      mws, `globalThis.__fnmusicProbe.tooltips.indexOf('fnMusic — 校验后的正常载荷 — 甲') >= 0`, 10_000)
+    console.log(`\n[T13][R2] 畸形载荷发出=${sentMalformed}；主进程记录的未捕获异常=${JSON.stringify(errorsAfterMalformed)}`)
+    console.log(`[T13][R2] 紧接着那条形状正确的载荷是否照常改到托盘: ${validArrived}`)
+
+    console.log('\n[T13] 断言（R2：畸形载荷不许抛进主进程）:')
+    assert('R2 自检：未捕获异常的记录器是活的（自己造的那条被记下来了）',
+      Array.isArray(errorsAfterMalformed) && errorsAfterMalformed.includes('探针自检'), errorsAfterMalformed)
+    assert('R2：渲染进程传来 null / 字符串 / 缺字段时，主进程一条未捕获异常都没有',
+      JSON.stringify(errorsAfterMalformed) === JSON.stringify(['探针自检']), errorsAfterMalformed)
+    assert('R2：畸形载荷不会把这条通道弄死——紧接着的正常载荷照常改到托盘',
+      validArrived === true)
 
     // ---- 4. playerCommand 往返（主进程 → preload → playerStore → 引擎） ----
     const beforeCmd = await evaluate(ws, PLAY)
@@ -2361,12 +2526,18 @@ try {
     assert('退订之前能收到主进程的指令', loggedBeforeOff === true)
     assert('退订之后不再收到（否则开发模式下一条指令会被处理两次）', logAfterOff === 1, logAfterOff)
 
-    // ---- 7. before-quit：注销全局媒体键 + 销毁托盘 ----
+    // ---- 7. 退出：走【用户真正走的那条路】——托盘菜单里的「退出」 ----
+    // 这里以前是直接调 app.quit()，覆盖的只是 before-quit 那一半清理。
+    // 真实用户点的是菜单项：它会先销毁一次托盘，随后
+    // window-all-closed → app.quit() → before-quit 再销毁一次。
+    // 幂等没做的话第二次就抛，而「销毁恰好一次」这条断言当时是绿的——
+    // 因为用户走的那条路根本没人走过（R3）。
     try { rmSync(SYSTEM_PROBE_FILE) } catch { /* 本来就没有 */ }
     const beforeQuit = await evaluate(ws, PLAY)
     console.log(`\n[T13] 退出前现场: ${JSON.stringify({ 标题: beforeQuit.title, paused: beforeQuit.paused })}`)
 
-    await evalMain(mws, `(() => { require('electron').app.quit(); return 'quitting' })()`).catch(() => { /* 进程退出会掐断连接 */ })
+    const clickedQuit = await clickTrayItem('退出').catch((err) => `点击后进程就退了: ${err.message}`)
+    console.log(`[T13] 托盘菜单「退出」: ${clickedQuit}`)
     const exited = await waitForExit(15_000)
     assert('收到退出请求后进程真的退出了（窗口关了，托盘图标也该跟着消失）', exited === true, app.exitCode)
 
@@ -2377,13 +2548,14 @@ try {
     assert('before-quit 注销了本进程注册过的媒体键（且只注销拿到的那些）',
       JSON.stringify([...(dump?.unregistered ?? [])].sort()) === JSON.stringify(['MediaNextTrack', 'MediaPreviousTrack']),
       dump?.unregistered)
-    assert('before-quit 销毁了托盘', dump?.trayDestroyed === 1, dump?.trayDestroyed)
+    assert('R3：用户路径（托盘菜单「退出」→ 关窗 → window-all-closed → app.quit → before-quit）只销毁托盘一次',
+      dump?.trayDestroyed === 1, dump?.trayDestroyed)
     assert('退出时四个候选媒体键都已是未注册状态（没有把快捷键漏给下一个进程）',
       JSON.stringify(dump?.quit?.isRegistered) === JSON.stringify(
         Object.fromEntries(MEDIA_KEY_ACCELERATORS.map((a) => [a, false]))),
       dump?.quit?.isRegistered)
 
-    await finishMode('媒体键注册结果可查（拿不到的键不影响启动）、system:nowPlaying 更新托盘工具提示与菜单、playerCommand 往返真的改变了音频元素、退出时注销快捷键并销毁托盘')
+    await finishMode('媒体键注册结果可查（拿不到的键不影响启动）、托盘图标非空且带 @2x、system:nowPlaying 更新托盘工具提示与菜单、畸形载荷进不了主进程、空队列的指令不发散、playerCommand 往返真的改变了音频元素、用户点「退出」只销毁托盘一次并注销快捷键')
   }
 
   // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，

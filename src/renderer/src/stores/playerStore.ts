@@ -126,7 +126,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     toggle() {
-      const { playing, error, currentIndex } = get()
+      const { current, playing, error, currentIndex } = get()
+      // 没有当前曲目就直接返回：登出之后（reset）、以及进程起来还没放过任何一首时
+      // 都是这个状态。全局媒体键在整个进程生命周期里都注册着，**登录页上也能按到**——
+      // 往下走会对一个没有 src 的元素调 play()，被拒之后把 error 写进一个
+      // 界面上看不见的槽位（播放栏在登录页根本没渲染）。这一族的入口就这一个。
+      if (!current) return
       if (error !== null) {
         // 错误态里引擎没有可播的音源（失败落地时已经清了）：对着空元素调
         // play() 只会再被拒一次，按钮看上去就是死的。这里改成**重试当前

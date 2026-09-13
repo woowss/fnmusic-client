@@ -147,6 +147,36 @@ describe('registerIpc', () => {
     expect(() => mocked.listeners.get(IPC.systemNowPlaying)?.({}, NOW_PLAYING)).not.toThrow()
   })
 
+  // R2：这条路没有 Result 可兜，形状校验必须在监听器**入口**做。
+  // 这里的 hook 故意写成 index.ts 里那个真的（取 info.title / info.artist）：
+  // 少了校验，null 会在 EventEmitter 的监听器里抛出 → 主进程未捕获异常。
+  it('R2：畸形的 nowPlaying 载荷在这里就断掉——hook 不被调用，监听器也不抛', () => {
+    const rendered: string[] = []
+    registerIpc(stubApp().app, { onNowPlaying: (info) => { rendered.push(`${info.title} — ${info.artist}`) } })
+    const listener = mocked.listeners.get(IPC.systemNowPlaying)
+
+    const malformed: unknown[] = [
+      null,
+      undefined,
+      '不是对象',
+      42,
+      [],
+      {},
+      { title: '只有标题' },
+      { title: 'a', artist: 'b', album: 'c' },                       // 少 playing
+      { title: 'a', artist: 'b', album: 'c', playing: 'true' },      // playing 不是布尔
+      { title: 1, artist: 'b', album: 'c', playing: false },         // title 不是字符串
+    ]
+    for (const raw of malformed) {
+      expect(() => listener?.({}, raw), `载荷 ${JSON.stringify(raw)}`).not.toThrow()
+    }
+    expect(rendered).toEqual([])
+
+    // 判别力：同一个监听器收到形状正确的载荷必须照常走到 hook（校验不是一味丢弃）
+    listener?.({}, NOW_PLAYING)
+    expect(rendered).toEqual(['测试曲目 0001 — 歌手丙'])
+  })
+
   it('注册本身不推送任何 nowPlaying（不接 hook 时也不会凭空造一条）', () => {
     const received: NowPlayingInfo[] = []
     registerIpc(stubApp().app, { onNowPlaying: (info) => received.push(info) })

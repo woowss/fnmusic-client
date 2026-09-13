@@ -16,12 +16,36 @@ export interface IpcHooks {
 }
 
 /**
+ * 校验渲染进程上报的「正在播放」形状。
+ *
+ * 这条通道是单向下行，没有 Result 可兜：渲染进程 send 什么主进程就收到什么。
+ * 不校验的话，`onNowPlaying`（index.ts 里就是 `${info.title} — ${info.artist}`）
+ * 会对 `null` 取属性 —— 在 EventEmitter 的监听器里抛出去就是主进程未捕获异常，
+ * 没有 try/catch，也没有 Result 能吸收。渲染进程的一个 bug 不该有这个量级的后果。
+ *
+ * 四个字段都是 `NowPlayingInfo` 声明为必填的，缺一个即视为形状不对；
+ * 不对就当没收到（这条路没有回值，丢弃等价于 handle 那边的 ok:false）。
+ */
+function parseNowPlaying(raw: unknown): NowPlayingInfo | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const { title, artist, album, playing } = raw as Record<string, unknown>
+  if (typeof title !== 'string') return null
+  if (typeof artist !== 'string') return null
+  if (typeof album !== 'string') return null
+  if (typeof playing !== 'boolean') return null
+  return { title, artist, album, playing }
+}
+
+/**
  * 把应用层能力挂到 IPC 上。
  *
  * 每个 handler 都直接返回 app 层已经包装好的 Result —— 应用层从不抛异常，
  * 因此这里不需要 try/catch，也绝不能把异常跨进程抛给渲染进程。
  * 参数形状无法在运行时保证（调用方在渲染进程），由 app 层的 try 兜住，
  * 畸形入参只会得到一个 ok:false 的 Result。
+ *
+ * 单向下行的那条（`system:nowPlaying`）没有 Result 可回，所以它自己校验形状
+ * （见 parseNowPlaying）：畸形载荷在那里被丢掉，等价于 ok:false。
  */
 export function registerIpc(app: AppState, hooks: IpcHooks = {}): void {
   ipcMain.handle(IPC.authStatus, () => app.status())
@@ -37,7 +61,11 @@ export function registerIpc(app: AppState, hooks: IpcHooks = {}): void {
 
   // 单向下行：渲染进程只上报，不回值（没有 handle 可 await）。
   // 主进程没接 hook 时（比如单测里只传了 app）也必须安然无事。
-  ipcMain.on(IPC.systemNowPlaying, (_e, info: NowPlayingInfo) => {
-    hooks.onNowPlaying?.(info)
+  // 载荷先在进程边界上过一遍形状校验：畸形的那条在这里就断掉，
+  // 不会以「对 null 取属性」的形式落在 EventEmitter 的监听器里。
+  ipcMain.on(IPC.systemNowPlaying, (_e, info: unknown) => {
+    const parsed = parseNowPlaying(info)
+    if (!parsed) return
+    hooks.onNowPlaying?.(parsed)
   })
 }

@@ -188,6 +188,12 @@ describe('registerMediaKeys', () => {
     expect(mocked.registerCalls.length).toBe(callsAfterFirst)
     expect(reg2.registered).toEqual([])
     expect(reg2.failed).toEqual([])
+    // R6：第三种状态必须自己有一份名单。因「已占住」而跳过的既不成功也不失败，
+    // 只读 registered + failed 会以为这次调用把四个候选都试过了。
+    expect(reg2.skipped).toEqual([
+      'MediaPlayPause', 'MediaPlay', 'MediaNextTrack', 'MediaPreviousTrack',
+    ])
+    expect(reg1.skipped).toEqual([])
 
     // 第一次的回调没被顶掉：按键仍然只驱动第一份 handlers
     callbackOf('MediaNextTrack')()
