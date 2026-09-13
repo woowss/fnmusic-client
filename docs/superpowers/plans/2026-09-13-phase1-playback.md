@@ -2004,6 +2004,45 @@ describe('startStreamRelay', () => {
     expect(u.searchParams.get('t')).toBe('secret')
   })
 
+  it('上游只发一个 chunk 后停住时，断开仍能释放 reader', async () => {
+    // 隔离 onClose 里的 reader.cancel() —— 去掉那一行，本用例会红。
+    //
+    // 上游先给一个远小于 highWaterMark 的 chunk（不触发背压），
+    // 之后第二次 pull 起永久停住。此时 handler 正挂在 reader.read() 上，
+    // 循环顶部的 clientGone 检查根本没有机会执行。
+    // 若 onClose 只置标志而不 cancel，这个 read 要等到「下一个 chunk」
+    // 或 bodyTimeout 才返回 —— 期间 reader 一直不释放。
+    let cancelled = false
+    let filled = false
+
+    const stallingUpstream = async (): Promise<Response> =>
+      new Response(
+        new ReadableStream({
+          async pull(controller) {
+            if (!filled) {
+              filled = true
+              controller.enqueue(new Uint8Array(1024))   // 1KiB << highWaterMark，不触发背压
+              return
+            }
+            await new Promise<void>(() => { /* 永久停住 */ })
+          },
+          cancel() { cancelled = true },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/flac', 'accept-ranges': 'bytes' } }
+      )
+
+    handle = await startStreamRelay({ upstream: stallingUpstream, upstreamCover, token: 'secret' })
+
+    const ac = new AbortController()
+    const res = await fetch(handle.url('g1'), { signal: ac.signal })
+    const bodyReader = res.body!.getReader()
+    await bodyReader.read()   // 确保那一个 chunk 已被转发，handler 已进入下一次 read
+    ac.abort()
+
+    await new Promise((r) => setTimeout(r, 300))
+    expect(cancelled).toBe(true)
+  })
+
   it('客户端在等待上游期间就断开，同样不泄漏', async () => {
     // 隔离「close 监听器挂在 await 之后」这个窗口。
     // 客户端在 await 上游期间断开时，'close' 事件已经发生过且不会重放；
@@ -2245,7 +2284,7 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `pnpm vitest run tests/relay.test.ts`
-Expected: PASS，27 个用例全绿（既有 52 个用例不受影响）
+Expected: PASS，28 个用例全绿（既有 52 个用例不受影响）
 
 > 注：用例统一用文件里的 `launch()` 包装而非裸调 `startStreamRelay`，
 > 以便继承 `FETCH_BLOCKED_PORTS` 的重听保护。
