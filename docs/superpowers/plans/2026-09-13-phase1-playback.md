@@ -2003,6 +2003,47 @@ describe('startStreamRelay', () => {
     expect(u.pathname).toBe('/cover/track_abc')
     expect(u.searchParams.get('t')).toBe('secret')
   })
+
+  it('客户端断开时取消上游 reader，不留挂起的连接', async () => {
+    // 隔离 drain/close 竞争与 finally 里的 reader.cancel()。
+    // 只等 drain 的实现：客户端断开后 socket 被销毁，write 恒返回 false，
+    // drain 永不触发 → handler 永久挂起 → reader 永不 cancel，
+    // 上游连接（携带 music-token）会挂到 undici 的 bodyTimeout。
+    // 触发场景就是拖进度条：每拖一次断一次连接。
+    let cancelled = false
+    let pulled = 0
+
+    const endlessUpstream = async (): Promise<Response> =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            pulled += 1
+            if (pulled > 200) { controller.close(); return }
+            controller.enqueue(new Uint8Array(256 * 1024))
+          },
+          cancel() { cancelled = true },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/flac', 'accept-ranges': 'bytes' } }
+      )
+
+    handle = await startStreamRelay({
+      upstream: endlessUpstream,
+      upstreamCover,
+      token: 'secret',
+    })
+
+    const ac = new AbortController()
+    const res = await fetch(handle.url('g1'), { signal: ac.signal })
+    const bodyReader = res.body!.getReader()
+    await bodyReader.read()   // 先读一点，确保流已真正开始
+    ac.abort()                // 模拟播放器断开
+
+    await new Promise((r) => setTimeout(r, 300))
+
+    expect(cancelled).toBe(true)
+    // 顺带确认没有被背压之外的逻辑把整个大文件拉下来
+    expect(pulled).toBeLessThan(50)
+  })
 })
 ```
 
@@ -2100,17 +2141,50 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
       }
 
       const reader = upstreamRes.body.getReader()
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (!res.write(Buffer.from(value))) {
-          await new Promise<void>((r) => res.once('drain', () => r()))
+
+      // 客户端断开（拖一次进度条就断一次）后 socket 被销毁，
+      // res.write 会恒返回 false，而 'drain' 再也不会触发。
+      // 只等 drain 会把本 handler 永久挂起，reader.cancel() 永远不执行，
+      // 带着 music-token 的上游连接就会一直挂到 undici 的 bodyTimeout（约 5 分钟）。
+      // 因此必须同时监听 'close'。
+      let clientGone = false
+      res.on('close', () => { clientGone = true })
+
+      try {
+        for (;;) {
+          if (clientGone) break
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!res.write(Buffer.from(value))) {
+            await new Promise<void>((resolve) => {
+              const settle = () => {
+                res.off('drain', settle)
+                res.off('close', settle)
+                resolve()
+              }
+              res.once('drain', settle)
+              res.once('close', settle)
+            })
+          }
         }
+      } finally {
+        // 无论正常读完、客户端断开还是中途抛错，都必须释放上游 reader。
+        await reader.cancel().catch(() => { /* 已结束，忽略 */ })
       }
-      res.end()
+
+      if (!clientGone) res.end()
     } catch (err) {
-      if (!res.headersSent) res.writeHead(502)
-      res.end(String((err as Error).message ?? err))
+      if (!res.headersSent) {
+        res.writeHead(502)
+        res.end(String((err as Error).message ?? err))
+        return
+      }
+      // 响应头已发出、body 已经开始：此时往音频流里追加错误文本会污染二进制内容；
+      // 若追加后总长超过已转发的 content-length，Node 会抛
+      // ERR_HTTP_CONTENT_LENGTH_MISMATCH —— 而这段代码本身就在 catch 里，
+      // 其 async 函数的 promise 无人观察，会变成 unhandled rejection。
+      // 直接销毁连接，交给播放器按「流中断」处理。
+      res.destroy()
     }
   })
 
@@ -2129,7 +2203,7 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `pnpm vitest run tests/relay.test.ts`
-Expected: PASS，8 个用例全绿
+Expected: PASS，27 个用例全绿（既有 52 个用例不受影响）
 
 - [ ] **Step 5: 提交**
 
