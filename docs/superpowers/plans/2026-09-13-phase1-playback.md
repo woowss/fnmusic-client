@@ -2004,6 +2004,37 @@ describe('startStreamRelay', () => {
     expect(u.searchParams.get('t')).toBe('secret')
   })
 
+  it('客户端在等待上游期间就断开，同样不泄漏', async () => {
+    // 隔离「close 监听器挂在 await 之后」这个窗口。
+    // 客户端在 await 上游期间断开时，'close' 事件已经发生过且不会重放；
+    // 若只用 `let clientGone = false` 初始化，这个窗口会被完全漏掉，
+    // 挂起与未 cancel 的 reader 原样复现。
+    let cancelled = false
+
+    const slowUpstream = async (): Promise<Response> => {
+      // 模拟一次到 NAS 的网络往返
+      await new Promise((r) => setTimeout(r, 400))
+      return new Response(
+        new ReadableStream({
+          pull(controller) { controller.enqueue(new Uint8Array(256 * 1024)) },
+          cancel() { cancelled = true },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/flac', 'accept-ranges': 'bytes' } }
+      )
+    }
+
+    handle = await startStreamRelay({ upstream: slowUpstream, upstreamCover, token: 'secret' })
+
+    const ac = new AbortController()
+    const pending = fetch(handle.url('g1'), { signal: ac.signal }).catch(() => null)
+    await new Promise((r) => setTimeout(r, 100))   // 此刻仍在 await 上游
+    ac.abort()
+    await pending
+    await new Promise((r) => setTimeout(r, 600))
+
+    expect(cancelled).toBe(true)
+  })
+
   it('客户端断开时取消上游 reader，不留挂起的连接', async () => {
     // 隔离 drain/close 竞争与 finally 里的 reader.cancel()。
     // 只等 drain 的实现：客户端断开后 socket 被销毁，write 恒返回 false，
@@ -2146,9 +2177,19 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
       // res.write 会恒返回 false，而 'drain' 再也不会触发。
       // 只等 drain 会把本 handler 永久挂起，reader.cancel() 永远不执行，
       // 带着 music-token 的上游连接就会一直挂到 undici 的 bodyTimeout（约 5 分钟）。
-      // 因此必须同时监听 'close'。
-      let clientGone = false
-      res.on('close', () => { clientGone = true })
+      //
+      // 【必须用 res.destroyed 初始化，而不是 false】：
+      // 到这里之前已经 await 过一次上游请求（一次到 NAS 的网络往返）。
+      // 客户端若在那个窗口内断开，'close' 事件早已发生过且不会重放，
+      // 后挂的监听器永远收不到——同一个泄漏会原样复现。
+      let clientGone = res.destroyed
+      const onClose = () => {
+        clientGone = true
+        // 若此刻正挂在对上游的 read 上，cancel 能让它立刻返回；
+        // 否则要等到下一个 chunk 或者 bodyTimeout 才发现客户端已经走了。
+        void reader.cancel().catch(() => { /* 已结束，忽略 */ })
+      }
+      res.on('close', onClose)
 
       try {
         for (;;) {
@@ -2169,6 +2210,7 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
         }
       } finally {
         // 无论正常读完、客户端断开还是中途抛错，都必须释放上游 reader。
+        res.off('close', onClose)
         await reader.cancel().catch(() => { /* 已结束，忽略 */ })
       }
 
@@ -2204,6 +2246,9 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
 
 Run: `pnpm vitest run tests/relay.test.ts`
 Expected: PASS，27 个用例全绿（既有 52 个用例不受影响）
+
+> 注：用例统一用文件里的 `launch()` 包装而非裸调 `startStreamRelay`，
+> 以便继承 `FETCH_BLOCKED_PORTS` 的重听保护。
 
 - [ ] **Step 5: 提交**
 
