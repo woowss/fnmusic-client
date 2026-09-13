@@ -1,6 +1,10 @@
+import { createHash } from 'node:crypto'
+// ServerConfig 本任务未直接使用，但它是本客户端消费的服务端配置契约，
+// Task 7 的启动探测会用到，提前固定下来。
+import type { LoginResult, ServerConfig } from '@shared/types'
 import { CookieJar } from './cookies'
-import { ACCESS_CODE_PATH } from './endpoints'
-import { FnMusicApiError } from './envelope'
+import { ACCESS_CODE_PATH, API_PREFIX, EP } from './endpoints'
+import { FnMusicApiError, parseEnvelope } from './envelope'
 
 export interface ClientOptions {
   origin: string
@@ -82,5 +86,93 @@ export class FnMusicClient {
       throw new FnMusicApiError('access-code', '访问码错误', null, res.status)
     }
     throw new FnMusicApiError('server', `访问码校验失败（HTTP ${res.status}）`, null, res.status)
+  }
+
+  private deviceIdValue: string | null = null
+
+  private deviceId(): string {
+    if (this.deviceIdValue === null) {
+      // 32 位 hex，同一客户端内复用
+      this.deviceIdValue = Array.from({ length: 32 }, () =>
+        Math.floor(Math.random() * 16).toString(16)
+      ).join('')
+    }
+    return this.deviceIdValue
+  }
+
+  get hasToken(): boolean {
+    return this.jar.get('music-token') !== undefined
+  }
+
+  clearToken(): void {
+    this.jar.clearToken()
+  }
+
+  /**
+   * 登录。
+   * 注意：token 在响应 body 的 data.userToken 里，不是 Set-Cookie，
+   * 必须手动写入 cookie jar，否则后续请求全部 401。
+   */
+  async login(username: string, password: string): Promise<LoginResult> {
+    const sha256hex = createHash('sha256').update(password, 'utf8').digest('hex')
+    const res = await this.raw('POST', `${API_PREFIX}${EP.passwordLogin}`, {
+      body: { username, password: sha256hex, deviceId: this.deviceId() },
+    })
+    const body = await this.readJson(res)
+    const data = parseEnvelope<LoginResult>(res.status, body)
+    if (!data?.userToken) {
+      throw new FnMusicApiError('server', '登录响应缺少 userToken', null, res.status)
+    }
+    this.jar.set('music-token', data.userToken)
+    return data
+  }
+
+  private async readJson(res: Response): Promise<unknown> {
+    const text = await res.text()
+    try {
+      return JSON.parse(text)
+    } catch {
+      return null
+    }
+  }
+
+  /** EP 里的路径都是相对 API_PREFIX 的：get/post/getPublic 收的是相对路径 */
+  private api(path: string): string {
+    return `${API_PREFIX}${path}`
+  }
+
+  private query(path: string, params?: Record<string, string | number>): string {
+    if (!params) return path
+    const qs = new URLSearchParams(
+      Object.entries(params).map(([k, v]) => [k, String(v)])
+    ).toString()
+    return qs ? `${path}?${qs}` : path
+  }
+
+  /** 免鉴权 GET */
+  async getPublic<T>(path: string, params?: Record<string, string | number>): Promise<T> {
+    const res = await this.raw('GET', this.query(this.api(path), params))
+    return parseEnvelope<T>(res.status, await this.readJson(res))
+  }
+
+  /** 携带 token 的 GET */
+  async get<T>(path: string, params?: Record<string, string | number>): Promise<T> {
+    const res = await this.raw('GET', this.query(this.api(path), params))
+    return parseEnvelope<T>(res.status, await this.readJson(res))
+  }
+
+  /** 携带 token 的 POST */
+  async post<T>(path: string, body?: unknown): Promise<T> {
+    const res = await this.raw('POST', this.api(path), { body })
+    return parseEnvelope<T>(res.status, await this.readJson(res))
+  }
+
+  /** 供流代理使用：返回当前 cookie 头 */
+  cookieHeader(): string {
+    return this.jar.header()
+  }
+
+  get baseOrigin(): string {
+    return this.origin
   }
 }

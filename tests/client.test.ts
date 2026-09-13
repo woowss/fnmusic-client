@@ -1,0 +1,254 @@
+import { describe, it, expect, afterEach } from 'vitest'
+import type { ServerResponse } from 'node:http'
+import { createHash } from 'node:crypto'
+import { FnMusicClient } from '../src/main/api/client'
+import { startMockServer, header, type MockRoute } from './helpers/mockServer'
+
+const USER = 'testuser'
+const PASS = 'hunter2'
+const SHA = createHash('sha256').update(PASS, 'utf8').digest('hex')
+const TOKEN = 'a'.repeat(32)
+/** 访问码 cookie 的值：契约规定由服务端在 /access_code_verify 成功时 Set-Cookie 下发 */
+const ACCESS_COOKIE = 'ac123'
+
+/**
+ * 本文件所有响应都带 Connection: close。
+ *
+ * 实测踩过：本文件单独运行时，会以约 1/8~1/40 的概率红一条，失败点是传输层
+ * （FnMusicApiError: fetch failed），与断言逻辑无关——即「测试自己会红」这种
+ * 最坏的抖动。最符合的机制：fetch 用的 undici 连接池是进程级的、按 origin
+ * (host:port) 复用 keep-alive 连接；而每个用例都新起一个端口随机的 mock 服务端，
+ * 上一个用例 close() 掐断连接后端口很可能被下一个用例重新拿到，于是从池子里
+ * 取到一条已被对端关闭的连接。（本机动态端口范围仅 14k 且 TIME_WAIT 常驻 1.3k+，
+ * 属高 churn 环境，易于放大这类竞态。）
+ * 只改测试夹具加上本头（连接不再进池）后，同一文件连跑 60 次零抖动。
+ * 注意：这是**测试夹具**的抗抖动措施，客户端本身【不该】带 Connection: close。
+ */
+function json(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    connection: 'close',
+  })
+  res.end(JSON.stringify(payload))
+}
+
+let cleanup: (() => Promise<void>) | null = null
+afterEach(async () => {
+  if (cleanup) { await cleanup(); cleanup = null }
+})
+
+interface Captured {
+  loginBody?: { username?: string; password?: string; deviceId?: string }
+  cookieOnList?: string
+  postBody?: string
+  postCookie?: string
+  postContentType?: string
+}
+
+function routes(cap: Captured): MockRoute[] {
+  return [
+    {
+      method: 'GET',
+      path: '/access_code_verify',
+      handler: (_r, res) => {
+        res.writeHead(204, { 'set-cookie': `os-access-code=${ACCESS_COOKIE}; Path=/`, connection: 'close' })
+        res.end()
+      },
+    },
+    {
+      method: 'POST',
+      path: '/music/api/v1/user/password-login',
+      handler: (req, res, body) => {
+        cap.loginBody = JSON.parse(body)
+        json(res, 200, {
+          code: 0, msg: '',
+          data: { userToken: TOKEN, user: { guid: 'g1', name: USER, role: 'admin', lastAccessedAt: null, createdAt: 1, updatedAt: 2 } },
+        })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/music/api/v1/track/list',
+      handler: (req, res) => {
+        const c = req.headers.cookie
+        cap.cookieOnList = Array.isArray(c) ? c[0] : c
+        if (!cap.cookieOnList || !cap.cookieOnList.includes(`music-token=${TOKEN}`)) {
+          json(res, 401, { code: 99999, msg: 'INVALID TOKEN', data: null })
+          return
+        }
+        json(res, 200, { code: 0, msg: '', data: { list: [], total: 0, sort: 'title,asc' } })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/music/api/v1/user/logout',
+      handler: (req, res, body) => {
+        cap.postBody = body
+        cap.postCookie = header(req, 'cookie')
+        cap.postContentType = header(req, 'content-type')
+        json(res, 200, { code: 0, msg: '', data: { done: true } })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/music/api/v1/sys/config',
+      handler: (_r, res) => json(res, 200, {
+        code: 0, msg: '',
+        data: { nasOAuth: { clientId: 'X' }, serverGUID: 'sg', serverName: 'kotomi', serverVersion: '1.0.1', mediasrvVersion: '0.8.41' },
+      }),
+    },
+  ]
+}
+
+async function loggedInClient(): Promise<{ client: FnMusicClient; cap: Captured }> {
+  const cap: Captured = {}
+  const srv = await startMockServer(routes(cap))
+  cleanup = srv.close
+  const client = new FnMusicClient({ origin: srv.baseUrl })
+  await client.verifyAccessCode('code')
+  await client.login(USER, PASS)
+  return { client, cap }
+}
+
+describe('FnMusicClient.login', () => {
+  it('提交 sha256(密码) 的 hex，而非明文', async () => {
+    const { cap } = await loggedInClient()
+    expect(cap.loginBody?.password).toBe(SHA)
+    expect(cap.loginBody?.password).not.toBe(PASS)
+    expect(cap.loginBody?.password).toHaveLength(64)
+  })
+
+  it('提交 username 与 32 位 hex 的 deviceId', async () => {
+    const { cap } = await loggedInClient()
+    expect(cap.loginBody?.username).toBe(USER)
+    expect(cap.loginBody?.deviceId).toMatch(/^[0-9a-f]{32}$/)
+  })
+
+  it('deviceId 在同一客户端内保持不变', async () => {
+    const { client, cap } = await loggedInClient()
+    const first = cap.loginBody?.deviceId
+    await client.login(USER, PASS)
+    expect(cap.loginBody?.deviceId).toBe(first)
+  })
+
+  it('返回 userToken 与 user', async () => {
+    const { client } = await loggedInClient()
+    expect(client.hasToken).toBe(true)
+    const r = await client.login(USER, PASS)
+    expect(r.userToken).toBe(TOKEN)
+    expect(r.user.name).toBe(USER)
+  })
+
+  it('账号密码错误（code 120001）抛出 kind=server 且 code=120001，而非 unauthorized', async () => {
+    // 必须【同时】断言 kind：只断言 code 的话，把 120001 映射成 unauthorized
+    // （"登录失败 = 鉴权失败" 是很自然的错法）照样能通过，而后果是上层
+    // 触发重新登录循环——这正是本任务要避免的。
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204, { connection: 'close' }); res.end() } },
+      {
+        method: 'POST', path: '/music/api/v1/user/password-login',
+        handler: (_r, res) => json(res, 200, { code: 120001, msg: '账号或密码错误', data: null }),
+      },
+    ])
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.verifyAccessCode('code')
+    await expect(client.login(USER, 'bad')).rejects.toMatchObject({ code: 120001, kind: 'server' })
+    // 反向确认：错误密码不应该把登录态"写坏"成已登录
+    expect(client.hasToken).toBe(false)
+  })
+
+  it('响应 code=0 但缺少 userToken 时抛错，而不是把空 token 存进 jar', async () => {
+    // 守卫：少了这道判断，jar 里会出现字面量 undefined 的 music-token，
+    // hasToken 变 true、后续请求全部 401，故障点与原因相隔极远。
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204, { connection: 'close' }); res.end() } },
+      {
+        method: 'POST', path: '/music/api/v1/user/password-login',
+        handler: (_r, res) => json(res, 200, { code: 0, msg: '', data: { user: null } }),
+      },
+    ])
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.verifyAccessCode('code')
+    await expect(client.login(USER, PASS)).rejects.toMatchObject({ kind: 'server' })
+    expect(client.hasToken).toBe(false)
+    expect(client.cookieHeader()).not.toContain('music-token')
+  })
+})
+
+describe('FnMusicClient 鉴权请求', () => {
+  it('登录后 get() 自动携带 Cookie music-token', async () => {
+    const { client, cap } = await loggedInClient()
+    const paged = await client.get<{ list: unknown[]; total: number }>('/track/list', { page: 1, size: 3 })
+    expect(paged.total).toBe(0)
+    expect(cap.cookieOnList).toContain(`music-token=${TOKEN}`)
+  })
+
+  it('访问码与登录态两个 cookie 都确实存进了 jar', async () => {
+    // 不能拿「没抛错」当作 cookie 已存下的证据。
+    // CookieJar 的兜底守卫只能发现 getSetCookie() 方法缺失，
+    // 发现不了它存在但返回空数组的情形（例如在 Chromium 渲染进程里
+    // Set-Cookie 会被过滤）。直接断言 jar 的真实内容才可靠。
+    const { client } = await loggedInClient()
+    const header = client.cookieHeader()
+    expect(header).toContain(`music-token=${TOKEN}`)
+    expect(header).toContain(`os-access-code=${ACCESS_COOKIE}`)
+  })
+
+  it('未登录时 get() 抛出 kind=unauthorized', async () => {
+    const cap: Captured = {}
+    const srv = await startMockServer(routes(cap))
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.verifyAccessCode('code')
+    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'unauthorized' })
+    // 服务端确实被问到了：本用例的 401 来自服务端（code 99999），
+    // 不是客户端凭「没有 token」自己造了一个 unauthorized。
+    expect(cap.cookieOnList).toBeDefined()
+    expect(cap.cookieOnList).not.toContain('music-token')
+  })
+
+  it('clearToken 后 hasToken 为 false，且访问码 cookie 仍保留', async () => {
+    const { client } = await loggedInClient()
+    client.clearToken()
+    expect(client.hasToken).toBe(false)
+    // clearToken 只清登录态：连访问码一起清掉会让后续请求失去放行凭据
+    expect(client.cookieHeader()).not.toContain('music-token')
+    expect(client.cookieHeader()).toContain(`os-access-code=${ACCESS_COOKIE}`)
+  })
+
+  it('getPublic 不需要 token', async () => {
+    const srv = await startMockServer(routes({}))
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    const cfg = await client.getPublic<{ serverName: string }>('/sys/config')
+    expect(cfg.serverName).toBe('kotomi')
+  })
+
+  it('get() 把查询参数拼进 URL', async () => {
+    let seenUrl = ''
+    const srv = await startMockServer([
+      {
+        method: 'GET', path: '/music/api/v1/search/track',
+        handler: (req, res) => {
+          seenUrl = req.url ?? ''
+          json(res, 200, { code: 0, msg: '', data: { list: [], total: 0 } })
+        },
+      },
+    ])
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await client.get('/search/track', { q: 'love', page: 1, size: 3 })
+    expect(seenUrl).toBe('/music/api/v1/search/track?q=love&page=1&size=3')
+  })
+
+  it('post() 发送 JSON body 并携带登录 cookie', async () => {
+    const { client, cap } = await loggedInClient()
+    const r = await client.post<{ done: boolean }>('/user/logout', { reason: 'quit' })
+    expect(r.done).toBe(true)
+    expect(cap.postBody).toBe('{"reason":"quit"}')
+    expect(cap.postContentType).toContain('application/json')
+    expect(cap.postCookie).toContain(`music-token=${TOKEN}`)
+  })
+})
