@@ -94,19 +94,52 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
       }
 
       const reader = upstreamRes.body.getReader()
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (!res.write(Buffer.from(value))) {
-          // 大 FLAC 整段推流时必然触发背压，不等待 drain 会让内存无限增长。
-          await new Promise<void>((r) => res.once('drain', () => r()))
+
+      // 客户端断开（拖一次进度条就断一次）后 socket 被销毁，
+      // res.write 会恒返回 false，而 'drain' 再也不会触发。
+      // 只等 drain 会把本 handler 永久挂起，reader.cancel() 永远不执行，
+      // 带着 music-token 的上游连接就会一直挂到 undici 的 bodyTimeout（约 5 分钟）。
+      // 因此必须同时监听 'close'。
+      let clientGone = false
+      res.on('close', () => { clientGone = true })
+
+      try {
+        for (;;) {
+          if (clientGone) break
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!res.write(Buffer.from(value))) {
+            // 大 FLAC 整段推流时必然触发背压，不等待 drain 会让内存无限增长。
+            await new Promise<void>((resolve) => {
+              const settle = () => {
+                res.off('drain', settle)
+                res.off('close', settle)
+                resolve()
+              }
+              res.once('drain', settle)
+              res.once('close', settle)
+            })
+          }
         }
+      } finally {
+        // 无论正常读完、客户端断开还是中途抛错，都必须释放上游 reader。
+        await reader.cancel().catch(() => { /* 已结束，忽略 */ })
       }
-      res.end()
+
+      if (!clientGone) res.end()
     } catch (err) {
-      // 上游不可达时给一个明确的状态码，别让 <audio> 挂在那里等。
-      if (!res.headersSent) res.writeHead(502)
-      res.end(String((err as Error).message ?? err))
+      if (!res.headersSent) {
+        // 上游不可达时给一个明确的状态码，别让 <audio> 挂在那里等。
+        res.writeHead(502)
+        res.end(String((err as Error).message ?? err))
+        return
+      }
+      // 响应头已发出、body 已经开始：此时往音频流里追加错误文本会污染二进制内容；
+      // 若追加后总长超过已转发的 content-length，Node 会抛
+      // ERR_HTTP_CONTENT_LENGTH_MISMATCH —— 而这段代码本身就在 catch 里，
+      // 其 async 函数的 promise 无人观察，会变成 unhandled rejection。
+      // 直接销毁连接，交给播放器按「流中断」处理。
+      res.destroy()
     }
   })
 

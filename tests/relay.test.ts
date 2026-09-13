@@ -349,4 +349,41 @@ describe('startStreamRelay', () => {
     const r = await fetch(handle.url('g1'))
     expect(r.status).toBe(200)
   })
+
+  it('客户端断开时取消上游 reader，不留挂起的连接', async () => {
+    // 隔离 drain/close 竞争与 finally 里的 reader.cancel()。
+    // 只等 drain 的实现：客户端断开后 socket 被销毁，write 恒返回 false，
+    // drain 永不触发 → handler 永久挂起 → reader 永不 cancel，
+    // 上游连接（携带 music-token）会挂到 undici 的 bodyTimeout。
+    // 触发场景就是拖进度条：每拖一次断一次连接。
+    let cancelled = false
+    let pulled = 0
+
+    const endlessUpstream = async (): Promise<Response> =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            pulled += 1
+            if (pulled > 200) { controller.close(); return }
+            controller.enqueue(new Uint8Array(256 * 1024))
+          },
+          cancel() { cancelled = true },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/flac', 'accept-ranges': 'bytes' } }
+      )
+
+    handle = await launch({ upstream: endlessUpstream })
+
+    const ac = new AbortController()
+    const res = await fetch(handle.url('g1'), { signal: ac.signal })
+    const bodyReader = res.body!.getReader()
+    await bodyReader.read()   // 先读一点，确保流已真正开始
+    ac.abort()                // 模拟播放器断开
+
+    await new Promise((r) => setTimeout(r, 300))
+
+    expect(cancelled).toBe(true)
+    // 顺带确认没有被背压之外的逻辑把整个大文件拉下来
+    expect(pulled).toBeLessThan(50)
+  })
 })
