@@ -61,18 +61,11 @@ export class FnMusicClient {
     }
 
     let res: Response
-    const requestUrl = this.url(path)
-    // 【临时诊断，定位完即删】把出错的 URL 与完整错误带进消息里
-    console.error('[DIAG] fetchImpl 类型:', typeof this.fetchImpl, '| URL:', requestUrl)
     try {
-      res = await this.fetchImpl(requestUrl, { method, headers, body: payload, redirect: 'manual' })
+      res = await this.fetchImpl(this.url(path), { method, headers, body: payload, redirect: 'manual' })
     } catch (err) {
-      const e = err as { cause?: { code?: string; message?: string }; message?: string; name?: string }
-      console.error('[DIAG] 请求失败 URL:', requestUrl)
-      console.error('[DIAG] err.name:', e?.name, '| err.message:', e?.message)
-      console.error('[DIAG] err.cause:', JSON.stringify(e?.cause))
-      const cause = e?.cause?.code
-      throw new FnMusicApiError('network', `[${requestUrl}] ${cause || (e?.message ?? String(err))}`)
+      const cause = (err as { cause?: { code?: string } })?.cause?.code
+      throw new FnMusicApiError('network', cause || (err as Error).message)
     }
     this.jar.setFromResponse(res)
     return res
