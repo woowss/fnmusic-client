@@ -65,11 +65,24 @@ export const historyPaged = createPagedList<Track>({
  */
 let searchQuery = ''
 
+/**
+ * 当前关键词的**可订阅**副本。
+ *
+ * `searchQuery` 那一份是给请求闭包读的（渲染进程不该为了发请求去订阅状态）；
+ * 这一份是给界面读的：换关键词 = 换了一个列表，ContentArea 必须据此把滚动位置
+ * 归零。少了它，用户在第 2 页的位置上搜一个新词，新结果会顶着一万像素的
+ * scrollTop 渲染——屏幕上直接是结果中段，而且哨兵当场在视口里，
+ * 会立刻再多取一页。
+ */
+const searchQueryState = create<{ query: string }>(() => ({ query: '' }))
+export const useSearchQuery = searchQueryState
+
 export const searchPaged = createPagedList<Track>({
   fetch: (page, size) => window.fnmusic.library.search(searchQuery, page, size),
   pageSize: PAGE_SIZE,
 })
 
+export const useTracksStore = tracksPaged.useStore
 export const useFavoritesStore = favoritesPaged.useStore
 export const useHistoryStore = historyPaged.useStore
 export const useSearchStore = searchPaged.useStore
@@ -80,6 +93,7 @@ export const useSearchStore = searchPaged.useStore
  */
 export function searchTracks(query: string): Promise<void> {
   searchQuery = query
+  searchQueryState.setState({ query })
   // 新查询是一次「重新开始」：作废仍在飞的上一次查询的响应（换关键词后
   // 旧结果不能追加到新结果上），再取第 1 页。
   useSearchStore.getState().reset()

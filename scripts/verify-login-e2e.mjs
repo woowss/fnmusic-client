@@ -27,6 +27,10 @@
  *                                         三个开关来造，见第 6 步之后的注释。
  *   PLAYER=1                            播放引擎 / 进度条 / 底部播放栏（Task 12）
  *   SYSTEM=1                            全局媒体键 / 系统托盘 / playerCommand 往返（Task 13）
+ *   TASK_B=1                            Task B：收藏 / 历史 / 搜索三个新分区、
+ *                                       侧边栏图标与搜索框、无限滚动取代「加载更多」。
+ *                                       无限滚动**没有按钮可点**，所以三个旧模式里
+ *                                       「点 .load-more」的地方一律改成把内容区滚到底。
  *
  * PLAYER 模式的要害是**拖动进度条必须另发一次 Range 请求**——那正是 Task 6 本地代理
  * 存在的理由。mock 的 /music/api/v1/track/stream 会按 §4.1 的契约回 206 + Accept-Ranges
@@ -165,6 +169,22 @@ const SELF_SIGNED = process.env.SELF_SIGNED === '1'
  */
 const REDIRECT = process.env.REDIRECT === '1'
 
+/**
+ * 设 TASK_B=1 时跑 Phase 2 前置 Task B：收藏 / 历史 / 搜索三个新分区、
+ * 侧边栏图标与搜索框、以及「滚到底自动加载」（原来那个「加载更多」按钮已删除）。
+ */
+const TASK_B = process.env.TASK_B === '1'
+
+/**
+ * Task B 的假数据规模。刻意都不是 PAGE_SIZE 的整数倍：
+ * 末页不满是最容易被写坏的边界（少返时会暴露「页码从行数推算」这类错误）。
+ * 收藏 250 → 100/100/50；历史 130 → 100/30；搜索命中 120 → 100/20。
+ * 三者与曲库（1066）都不同，所以「路由切错」在行数上就能看出来。
+ */
+const TOTAL_FAVORITES = 250
+const TOTAL_HISTORY = 130
+const TOTAL_SEARCH_HITS = 120
+
 /** 白名单之外的主机：与 127.0.0.1 都是回环地址，但 hostname 不同，证书白名单必须拒它 */
 const OUTSIDE_HOST = '127.0.0.2'
 
@@ -237,6 +257,16 @@ let emptyAlbums = false
  * 替换成错误屏——而 /album/list 明明正常。
  */
 let slowFailNextTrackList = 0
+
+/**
+ * TASK_B 用：让收藏 / 历史的第 N 页【只失败第一次】。
+ *
+ * 证明的是与 FAIL_PAGE 同一件事，但换了一条数据通路：翻页失败不得抹掉
+ * 已经在屏幕上的 100 行，错误只能降级成表格上方的行内提示条，且「重试」
+ * 必须原封不动地重打那一页。
+ */
+let failFavPage = 0
+let failHistoryPage = 0
 
 /** 一首曲目的封面形态：none = 没有 coverId；missing = 有 coverId 但上游 404；ok = 正常 */
 function coverKind(n) {
@@ -331,6 +361,16 @@ const seen = {
   /** Task 11：专辑 / 艺术家端点各被调了几次、带的什么分页参数 */
   albumList: 0, artistList: 0,
   albumPages: [], albumSizes: [], artistPages: [], artistSizes: [],
+  /**
+   * Task B：收藏 / 历史 / 搜索。
+   *
+   * searchQ / searchKeyword 是「参数名陷阱」的取证：真实服务端只认 `q`，
+   * 写成 keyword 会返回 code 100002（HTTP 仍是 200），界面上表现为搜索页
+   * 静默地什么都没有——极难从 UI 反推。这里把两个名字【都】记下来对照。
+   */
+  favoriteList: 0, favoritePages: [], favoriteFailed: [],
+  historyList: 0, historyPages: [], historyFailed: [],
+  searchList: 0, searchQ: [], searchKeyword: [], searchPages: [], searchBadRequest: 0,
   /** R1(b)：慢失败的那次曲目请求「发出去了」几次、「失败响应落地了」几次 */
   trackSlowRequested: 0, trackSlowFailed: 0,
   /**
@@ -377,6 +417,22 @@ function fakeTrack(n) {
     isFavorite: false,
   }
 }
+
+/**
+ * Task B：把一首曲目改造成「另一个列表里的曲目」。
+ *
+ * guid 与标题都换成该列表专属的前缀。标题前缀是**路由断言的主要抓手**：
+ * 收藏 / 历史 / 搜索三个分区若被 ContentArea 的 default 分支吃掉，
+ * 渲染出来的就会是「测试曲目 0001」而不是各自的数据，一眼可见。
+ */
+function relabel(track, prefix, guidPrefix) {
+  return { ...track, guid: `${guidPrefix}-${track.guid}`, title: `${prefix} ${String(track.trackNo).padStart(4, '0')}` }
+}
+
+const favTrack = (n) => relabel(fakeTrack(n), '收藏曲目', 'fav')
+const historyTrack = (n) => relabel(fakeTrack(n), '历史曲目', 'his')
+/** 搜索结果的标题带上查询词：既证明结果来自这次查询，也证明 q 真的传到了上游。 */
+const searchTrack = (n, q) => relabel(fakeTrack(n), `搜索[${q}]`, 'sea')
 
 /** 造一张假专辑。字段形状对齐 @shared/types 的 Album。 */
 function fakeAlbum(n) {
@@ -547,6 +603,61 @@ async function startMockNas(cdnOrigin = null) {
       const list = []
       for (let n = start + 1; n <= Math.min(start + size, TOTAL_ARTISTS); n++) list.push(fakeArtist(n))
       json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_ARTISTS } })
+      return
+    }
+    // ---- Task B：收藏 / 播放历史 / 搜索 ----
+    if (url.pathname === '/music/api/v1/favorite-track/list') {
+      seen.favoriteList += 1
+      const page = Number(url.searchParams.get('page') ?? '1')
+      const size = Number(url.searchParams.get('size') ?? '0')
+      // 先记页码再判成败：失败的那一页也是「客户端请求过的页码」。
+      seen.favoritePages.push(page)
+      if (failFavPage && page === failFavPage && !seen.favoriteFailed.includes(page)) {
+        seen.favoriteFailed.push(page)
+        json(res, 200, { code: 100002, msg: 'mock 收藏第 2 页瞬断', data: null })
+        return
+      }
+      const start = (page - 1) * size
+      const list = []
+      for (let n = start + 1; n <= Math.min(start + size, TOTAL_FAVORITES); n++) list.push(favTrack(n))
+      json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_FAVORITES } })
+      return
+    }
+    if (url.pathname === '/music/api/v1/play-history/list') {
+      seen.historyList += 1
+      const page = Number(url.searchParams.get('page') ?? '1')
+      const size = Number(url.searchParams.get('size') ?? '0')
+      seen.historyPages.push(page)
+      if (failHistoryPage && page === failHistoryPage && !seen.historyFailed.includes(page)) {
+        seen.historyFailed.push(page)
+        json(res, 200, { code: 100002, msg: 'mock 历史第 2 页瞬断', data: null })
+        return
+      }
+      const start = (page - 1) * size
+      const list = []
+      for (let n = start + 1; n <= Math.min(start + size, TOTAL_HISTORY); n++) list.push(historyTrack(n))
+      json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_HISTORY } })
+      return
+    }
+    if (url.pathname === '/music/api/v1/search/track') {
+      seen.searchList += 1
+      const q = url.searchParams.get('q')
+      // 两个名字都记下来。真实服务端只认 q，写错返回 code 100002（HTTP 200），
+      // 界面上表现为「搜了但是什么都没有」——所以这里必须把「谁是对的」变成事实。
+      seen.searchQ.push(q)
+      seen.searchKeyword.push(url.searchParams.get('keyword'))
+      if (!q) {
+        seen.searchBadRequest += 1
+        json(res, 200, { code: 100002, msg: 'invalid arguments', data: null })
+        return
+      }
+      const page = Number(url.searchParams.get('page') ?? '1')
+      const size = Number(url.searchParams.get('size') ?? '0')
+      seen.searchPages.push(page)
+      const start = (page - 1) * size
+      const list = []
+      for (let n = start + 1; n <= Math.min(start + size, TOTAL_SEARCH_HITS); n++) list.push(searchTrack(n, q))
+      json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_SEARCH_HITS } })
       return
     }
     // ---- Task 12：音频流（§4.1：支持 Range，206 + Accept-Ranges + Content-Range） ----
@@ -847,6 +958,8 @@ const SNAPSHOT = `(() => {
     loading: text(document.querySelector('.view-loading')),
     loadMorePresent: !!document.querySelector('.load-more'),
     loadMoreText: text(document.querySelector('.load-more')),
+    // Task B：翻页控件已从按钮换成哨兵
+    sentinelPresent: !!document.querySelector('.list-sentinel'),
     localStorage: Object.keys(localStorage).length,
     sessionStorage: Object.keys(sessionStorage).length,
   }
@@ -856,6 +969,82 @@ const SNAPSHOT = `(() => {
 function clickNav(ws, label) {
   return evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === ${JSON.stringify(label)}).click(); true`)
 }
+
+/**
+ * 把内容区滚到底 —— Task B 之后这就是唯一的分页入口。
+ *
+ * 翻页由底部的 .list-sentinel 进入视口（提前 200px）触发，
+ * **没有任何可点的控件**。所以旧的 `document.querySelector('.load-more').click()`
+ * 一律换成这一句；只改这一句就能证明「按钮没了，翻页照样发生」。
+ */
+function scrollToBottom(ws) {
+  return evaluate(ws, `(() => {
+    const a = document.querySelector('.content-area')
+    a.scrollTop = a.scrollHeight
+    return Math.round(a.scrollTop)
+  })()`)
+}
+
+/** 侧边栏搜索框里填词（用 React 的原生 setter 触发 onChange），并聚焦。 */
+function fillSearch(ws, query) {
+  return evaluate(ws, `(() => {
+    const el = document.querySelector('.search-input')
+    if (!el) return '搜索框不存在'
+    const proto = HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(query)})
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.focus()
+    return el.value
+  })()`)
+}
+
+/**
+ * 在聚焦的输入框上按一次**真的**回车。
+ *
+ * 不能用 `el.dispatchEvent(new KeyboardEvent('keydown', ...))`：
+ * 合成事件跑不了浏览器的默认动作，而「回车提交表单」正是默认动作，
+ * 于是那样的测试只会证明「我们监听器挂上了」，证明不了用户按得动。
+ * 走 CDP 的 Input.dispatchKeyEvent 是可信事件，会真的走进浏览器输入管线。
+ */
+async function pressEnter(ws) {
+  const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }
+  await cdp(ws, 'Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', unmodifiedText: '\r', ...key })
+  await cdp(ws, 'Input.dispatchKeyEvent', { type: 'keyUp', ...key })
+}
+
+/**
+ * 曲目表的纯数据快照（Task B 的四个列表共用）。
+ *
+ * `sentinelPresent` + `loadMoreControls` 是这一版的重点：翻页控件从
+ * 「一个可以点的按钮」变成了「一个进入视口就触发的高度为 0 的哨兵」，
+ * 断言必须同时钉住「哨兵在」和「DOM 里再没有任何叫加载更多的按钮」。
+ */
+const TRACK_LIST_SNAPSHOT = `(() => {
+  const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+  const titles = rows.map(r => r.querySelector('.track-title-text').textContent.trim())
+  const text = (el) => el ? el.textContent.trim() : null
+  return {
+    heading: text(document.querySelector('.view-header h2')),
+    count: text(document.querySelector('.view-count')),
+    rowCount: rows.length,
+    firstTitle: titles[0] ?? null,
+    lastTitle: titles[titles.length - 1] ?? null,
+    uniqueTitles: new Set(titles).size,
+    empty: text(document.querySelector('.view-empty')),
+    banner: text(document.querySelector('.view-error-banner')),
+    fullScreenError: text(document.querySelector('.view-error')),
+    retryPresent: !!document.querySelector('.retry'),
+    retryText: text(document.querySelector('.retry')),
+    retryDisabled: document.querySelector('.retry') ? document.querySelector('.retry').disabled : null,
+    loading: text(document.querySelector('.view-loading')),
+    sentinelPresent: !!document.querySelector('.list-sentinel'),
+    loadMoreControls: [...document.querySelectorAll('button')].filter(b => b.textContent.includes('加载更多')).length
+      + document.querySelectorAll('.load-more').length,
+    scrollTop: Math.round(document.querySelector('.content-area').scrollTop),
+    scrollHeight: document.querySelector('.content-area').scrollHeight,
+    clientHeight: document.querySelector('.content-area').clientHeight,
+  }
+})()`
 
 /** 填登录表单并提交（用 React 的原生 setter 触发 onChange）。 */
 async function fillAndSubmitLogin(ws) {
@@ -1082,6 +1271,12 @@ async function finishMode(verdict) {
     album_list: seen.albumList, artist_list: seen.artistList,
   })}`)
   console.log(`track/list 的 page 参数: ${JSON.stringify(seen.trackPages)}`)
+  if (seen.favoriteList) console.log(`favorite-track/list 的 page 参数: ${JSON.stringify(seen.favoritePages)}（被拒过的页: ${JSON.stringify(seen.favoriteFailed)}）`)
+  if (seen.historyList) console.log(`play-history/list 的 page 参数: ${JSON.stringify(seen.historyPages)}（被拒过的页: ${JSON.stringify(seen.historyFailed)}）`)
+  if (seen.searchList) {
+    console.log(`search/track 的 page 参数: ${JSON.stringify(seen.searchPages)}`)
+    console.log(`search/track 的 q 参数: ${JSON.stringify(seen.searchQ)}；keyword 参数: ${JSON.stringify(seen.searchKeyword)}（应全为 null）`)
+  }
   if (seen.albumList) console.log(`album/list 的 page 参数: ${JSON.stringify(seen.albumPages)} size: ${JSON.stringify(seen.albumSizes)}`)
   if (seen.artistList) console.log(`artist/list 的 page 参数: ${JSON.stringify(seen.artistPages)} size: ${JSON.stringify(seen.artistSizes)}`)
   if (seen.streamRequests.length) {
@@ -1230,7 +1425,10 @@ try {
 
     console.log('\n[T11] 断言（侧边栏）:')
     assert('侧边栏品牌为 fnMusic', shell.brand === 'fnMusic', shell.brand)
-    assert('侧边栏条目为「全部曲目 / 专辑 / 艺术家」', JSON.stringify(shell.items) === JSON.stringify(['全部曲目', '专辑', '艺术家']), shell.items)
+    // Task B 新增了「我的收藏 / 播放历史」两栏，并且每一项都带一个内联 SVG 图标。
+    // 图标必须**不进** textContent：下面所有按文案找侧边栏项的点击都依赖这一点。
+    assert('侧边栏条目为「全部曲目 / 专辑 / 艺术家 / 我的收藏 / 播放历史」',
+      JSON.stringify(shell.items) === JSON.stringify(['全部曲目', '专辑', '艺术家', '我的收藏', '播放历史']), shell.items)
     assert('默认激活项是「全部曲目」且只有一个', JSON.stringify(shell.activeItems) === JSON.stringify(['全部曲目']), shell.activeItems)
     // R5：`sidebar-item--active` 只是视觉的，屏幕阅读器读不出来——
     // 当前项必须同时带 aria-current="page"，未选中项不带这个属性。
@@ -1239,7 +1437,7 @@ try {
       JSON.stringify(shell.sidebarItems.filter((i) => i.ariaCurrent === 'page').map((i) => i.label)) === JSON.stringify(['全部曲目']),
       shell.sidebarItems)
     assert('R5：未选中项不写 aria-current（不是 "false"）',
-      shell.sidebarItems.filter((i) => i.ariaCurrent === null).length === 2,
+      shell.sidebarItems.filter((i) => i.ariaCurrent === null).length === 4,
       shell.sidebarItems.map((i) => i.ariaCurrent))
     assert('R5：aria-current 与视觉的 active 类同步',
       shell.sidebarItems.every((i) => i.active === (i.ariaCurrent === 'page')),
@@ -1323,7 +1521,7 @@ try {
       (() => { const s = albums.firstCard?.imgSrc; if (!s) return false; const u = new URL(s); return u.hostname === '127.0.0.1' && u.origin !== mockOrigin })() === true,
       albums.firstCard?.imgSrc)
     assert('网格是多列布局（不是单列堆叠）', (albums.gridColumns ?? '').trim().split(/\s+/).length > 1, albums.gridColumns)
-    assert('切走后曲目表已卸载（没有残留行 / 没有「加载更多」）', albums.trackRows === 0 && albums.loadMorePresent === false, `${albums.trackRows}/${albums.loadMorePresent}`)
+    assert('切走后曲目表已卸载（没有残留行 / 没有哨兵）', albums.trackRows === 0 && albums.loadMorePresent === false, `${albums.trackRows}/${albums.loadMorePresent}`)
     assert('专辑页无错误', albums.errorBox === null, albums.errorBox)
     // R7：换分区必须把滚动位置归零，否则从曲目表第 800px 处切过来会从半截开始显示
     assert('R7：切到专辑页后 .content-area 的 scrollTop 归零', albums.scrolled === 0, albums.scrolled)
@@ -1430,6 +1628,7 @@ try {
         errorBox: text(document.querySelector('.view-error')),
         banner: text(document.querySelector('.view-error-banner')),
         loadMorePresent: !!document.querySelector('.load-more'),
+        sentinelPresent: !!document.querySelector('.list-sentinel'),
         sidebarItems: ${SIDEBAR_ITEMS},
         storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
       }
@@ -1447,7 +1646,7 @@ try {
     assert('专辑卡片已卸载', tracks.albumCards === 0, tracks.albumCards)
     assert('总数显示不变', tracks.count === `${TOTAL_TRACKS} 首`, tracks.count)
     assert('返回曲目表无错误', tracks.errorBox === null && tracks.banner === null, `${tracks.errorBox} | ${tracks.banner}`)
-    assert('「加载更多」回来了（1066 > 100）', tracks.loadMorePresent === true)
+    assert('哨兵回来了（1066 > 100，还有下一页）', tracks.sentinelPresent === true)
     assert('R5：aria-current 跟着切回「全部曲目」',
       JSON.stringify(tracks.sidebarItems.filter((i) => i.ariaCurrent === 'page').map((i) => i.label)) === JSON.stringify(['全部曲目']),
       tracks.sidebarItems)
@@ -1703,6 +1902,225 @@ try {
     assert('恢复后渲染进程 localStorage / sessionStorage 仍为空', finalSnapshot.localStorage === 0 && finalSnapshot.sessionStorage === 0, `${finalSnapshot.localStorage}/${finalSnapshot.sessionStorage}`)
 
     await finishMode('侧边栏可切换内容区（曲目/专辑/艺术家），三资源错误分槽，登出走 authStore.logout()→libraryStore.reset()')
+  }
+
+  // ======================================================================
+  // Task B：收藏 / 播放历史 / 搜索三个新分区 + 无限滚动
+  //
+  // 这一节要证明的东西，按「坏了会怎样」排序：
+  //
+  //  1. **收藏与历史有自己的列表**。它们曾经落进 ContentArea 的 default 分支、
+  //     渲染的是曲目表——数据对但标题错，用户看到的是「点收藏出来全部曲目」。
+  //     所以三个列表的假数据标题前缀各不相同（收藏曲目/历史曲目/搜索[..]），
+  //     误路由在 DOM 上直接可见。
+  //  2. **翻页没有按钮了，但翻页照常发生**。滚到底 → 自动取下一页，
+  //     并断言 DOM 里再没有任何叫「加载更多」的控件。
+  //  3. **失败的页不抹掉已加载的行**（在收藏/历史这条新通路上再验一遍）。
+  //  4. **搜索的参数名是 q**。mock 的 /search/track 只认 q，收到 keyword 就回
+  //     code 100002（HTTP 仍是 200）——正是线上那个「搜了但什么都没有」的形状。
+  // ======================================================================
+  if (TASK_B) {
+    // ---- 1. 侧边栏：五栏 + 图标 + 搜索框 ----
+    const shellB = await evaluate(ws, `(() => {
+      const items = [...document.querySelectorAll('.sidebar-item')]
+      const box = document.querySelector('.search-box')
+      const nav = document.querySelector('.sidebar-nav')
+      const top = (el) => el ? Math.round(el.getBoundingClientRect().top) : null
+      return {
+        labels: items.map(e => e.textContent.trim()),
+        iconCount: items.filter(e => e.querySelector('svg.sidebar-item-icon')).length,
+        activeItems: items.filter(e => e.classList.contains('sidebar-item--active')).map(e => e.textContent.trim()),
+        searchBoxPresent: !!box,
+        searchBoxTop: top(box),
+        navTop: top(nav),
+        searchPlaceholder: document.querySelector('.search-input')?.getAttribute('placeholder') ?? null,
+        searchAriaLabel: document.querySelector('.search-input')?.getAttribute('aria-label') ?? null,
+        server: document.querySelector('.sidebar-server')?.textContent.trim() ?? null,
+        logoutText: document.querySelector('.sidebar-logout')?.textContent.trim() ?? null,
+        sidebarWidth: Math.round(document.querySelector('.sidebar').getBoundingClientRect().width),
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\n[B] 侧边栏快照:\n${JSON.stringify(shellB, null, 2)}`)
+
+    console.log('\n[B] 断言（侧边栏五栏 + 搜索框）:')
+    assert('侧边栏五栏齐全且顺序正确',
+      JSON.stringify(shellB.labels) === JSON.stringify(['全部曲目', '专辑', '艺术家', '我的收藏', '播放历史']), shellB.labels)
+    assert('每一栏都带内联 SVG 图标（没有引入图标依赖）', shellB.iconCount === 5, shellB.iconCount)
+    assert('图标不进 textContent（按文案定位侧边栏项仍然可行）', !shellB.labels.some(l => l.includes('svg')), shellB.labels)
+    assert('侧边栏顶部是搜索框，且在五栏之上', shellB.searchBoxPresent === true && shellB.searchBoxTop < shellB.navTop, `${shellB.searchBoxTop} < ${shellB.navTop}`)
+    assert('搜索框有 placeholder 与 aria-label', shellB.searchPlaceholder === '搜索曲目…' && shellB.searchAriaLabel === '搜索曲目', `${shellB.searchPlaceholder}/${shellB.searchAriaLabel}`)
+    assert('底部仍是「用户 @ 服务器」与「退出登录」', shellB.server === `${FAKE_USER} @ ${SERVER_NAME}` && shellB.logoutText === '退出登录', `${shellB.server} / ${shellB.logoutText}`)
+    assert('侧边栏宽度仍是 200px（搜索框没有被撑开）', shellB.sidebarWidth === 200, shellB.sidebarWidth)
+    assert('渲染进程 localStorage / sessionStorage 为空', shellB.storageKeys === 0, shellB.storageKeys)
+
+    // ---- 2. 我的收藏：自己的列表 + 滚到底自动翻页 ----
+    await clickNav(ws, '我的收藏')
+    const favReady = await waitFor(ws,
+      `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}
+       && document.querySelector('.track-title-text')?.textContent.trim() === '收藏曲目 0001'`, 15_000)
+    const fav1 = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[B] 我的收藏（第 1 页）:\n${JSON.stringify(fav1, null, 2)}`)
+    console.log(`mock 收到的 favorite-track/list: ${seen.favoriteList} 次，page=${JSON.stringify(seen.favoritePages)}`)
+
+    console.log('\n[B] 断言（我的收藏有自己的列表）:')
+    assert(`点「我的收藏」渲染出 ${PAGE_SIZE} 行，且首行是收藏自己的数据`, favReady === true && fav1.firstTitle === '收藏曲目 0001', fav1.firstTitle)
+    assert('标题是「我的收藏」（没有落进 default 分支渲染成曲目表）', fav1.heading === '我的收藏', fav1.heading)
+    assert(`计数用的是收藏自己的总数（${TOTAL_FAVORITES} 首，不是曲库的 ${TOTAL_TRACKS}）`, fav1.count === `${TOTAL_FAVORITES} 首`, fav1.count)
+    assert(`末行是「收藏曲目 0100」（整页都是收藏的数据）`, fav1.lastTitle === '收藏曲目 0100', fav1.lastTitle)
+    assert('请求打的是 favorite-track/list，page=1', seen.favoriteList === 1 && JSON.stringify(seen.favoritePages) === '[1]', `${seen.favoriteList} ${seen.favoritePages}`)
+    assert('切到收藏没有顺带重新拉曲目表', seen.trackList === 1, seen.trackList)
+    assert('底部是无限滚动的哨兵，且 DOM 里没有任何「加载更多」控件',
+      fav1.sentinelPresent === true && fav1.loadMoreControls === 0, `${fav1.sentinelPresent}/${fav1.loadMoreControls}`)
+
+    mkdirSync('probe-output', { recursive: true })
+    const shotFav1 = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskB-favorites-page1.png', Buffer.from(shotFav1.data, 'base64'))
+    console.log('\n截图: probe-output/taskB-favorites-page1.png')
+
+    // 滚到底 —— 没有任何控件可点，翻页必须自己发生
+    await scrollToBottom(ws)
+    const favGrew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE * 2}`, 15_000)
+    const fav2 = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[B] 滚到底之后的收藏页:\n${JSON.stringify({ rowCount: fav2.rowCount, firstTitle: fav2.firstTitle, lastTitle: fav2.lastTitle, count: fav2.count, sentinelPresent: fav2.sentinelPresent, loadMoreControls: fav2.loadMoreControls }, null, 2)}`)
+    console.log(`\n[B] favorite-track/list 的 page 请求序列: ${JSON.stringify(seen.favoritePages)}`)
+
+    console.log('\n[B] 断言（滚到底自动加载）:')
+    assert(`滚到底后行数自动变为 ${PAGE_SIZE * 2}`, favGrew === true && fav2.rowCount === PAGE_SIZE * 2, fav2.rowCount)
+    assert(`请求页码序列为 ${JSON.stringify([1, 2])}（哨兵进入视口触发，全程没有按钮可点）`,
+      JSON.stringify(seen.favoritePages) === '[1,2]', seen.favoritePages)
+    assert('第 1 行仍在原位（追加而不是替换）', fav2.firstTitle === '收藏曲目 0001', fav2.firstTitle)
+    assert(`第 ${PAGE_SIZE * 2} 行是「收藏曲目 0200」`, fav2.lastTitle === '收藏曲目 0200', fav2.lastTitle)
+    assert('没有重复行', fav2.uniqueTitles === fav2.rowCount, `${fav2.uniqueTitles}/${fav2.rowCount}`)
+    assert('翻页过程中没有出现「加载更多」按钮', fav2.loadMoreControls === 0, fav2.loadMoreControls)
+    assert('无错误 / 无提示条', fav2.fullScreenError === null && fav2.banner === null, `${fav2.fullScreenError} | ${fav2.banner}`)
+
+    const shotFav2 = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskB-favorites-page2.png', Buffer.from(shotFav2.data, 'base64'))
+    console.log('\n截图: probe-output/taskB-favorites-page2.png')
+
+    // ---- 3. 播放历史：第 2 页失败不得抹掉已加载的 100 行 ----
+    failHistoryPage = 2
+    await clickNav(ws, '播放历史')
+    const hisReady = await waitFor(ws,
+      `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}
+       && document.querySelector('.track-title-text')?.textContent.trim() === '历史曲目 0001'`, 15_000)
+    assert(`点「播放历史」渲染出 ${PAGE_SIZE} 行历史数据`, hisReady === true)
+
+    await scrollToBottom(ws)
+    const hisBanner = await waitFor(ws, `document.querySelector('.view-error-banner') !== null`, 12_000)
+    const his = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[B] 播放历史（第 2 页失败后）:\n${JSON.stringify(his, null, 2)}`)
+    console.log(`mock 收到的 play-history/list: ${seen.historyList} 次，page=${JSON.stringify(seen.historyPages)}`)
+
+    console.log('\n[B] 断言（翻页失败保留已加载的行）:')
+    assert('标题是「播放历史」', his.heading === '播放历史', his.heading)
+    assert(`已加载的 ${PAGE_SIZE} 行仍在屏幕上（没有被错误框替换）`, his.rowCount === PAGE_SIZE, his.rowCount)
+    assert('首行仍是「历史曲目 0001」', his.firstTitle === '历史曲目 0001', his.firstTitle)
+    assert('末行仍是「历史曲目 0100」', his.lastTitle === '历史曲目 0100', his.lastTitle)
+    assert(`计数仍是 ${TOTAL_HISTORY} 首（表头没被错误吃掉）`, his.count === `${TOTAL_HISTORY} 首`, his.count)
+    assert('错误降级为行内提示条，而不是整屏 view-error',
+      hisBanner === true && his.fullScreenError === null && his.banner?.startsWith('加载失败：') === true,
+      `${his.fullScreenError} | ${his.banner}`)
+    assert('提示条里有可点的「重试」', his.retryPresent === true && his.retryText === '重试' && his.retryDisabled === false, `${his.retryText}/${his.retryDisabled}`)
+    // 同 FAIL_PAGE：失败态下哨兵不得自动重试（否则一次瞬断会变成死循环）
+    await sleep(1000)
+    assert('失败后没有自动重打（序列仍是 [1,2]）', JSON.stringify(seen.historyPages) === '[1,2]', seen.historyPages)
+
+    // 两张截图：一张停在底部（证明 100 行还在），一张滚回顶部（证明提示条看得见）。
+    // 提示条在表格**上方**，滚到底时它在视口之外——这是既有设计的固有代价，
+    // 截图必须把这两种视角都留下，否则报告里只有「看不到错误」的那一张。
+    const shotHisErr = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskB-history-page2-error-bottom.png', Buffer.from(shotHisErr.data, 'base64'))
+    console.log('\n截图: probe-output/taskB-history-page2-error-bottom.png（停在底部：100 行仍在）')
+
+    await evaluate(ws, `(() => { document.querySelector('.content-area').scrollTop = 0; return true })()`)
+    await sleep(300)
+    const shotHisBanner = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskB-history-page2-error.png', Buffer.from(shotHisBanner.data, 'base64'))
+    console.log('截图: probe-output/taskB-history-page2-error.png（滚回顶部：行内提示条 + 重试）')
+
+    // mock 只拒绝第一次，重试必须成功——且必须打在失败的那一页上
+    failHistoryPage = 0
+    await evaluate(ws, `document.querySelector('.retry').click(); true`)
+    const hisRetried = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${TOTAL_HISTORY}`, 15_000)
+    const hisAfter = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[B] 历史重试后: rows=${hisAfter.rowCount} last=${hisAfter.lastTitle}`)
+
+    console.log('\n[B] 断言（重试打的是失败的那一页）:')
+    assert(`重试后补上第 2 页，共 ${TOTAL_HISTORY} 行`, hisRetried === true && hisAfter.rowCount === TOTAL_HISTORY, hisAfter.rowCount)
+    assert(`请求页码序列为 [1,2,2]（重试打的是失败的第 2 页，不是第 1 页也不是第 3 页）`,
+      JSON.stringify(seen.historyPages) === '[1,2,2]', seen.historyPages)
+    assert('重试成功后提示条消失', hisAfter.banner === null, hisAfter.banner)
+    assert(`末行是「历史曲目 0${TOTAL_HISTORY}」`, hisAfter.lastTitle === `历史曲目 0${TOTAL_HISTORY}`, hisAfter.lastTitle)
+    assert('第 1 行仍在原位', hisAfter.firstTitle === '历史曲目 0001', hisAfter.firstTitle)
+
+    // ---- 4. 搜索：回车 → 切到结果分区 + 请求带 q ----
+    const typed = await fillSearch(ws, 'love')
+    assert('搜索框接受输入（React 受控值已更新）', typed === 'love', typed)
+    await pressEnter(ws)
+
+    const searchShown = await waitFor(ws,
+      `document.querySelector('.view-header h2')?.textContent.trim() === '搜索结果'`, 12_000)
+    const searchSettled = await waitFor(ws,
+      `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 12_000)
+    const sea = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[B] 搜索结果页:\n${JSON.stringify(sea, null, 2)}`)
+    console.log(`mock 收到的 search/track: ${seen.searchList} 次`)
+    console.log(`  q       = ${JSON.stringify(seen.searchQ)}`)
+    console.log(`  keyword = ${JSON.stringify(seen.searchKeyword)}（应当全是 null —— 真实服务端不认这个名字）`)
+    console.log(`  page    = ${JSON.stringify(seen.searchPages)}`)
+
+    console.log('\n[B] 断言（回车搜索）:')
+    assert('回车后内容区切到搜索结果分区', searchShown === true, sea.heading)
+    assert(`搜索结果渲染出 ${PAGE_SIZE} 行`, searchSettled === true && sea.rowCount === PAGE_SIZE, sea.rowCount)
+    assert('结果确实是这次查询的（标题里带着查询词）', sea.firstTitle === '搜索[love] 0001', sea.firstTitle)
+    assert(`计数是搜索自己的总数（${TOTAL_SEARCH_HITS} 首）`, sea.count === `${TOTAL_SEARCH_HITS} 首`, sea.count)
+    assert('搜索请求带的是 q=love', JSON.stringify(seen.searchQ) === '["love"]', seen.searchQ)
+    assert('搜索请求【没有】带 keyword（参数名陷阱的回归网）',
+      seen.searchKeyword.length === 1 && seen.searchKeyword[0] === null, seen.searchKeyword)
+    assert('mock 没有因为参数名不对回过 code 100002', seen.searchBadRequest === 0, seen.searchBadRequest)
+    assert('搜索结果页无错误', sea.fullScreenError === null && sea.banner === null, `${sea.fullScreenError} | ${sea.banner}`)
+    assert('搜索结果页底部也是哨兵，没有「加载更多」按钮', sea.sentinelPresent === true && sea.loadMoreControls === 0, `${sea.sentinelPresent}/${sea.loadMoreControls}`)
+    assert('搜索没有顺带重新拉曲目表 / 收藏 / 历史', seen.trackList === 1 && seen.favoriteList === 2 && seen.historyList === 3, `${seen.trackList}/${seen.favoriteList}/${seen.historyList}`)
+
+    const shotSearch = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskB-search.png', Buffer.from(shotSearch.data, 'base64'))
+    console.log('\n截图: probe-output/taskB-search.png')
+
+    // 搜索结果也是一个真的分页列表：滚到底同样自动取第 2 页
+    await scrollToBottom(ws)
+    const seaGrew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${TOTAL_SEARCH_HITS}`, 15_000)
+    assert(`搜索结果滚到底自动取第 2 页（共 ${TOTAL_SEARCH_HITS} 行）`, seaGrew === true)
+    assert('搜索的 page 序列为 [1,2]', JSON.stringify(seen.searchPages) === '[1,2]', seen.searchPages)
+
+    // ---- 5. 换一个查询词：旧结果必须被换掉，而不是追加 ----
+    await fillSearch(ws, 'night')
+    await pressEnter(ws)
+    const secondSearch = await waitFor(ws,
+      `document.querySelector('.track-title-text')?.textContent.trim() === '搜索[night] 0001'`, 12_000)
+    const sea2 = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[B] 第二次搜索（night）:\n${JSON.stringify({ heading: sea2.heading, rowCount: sea2.rowCount, firstTitle: sea2.firstTitle, count: sea2.count }, null, 2)}`)
+    assert('新查询的结果替换了旧结果（不是把 night 追加到 love 后面）',
+      secondSearch === true && sea2.rowCount === PAGE_SIZE, `${sea2.rowCount} / ${sea2.firstTitle}`)
+    // 三次请求各自都带着 q：love 的第 1、2 页，然后换成 night 的第 1 页。
+    // （中间那次是滚到底自动翻的 love 第 2 页——不是重复查询。）
+    assert('每次搜索请求都带 q，且第二轮换成了 night',
+      JSON.stringify(seen.searchQ) === JSON.stringify(['love', 'love', 'night']), seen.searchQ)
+    assert('第二次查询仍然没有 keyword 参数', seen.searchKeyword.every((k) => k === null), seen.searchKeyword)
+    assert('换词后没有残留上一次查询的行', !sea2.lastTitle?.includes('love'), sea2.lastTitle)
+
+    // ---- 6. 全局：DOM 里确实再没有任何「加载更多」控件 ----
+    const noLoadMore = await evaluate(ws, `(() => {
+      const byClass = document.querySelectorAll('.load-more').length
+      const byText = [...document.querySelectorAll('button')].filter(b => b.textContent.includes('加载更多')).length
+      return { byClass, byText, buttons: [...document.querySelectorAll('button')].map(b => b.textContent.trim()).filter(t => t) }
+    })()`)
+    console.log(`\n[B] 全 DOM 里「加载更多」控件: class=${noLoadMore.byClass} 文本=${noLoadMore.byText}`)
+    assert('DOM 里没有任何 .load-more 元素', noLoadMore.byClass === 0, noLoadMore.byClass)
+    assert('DOM 里没有任何写着「加载更多」的按钮', noLoadMore.byText === 0, noLoadMore.buttons)
+
+    await finishMode('Task B：收藏/历史/搜索三个分区各有各的列表（标题前缀可区分）、滚到底自动翻页且 DOM 里没有「加载更多」、翻页失败保留已加载行并可重试、搜索走 q 参数')
   }
 
   // ======================================================================
@@ -2865,7 +3283,8 @@ try {
     const firstPage = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
     assert(`第 1 页正常渲染 ${PAGE_SIZE} 行`, firstPage === true)
 
-    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    // Task B 之后没有按钮了，翻页靠把内容区滚到底。
+    await scrollToBottom(ws)
     const bannerShown = await waitFor(ws, `document.querySelector('.view-error-banner') !== null`, 12_000)
     assert(`第 ${FAIL_PAGE} 页失败后渲染出行内提示条`, bannerShown === true)
 
@@ -2889,6 +3308,7 @@ try {
         retryText: text(retry),
         retryDisabled: retry ? retry.disabled : null,
         loadMorePresent: !!more,
+        sentinelPresent: !!document.querySelector('.list-sentinel'),
       }
     })()`)
     console.log(`\nR1 捕获的 DOM 状态（第 ${FAIL_PAGE} 页失败后）:\n${JSON.stringify(r1, null, 2)}`)
@@ -2902,6 +3322,12 @@ try {
     assert('提示条是 role=alert 的可访问节点', r1.bannerRole === 'alert', r1.bannerRole)
     assert('提示条里有「重试」控件', r1.retryPresent === true && r1.retryText === '重试', r1.retryText)
     assert('重试可点（loading 已复位）', r1.retryDisabled === false, r1.retryDisabled)
+    // Task B：翻页失败后【不能】自动重试。用户此刻就停在底部、哨兵还在视口里，
+    // 观察器若在错误态下继续触发，一次瞬断会被放大成对一个坏服务端的死循环。
+    // 恢复的唯一入口是提示条上那个「重试」。
+    await sleep(1000)
+    assert(`第 ${FAIL_PAGE} 页失败后没有自动重打（请求序列仍是 [1,${FAIL_PAGE}]）`,
+      JSON.stringify(seen.trackPages) === JSON.stringify([1, FAIL_PAGE]), seen.trackPages)
 
     mkdirSync('probe-output', { recursive: true })
     const shotErr = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
@@ -2936,12 +3362,15 @@ try {
     const firstPage = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
     assert(`第 1 页正常渲染 ${PAGE_SIZE} 行`, firstPage === true)
 
-    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    // Task B：滚到底代替点按钮。短页只补了 40 行（约 1900px），
+    // 哨兵随之被推到视口外，所以下一次翻页仍然需要再滚一次——
+    // 这恰好也证明了它不是「一到底就无限取」。
+    await scrollToBottom(ws)
     const shortLoaded = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE + SHORT_SIZE}`, 15_000)
     assert(`第 ${SHORT_PAGE} 页只返回 ${SHORT_SIZE} 行，共 ${PAGE_SIZE + SHORT_SIZE} 行`, shortLoaded === true)
 
     // 关键一击：此时行数是 140，旧的 Math.floor(140/100)+1 会再拉一次第 2 页
-    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    await scrollToBottom(ws)
     const thirdLoaded = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE + SHORT_SIZE + PAGE_SIZE}`, 15_000)
     assert(`再翻一次后共 ${PAGE_SIZE + SHORT_SIZE + PAGE_SIZE} 行`, thirdLoaded === true)
 
@@ -3090,7 +3519,11 @@ try {
     p1.coverSrcSample)
   assert('缩略图为 36×36 圆角', p1.thumbBox?.w === 36 && p1.thumbBox?.h === 36, p1.thumbBox)
   assert('无错误框 / 无 loading 残留', p1.errorBox === null && p1.loading === null)
-  assert('首页底部有「加载更多」（1066 > 100）', p1.loadMorePresent === true && p1.loadMoreText === '加载更多', p1.loadMoreText)
+  // Task B：翻页控件由「加载更多」按钮换成了无限滚动的哨兵。
+  // 这里**必须**同时钉住「哨兵在」与「按钮没了」：只断言后者的话，
+  // 把整段翻页逻辑删掉也能通过。
+  assert('首页底部是无限滚动的哨兵（1066 > 100，还有下一页）', p1.sentinelPresent === true, p1.sentinelPresent)
+  assert('DOM 里不再有「加载更多」按钮（控件已删除，不是隐藏）', p1.loadMorePresent === false && p1.loadMoreText === null, `${p1.loadMorePresent}/${p1.loadMoreText}`)
   assert('第 1 页请求 size 参数 = PAGE_SIZE', seen.trackSizes[0] === PAGE_SIZE, seen.trackSizes)
   assert('渲染进程 localStorage / sessionStorage 为空', p1.localStorage === 0 && p1.sessionStorage === 0, `${p1.localStorage}/${p1.sessionStorage}`)
 
@@ -3100,10 +3533,11 @@ try {
   writeFileSync('probe-output/library-page1.png', Buffer.from(shot1.data, 'base64'))
   console.log('\n截图: probe-output/library-page1.png')
 
-  // ---- 点「加载更多」 ----
-  await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+  // ---- 滚到底：自动取下一下页（控件已经没有了） ----
+  const scrolledToBottom = await scrollToBottom(ws)
+  console.log(`\n把内容区滚到底（scrollTop=${scrolledToBottom}），等哨兵触发翻页…`)
   const appended = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE * 2}`, 15000)
-  assert(`点「加载更多」后行数变为 ${PAGE_SIZE * 2}`, appended === true)
+  assert(`滚到底自动加载出第 2 页（行数变为 ${PAGE_SIZE * 2}，全程没有任何按钮可点）`, appended === true)
 
   const p2 = await evaluate(ws, SNAPSHOT)
   console.log(`\n第二页快照（节选）:\n${JSON.stringify({ rowCount: p2.rowCount, first: p2.first, second: p2.second, lastTitle: p2.lastTitle, count: p2.count }, null, 2)}`)
@@ -3115,32 +3549,32 @@ try {
   assert(`最后一行是第 ${PAGE_SIZE * 2} 首`, p2.lastTitle === `测试曲目 ${String(PAGE_SIZE * 2).padStart(4, '0')}`, p2.lastTitle)
   assert('请求页码序列为 [1, 2]', JSON.stringify(seen.trackPages) === '[1,2]', seen.trackPages)
   assert('两次请求 size 都是 PAGE_SIZE', JSON.stringify(seen.trackSizes) === `[${PAGE_SIZE},${PAGE_SIZE}]`, seen.trackSizes)
-  assert('「加载更多」仍可见（还有第 3 页）', p2.loadMorePresent === true)
+  assert('哨兵仍在（还有第 3 页）', p2.sentinelPresent === true)
 
   const shot2 = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
   writeFileSync('probe-output/library-page2.png', Buffer.from(shot2.data, 'base64'))
   console.log('\n截图: probe-output/library-page2.png')
 
-  // 滚到底再看一眼：第 200 行与「加载更多」按钮是否都在、有没有被裁掉
-  await evaluate(ws, `(() => {
-    const area = document.querySelector('.content-area')
-    area.scrollTop = area.scrollHeight
-    return area.scrollTop
-  })()`)
+  // 滚到底再看一眼。
+  //
+  // 注意：**不能**断言「末行在视口里」。滚到底这个动作本身就会让哨兵进入视口、
+  // 触发下一页，等我们做测量时列表已经又长了 100 行——那是无限滚动正常的产物，
+  // 不是布局错位。能稳定断言的是结构：哨兵紧跟在最后一行之后。
+  await scrollToBottom(ws)
   await sleep(300)
   const bottom = await evaluate(ws, `(() => {
     const area = document.querySelector('.content-area')
-    const btn = document.querySelector('.load-more')
     const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
     const last = rows[rows.length - 1].getBoundingClientRect()
-    const b = btn.getBoundingClientRect()
+    const sentinel = document.querySelector('.list-sentinel').getBoundingClientRect()
     return {
       scrollTop: Math.round(area.scrollTop),
       scrollHeight: area.scrollHeight,
       clientHeight: area.clientHeight,
+      rowCount: rows.length,
       lastRowBottom: Math.round(last.bottom),
-      buttonTop: Math.round(b.top),
-      buttonBottom: Math.round(b.bottom),
+      sentinelTop: Math.round(sentinel.top),
+      sentinelHeight: Math.round(sentinel.height),
       viewportHeight: window.innerHeight,
       horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
     }
@@ -3148,29 +3582,41 @@ try {
   console.log(`\n滚到底部:\n${JSON.stringify(bottom, null, 2)}`)
   console.log('\n底部断言:')
   assert('列表可纵向滚动（内容高于视口）', bottom.scrollHeight > bottom.clientHeight, `${bottom.scrollHeight}/${bottom.clientHeight}`)
-  assert('「加载更多」按钮在视口内可见', bottom.buttonTop >= 0 && bottom.buttonBottom <= bottom.viewportHeight, `${bottom.buttonTop}..${bottom.buttonBottom} vs ${bottom.viewportHeight}`)
-  assert('按钮在第 200 行下方', bottom.buttonTop >= bottom.lastRowBottom, `${bottom.buttonTop} >= ${bottom.lastRowBottom}`)
+  assert('滚到底动作确实把内容区滚下去了（scrollTop > 0）', bottom.scrollTop > 0, bottom.scrollTop)
+  assert('哨兵紧跟在最后一行之后（它是「快到底」的唯一触发点）',
+    bottom.sentinelTop >= bottom.lastRowBottom, `${bottom.sentinelTop} >= ${bottom.lastRowBottom}`)
+  assert('哨兵高度为 0（它只是个触发器，不占视觉位置）', bottom.sentinelHeight === 0, bottom.sentinelHeight)
   assert('无横向溢出', bottom.horizontalOverflow === false)
 
   const shot3 = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
   writeFileSync('probe-output/library-page2-bottom.png', Buffer.from(shot3.data, 'base64'))
   console.log('\n截图: probe-output/library-page2-bottom.png')
 
-  // ---- R6：一直点到「加载更多」消失，把最后一页（1066 = 10×100 + 66）走完 ----
+  // ---- R6：一直滚到底，把最后一页（1066 = 10×100 + 66）走完 ----
   // mock 故意用 1066 而不是 PAGE_SIZE 的整数倍，最后一页的边界以前从未被跑到。
   const totalPages = Math.ceil(TOTAL_TRACKS / PAGE_SIZE)
-  console.log(`\n一直点到最后一页（共 ${totalPages} 页，末页应为 ${TOTAL_TRACKS % PAGE_SIZE} 行）:`)
-  for (let p = 3; p <= totalPages; p++) {
+  console.log(`\n一直滚到最后一页（共 ${totalPages} 页，末页应为 ${TOTAL_TRACKS % PAGE_SIZE} 行）:`)
+  // 用「行数不再增长就停」而不是「跑满 totalPages 次」：上面那次滚到底
+  // 已经可能顺手多带了一页（哨兵进入视口是本动作的固有副作用），
+  // 按次数循环会因此差一页，把一次正确的翻页报成失败。
+  for (let guard = 0; guard < totalPages + 2; guard++) {
     const before = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
-    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    if (before >= TOTAL_TRACKS) break
+    await scrollToBottom(ws)
     const grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
-    console.log(`  第 ${p} 页: ${before} → ${await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)} 行`)
-    assert(`第 ${p} 页加载后行数增加`, grew === true)
+    const now = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
+    console.log(`  滚到底: ${before} → ${now} 行`)
+    assert(`滚到底后行数增加（${before} → ${now}）`, grew === true)
     if (!grew) break
   }
 
-  const atEnd = await waitFor(ws, `document.querySelector('.load-more') === null`, 20_000)
-  assert('点到底后「加载更多」按钮消失', atEnd === true)
+  // 到底之后再滚一次：不该再发出任何请求（哨兵不该无限重试）。
+  // 「按钮消失」这个旧断言在这里换成了更强的形式——它不是「控件没了」，
+  // 而是「已经到底之后，再滚也不会多打一次请求」。
+  const trackListCallsAtEnd = seen.trackList
+  await scrollToBottom(ws)
+  await sleep(800)
+  assert('到底后再滚到底不会多发请求（哨兵不空转）', seen.trackList === trackListCallsAtEnd, `${trackListCallsAtEnd} → ${seen.trackList}`)
 
   const last = await evaluate(ws, `(() => {
     const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
@@ -3188,6 +3634,7 @@ try {
       titleMatchesIndex: titles.every((t, i) => t === '测试曲目 ' + String(i + 1).padStart(4, '0')),
       count: document.querySelector('.view-count')?.textContent.trim() ?? null,
       loadMorePresent: document.querySelector('.load-more') !== null,
+      sentinelPresent: document.querySelector('.list-sentinel') !== null,
       coverImgs: document.querySelectorAll('img.cover').length,
       coverPlaceholders: document.querySelectorAll('.cover-placeholder').length,
       errorBox: document.querySelector('.view-error')?.textContent.trim() ?? null,
@@ -3203,7 +3650,8 @@ try {
   assert('每次请求 size 都是 PAGE_SIZE', seen.trackSizes.every((s) => s === PAGE_SIZE) && seen.trackSizes.length === totalPages, seen.trackSizes)
   assert(`最后一页只返回 ${TOTAL_TRACKS % PAGE_SIZE} 行`, seen.trackReturned[seen.trackReturned.length - 1] === TOTAL_TRACKS % PAGE_SIZE, seen.trackReturned.slice(-3))
   assert('倒数第二页仍是满页（对照，证明末页是边界而不是提前截断）', seen.trackReturned[seen.trackReturned.length - 2] === PAGE_SIZE, seen.trackReturned.slice(-3))
-  assert('「加载更多」按钮已隐藏', last.loadMorePresent === false)
+  assert('「加载更多」按钮不存在（控件已删除）', last.loadMorePresent === false)
+  assert('到底后哨兵仍在 DOM 里但不再触发（有下一页才武装）', last.sentinelPresent === true, last.sentinelPresent)
   assert(`末行是第 ${TOTAL_TRACKS} 首`, last.lastTitle === `测试曲目 ${TOTAL_TRACKS}`, last.lastTitle)
   assert(`末行序号为 ${TOTAL_TRACKS}`, last.lastIndex === String(TOTAL_TRACKS), last.lastIndex)
   assert('没有重复标题（每首只出现一次）', last.uniqueTitles === last.rowCount, `${last.uniqueTitles}/${last.rowCount}`)
@@ -3211,7 +3659,9 @@ try {
   assert('每行恰好一个封面元素（缩略图或占位块）', last.coverImgs + last.coverPlaceholders === last.rowCount, `${last.coverImgs}+${last.coverPlaceholders}`)
   assert('全程无错误框 / 无提示条', last.errorBox === null && last.banner === null, `${last.errorBox} | ${last.banner}`)
 
-  const shot4 = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+  // 1066 行（每行一个封面）时截一张图要在合成器里等一个完整帧，
+  // 20 秒的默认超时不够——PLAYER 模式的截图也是显式给 60 秒的。
+  const shot4 = await cdp(ws, 'Page.captureScreenshot', { format: 'png' }, 60_000)
   writeFileSync('probe-output/library-last-page.png', Buffer.from(shot4.data, 'base64'))
   console.log('\n截图: probe-output/library-last-page.png')
 
