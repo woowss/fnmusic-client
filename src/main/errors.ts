@@ -35,7 +35,16 @@ const RULES: readonly NetworkErrorRule[] = [
   // 证书族。自签 NAS 是最常见的场景，而它**不是**「网络不通」：
   // 连 TCP 都通了、只是证书没被信任，把它说成「连不上」会把人引到错误的方向。
   { test: /CERT_|_CERT\b|SELF_SIGNED|UNABLE_TO_VERIFY|CERTIFICATE_VERIFY_FAILED|ALTNAME/i, text: '服务器证书不被信任' },
-  { test: /ERR_UNKNOWN_URL_SCHEME|ERR_INVALID_URL|Failed to parse URL/i, text: '服务器地址格式不对，需要以 http:// 或 https:// 开头' },
+  { test: /ERR_UNKNOWN_URL_SCHEME/i, text: '服务器地址格式不对，需要以 http:// 或 https:// 开头' },
+  // `ERR_INVALID_URL` **不能**复用上面那句。同为「地址格式不对」，两者说的不是
+  // 同一件事：`ERR_UNKNOWN_URL_SCHEME` 的协议头是解析出来了、只是不受支持
+  // （`ftp://…`），那句「需要以 http(s):// 开头」正是对症的；而
+  // `ERR_INVALID_URL` / Node 的 `Failed to parse URL` 是**整条地址没通过解析**，
+  // 漏了协议头只是最常见的那一种（用户手填 `192.168.1.5:11026`），
+  // 协议头在、后面的部分写坏（多余空格、非法字符）同样落到这里。
+  // 后者里再说「你需要写 http://」就是把用户引向一个已经写对了的地方，
+  // 所以这句只陈述「没解析出来」，把两种可能并列摆出来，不把原因说死。
+  { test: /ERR_INVALID_URL|Failed to parse URL/i, text: '服务器地址没法解析：检查是否漏了 http:// 或 https:// 开头，或地址里有写错的字符' },
   // 注意两条命名不是同一个词：Chromium 写 CONNECTION_REFUSED，
   // Node 的 errno 是 ECONNREFUSED（ECONN + REFUSED）。只认其中一条，
   // 换栈时这条提示会静默失效——正是这个文件要防的那类回归。
@@ -43,9 +52,19 @@ const RULES: readonly NetworkErrorRule[] = [
   { test: /NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|ENOTFOUND/i, text: '找不到这个服务器地址（域名解析失败）' },
   { test: /TIMED_OUT|ETIMEDOUT|ERR_TIMEOUT/i, text: '连接服务器超时' },
   { test: /CONNECTION_RESET|ECONNRESET/i, text: '连接被重置' },
-  { test: /CONNECTION_CLOSED|CONNECTION_ABORTED|ECONNABORTED/i, text: '连接被服务器关闭' },
+  // 这一族**不能**说成「被服务器关闭」。`ERR_CONNECTION_ABORTED` 是 Chromium 的
+  // -103：「发出去的数据迟迟收不到 ACK」（网络层的中断，不是对端关门）；
+  // Node 的 `ECONNABORTED` 更常见的是**本端**超时或主动取消（axios 就把超时
+  // 映射成它）。把它说成服务器关的门，用户会去翻 NAS 的日志，而真正该看的是
+  // 这次请求是不是被超时/取消掉了。只有 `ERR_CONNECTION_CLOSED` 才是对端关闭。
+  { test: /CONNECTION_CLOSED/i, text: '连接被服务器关闭' },
+  { test: /CONNECTION_ABORTED|ECONNABORTED/i, text: '连接被中断，多半是本机超时或取消了这次请求' },
   { test: /INTERNET_DISCONNECTED/i, text: '本机当前没有网络连接' },
-  { test: /ADDRESS_UNREACHABLE|ENETUNREACH|EHOSTUNREACH|ERR_NETWORK_CHANGED/i, text: '网络不可达' },
+  // `ERR_NETWORK_CHANGED` 也**不是**「不可达」：它是「请求在路上时本机换了网络」
+  // （Wi-Fi 切有线、VPN 断开），地址与路由都没有问题，重发一次多半就好了。
+  // 与真正的 `ADDRESS_UNREACHABLE` / `ENETUNREACH` 说成同一句，用户会去查路由。
+  { test: /ERR_NETWORK_CHANGED/i, text: '本机网络在请求过程中发生了切换，这次请求中断了' },
+  { test: /ADDRESS_UNREACHABLE|ENETUNREACH|EHOSTUNREACH/i, text: '网络不可达' },
   { test: /SSL_PROTOCOL_ERROR|ERR_SSL_|EPROTO/i, text: '加密连接（HTTPS）握手失败' },
   { test: /EMPTY_RESPONSE/i, text: '服务器没有返回任何内容' },
 ]

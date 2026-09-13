@@ -77,5 +77,10 @@ export function errorToApiError(err: unknown): ApiError {
     return { kind: err.kind, code: err.code, status: err.status, message: err.message }
   }
   const message = err instanceof Error ? err.message : String(err)
-  return { kind: 'unknown', code: null, status: null, message }
+  // 这一支今天走不到：网络异常在 client.ts 的 raw() 里就已被接住、翻成
+  // FnMusicApiError 了。但**收口只有一个**（toApiError 的 networkMessage 分支）
+  // 这件事不能靠「今天恰好走不到」来维持——一旦哪天有别的层把裸错误直接扔到这里，
+  // 用户会在同一次故障里看到两种语言。在这里也过一遍映射是免费的：
+  // describeNetworkError 对认不出来的输入**原样返回**，所以对非网络错误是空操作。
+  return { kind: 'unknown', code: null, status: null, message: describeNetworkError(message) }
 }

@@ -98,4 +98,19 @@ describe('errorToApiError', () => {
     expect(e.kind).toBe('unknown')
     expect(e.message).toBe('something odd')
   })
+
+  // C4：unknown 这一支也过一遍网络错误映射。今天 client.ts 的 raw() 先接住了
+  // 网络异常，所以走不到这里；但不能让「网络错误只有一个收口」这句话靠
+  // 「恰好走不到」来维持。describeNetworkError 对非网络输入是空操作，
+  // 所以下面两条一起看：网络码被翻，别的原样透传。
+  it('C4：unknown 分支里的网络码照样被翻成中文（附原始码）', () => {
+    const e = errorToApiError(new Error('net::ERR_CONNECTION_REFUSED'))
+    expect(e.kind).toBe('unknown')
+    expect(e.message).toBe('连不上服务器，请检查地址与网络（net::ERR_CONNECTION_REFUSED）')
+  })
+
+  it('C4：非网络信息在 unknown 分支里原样透传（映射不是清洗器）', () => {
+    const e = errorToApiError(new Error('something odd'))
+    expect(e.message).toBe('something odd')
+  })
 })

@@ -4,6 +4,7 @@ import type { Track } from '@shared/types'
 import type { PagedListState } from '../stores/pagedList'
 import { CoverImage } from './CoverImage'
 import { LoadError } from './LoadError'
+import { playingRowIndex } from './playingRow'
 import { usePlayerStore } from '../stores/playerStore'
 
 function formatDuration(ms: number): string {
@@ -85,20 +86,18 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
   const { items, total, loading, error, lastPage, load } = useList()
 
   /**
-   * 当前播放的是列表里的哪一行。
+   * 当前播放的是列表里的哪一行。判定逻辑在 playingRow.ts 里（纯函数，单独测）：
+   * 先认对象身份，再在「确实是同一份列表」的前提下按 guid + 第几次出现认行。
    *
-   * 用「队列引用 + 下标」判定，而不是比对 guid：**播放历史里同一个 guid 会出现
-   * 多次**（同一首歌播两遍就是两条记录，用户的 1016 条历史里这是常态）。
-   * 按 guid 比对会把两行同时点亮，而下标唯一。
+   * 这里只说为什么要这么绕：最初用的是**数组引用相等**（`s.queue === items`），
+   * 而引用在正常使用中一直被换掉——翻页追加拼的是新数组、分区切换会重挂载
+   * 并重新 load(1)（对象全是新的）。两种情况都会让高亮凭空消失，
+   * 而歌还在放、那一行还在屏幕上。
    *
-   * 队列表引用必须相等：`playQueue(items, i)` 存的是当时那个数组的快照，
-   * 之后翻页追加会换成一个新数组——那时队列里的仍然是旧的 100 行，
-   * 本列表就不该再声称「正在放的就是你看到的这一行」。这一条按引用比较才对。
-   *
-   * 订阅的是 queue / currentIndex / playing 三个**引用或标量**，不是 position：
+   * 订阅的是 queue / currentIndex 与下面的 playing，都是引用或标量，不是 position：
    * 进度每几百毫秒变一次，订阅了会让整张表跟着重渲染。
    */
-  const playingIndex = usePlayerStore((s) => (s.queue === items ? s.currentIndex : -1))
+  const playingIndex = usePlayerStore((s) => playingRowIndex(items, s.queue, s.currentIndex))
   const isPlaying = usePlayerStore((s) => s.playing)
 
   useEffect(() => {

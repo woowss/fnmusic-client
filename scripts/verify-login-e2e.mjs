@@ -2407,7 +2407,11 @@ try {
     // 注意：这里**不点**它——点下去进程就没了，整个模式会被一起带走。
     // 真正走一遍 app.quit() → before-quit 清理链的是 SYSTEM 模式（托盘 ▸ 退出），
     // 两条路用的是同一个 app.quit()。
-    assert('菜单项都真的接了动作（click 不是空壳）',
+    // 注意这一条的**分量**：C5 的判别力自检实测到，连「只写 label、不写 role」的
+    // 菜单项，它的 click 也是函数（Electron 会给 MenuItem 挂一个默认的 click）。
+    // 也就是说 hasClick 分不出「有 role」和「没 role」，它只证明「这个字段不是空的」。
+    // 真正证明「点下去有事发生」的是下面那张 role 表——行为与快捷键都由 role 提供。
+    assert('菜单项都挂了 click（注意：这一条分不出有没有 role，见下面 C5 的 role 表）',
       topItems.every((i) => i.submenu === null || i.submenu.every((s) => s.type === 'separator' || s.hasClick === true)),
       topItems.flatMap((i) => (i.submenu ?? []).filter((s) => s.type !== 'separator' && !s.hasClick).map((s) => s.label)))
     assert('编辑 ▸ 复制/粘贴/剪切/全选 的 role 都在（中文标签不是自己画的样子货）',
@@ -2429,6 +2433,78 @@ try {
       `${item('窗口', '最小化')?.role} / ${item('窗口', '关闭')?.role}`)
     assert('整棵菜单树里再没有英文标签（默认的 File/Edit/View/… 已被替换掉）',
       englishLeft.length === 0, englishLeft)
+
+    // ---- 1b. C5：accelerator 这个字段证明不了「快捷键保留」，role 表才能 ----
+    //
+    // 上面的 dump 里带了 `accelerator`，但实测它**一律是 null**——连 Electron
+    // 自带的英文默认菜单读回来也是 null。也就是说这个字段对「有没有快捷键」
+    // 没有分辨力，拿它当证据等于什么都没测。
+    //
+    // 所以这里做两件事：
+    //   1) 判别力自检：造两个对照项，「只写 label 不写 role」与「label + role」各一个，
+    //      把两者的 accelerator / role 都读出来。accelerator 两边都是 null（证明它
+    //      确实量不出来），而 role 一个是 null、一个是 'copy'（证明 role 才是
+    //      承载行为与快捷键的那个字段）；
+    //   2) 五个菜单逐项读回 label→role，与预期表**逐项**比对：漏一项、错一项、
+    //      顺序不对、多出项都会红。快捷键由 Electron 按 role 提供，role 表对上
+    //      就等于「快捷键按 role 保持原样」——这句话的边界在报告里也写清楚。
+    const accelControl = await evalMain(mws, `(() => {
+      const { Menu } = require('electron')
+      const one = (t) => {
+        const i = Menu.buildFromTemplate(t).items[0]
+        return { label: i.label, role: i.role ?? null, accelerator: i.accelerator ?? null, hasClick: typeof i.click === 'function' }
+      }
+      return { labelOnly: one([{ label: '复制' }]), withRole: one([{ label: '复制', role: 'copy' }]) }
+    })()`)
+    console.log(`\n[C5] accelerator 字段的判别力自检: ${JSON.stringify(accelControl)}`)
+    assert('C5：accelerator 读回来是 null —— 只写 label 的与写了 role 的都一样（这个字段量不出快捷键）',
+      accelControl?.labelOnly?.accelerator === null && accelControl?.withRole?.accelerator === null,
+      accelControl)
+    assert('C5（对照）：只写 label 的项没有 role；写了 role 的项 role=copy —— 差别在 role 上',
+      accelControl?.labelOnly?.role === null && accelControl?.withRole?.role === 'copy',
+      `${accelControl?.labelOnly?.role} / ${accelControl?.withRole?.role}`)
+    // 顺带把「hasClick 也不能当证据」量出来：两个对照项的 click 都是函数，
+    // 所以「菜单项有 click」这句话既不能证明有 role、也不能证明快捷键在。
+    assert('C5（对照）：hasClick 两边都是 true —— 它同样分不出有没有 role（accelerator 与 hasClick 都不是证据）',
+      accelControl?.labelOnly?.hasClick === true && accelControl?.withRole?.hasClick === true,
+      `${accelControl?.labelOnly?.hasClick} / ${accelControl?.withRole?.hasClick}`)
+
+    // 预期表：顺序即菜单顺序，分隔线不列入（上面 subLabels 已经滤掉）。
+    // role 一律按小写比对：Electron 构筑菜单时把 role 归一成小写
+    // （模板原文是 toggleDevTools，读回来是 toggledevtools）。
+    const EXPECTED_ROLES = [
+      ['文件', [['退出', 'quit']]],
+      ['编辑', [
+        ['撤销', 'undo'], ['重做', 'redo'], ['剪切', 'cut'], ['复制', 'copy'],
+        // 读回来是 pasteandmatchstyle：Electron 是把整个 role 串 toLowerCase()
+        // （实测），不是只首字母变小写——模板原文是 pasteAndMatchStyle。
+        ['粘贴', 'paste'], ['粘贴为纯文本', 'pasteandmatchstyle'], ['删除', 'delete'], ['全选', 'selectall'],
+      ]],
+      ['视图', [
+        ['重新加载', 'reload'], ['强制重新加载', 'forcereload'], ['开发者工具', 'toggledevtools'],
+        ['实际大小', 'resetzoom'], ['放大', 'zoomin'], ['缩小', 'zoomout'], ['全屏', 'togglefullscreen'],
+      ]],
+      ['窗口', [['最小化', 'minimize'], ['关闭', 'close']]],
+      ['帮助', [['关于 fnMusic', 'about']]],
+    ]
+    const roleActual = EXPECTED_ROLES.map(([menuLabel]) => [
+      menuLabel,
+      subs(menuLabel).filter((i) => i.type !== 'separator').map((i) => [i.label, String(i.role ?? '').toLowerCase()]),
+    ])
+    const roleMismatch = roleActual
+      .map(([menuLabel, actual], i) => ({ menuLabel, actual, expected: EXPECTED_ROLES[i][1] }))
+      .filter((r) => JSON.stringify(r.actual) !== JSON.stringify(r.expected))
+    console.log(`[C5] 五个菜单的 label→role 逐项读回: ${JSON.stringify(roleMismatch.length ? roleMismatch : '全部与预期表一致')}`)
+    assert('C5：五个菜单的 label→role 与预期表逐项一致（没有漏项、没有错 role、没有多余项）',
+      roleMismatch.length === 0, roleMismatch)
+    assert('C5：全部 19 个菜单项都有非空 role（没有一个「只画标签不接动作」的空壳）',
+      roleActual.flatMap(([, items]) => items).every(([, role]) => role.length > 0),
+      roleActual.flatMap(([, items]) => items).filter(([, role]) => role.length === 0))
+    const roleCount = roleActual.flatMap(([, items]) => items).length
+    console.log(`[C5] 菜单项总数（不含分隔线）: ${roleCount}`)
+    // 1 + 8 + 7 + 2 + 1（分隔线不列入）——写死这个数是为了让「少了一项」
+    // （比如哪天有人删掉「全选」）在行数上就露出来。
+    assert('C5：菜单项总数与预期表一致（19 项）', roleCount === 19, roleCount)
 
     // ---- 2. 宽松大封面的尺寸：全部量出来，不靠肉眼 ----
     // 这一条是「宽松大封面」的全部内容。上一版是行 48px / 封面 36px，
@@ -2561,6 +2637,85 @@ try {
       fromFarCell === true && hitBox.highlighted.length === 1 && hitBox.highlighted[0] === 7, hitBox.highlighted)
     assert(`行热区是整行宽 × ${hitBox.h}px（上一版是 48px，热区跟着变大而不是变小）`,
       hitBox.h >= 64 && hitBox.w > 400, `${hitBox.w}×${hitBox.h}`)
+
+    // ---- 3c. C1：高亮在「翻页追加」与「切走再切回」之后必须还在 ----
+    //
+    // 评审现场（C1）：双击第 3 行起播 → 滚到底让第 2 页追加进来 → 高亮没了，
+    // 歌还在放、第 3 行也还在 DOM 里。原因是最初的判据用**数组引用**
+    // （`s.queue === items`），而两条最常见的路径都会换掉那个引用：
+    //   · 翻页追加：pagedList 拼的是 `[...旧 items, ...新页]`，一个新数组；
+    //   · 分区切换：TrackList 卸载，切回来时 load(1) 从 IPC 取回一批新对象。
+    // 原来的覆盖只在双击之后立刻查一次，两条路都漏掉了——这一段就是补的那两条。
+    const rowIndexes = () => evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      return { rowCount: rows.length, highlighted: rows.map((r, i) => r.classList.contains('track-row--playing') ? i : null).filter((v) => v !== null) }
+    })()`)
+
+    await dblclick(2)
+    const row3Playing = await waitFor(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      return rows[2] !== undefined && rows[2].classList.contains('track-row--playing')
+    })()`, 12_000)
+    const beforeAppend = await evaluate(ws, PLAYING_SNAPSHOT)
+    console.log(`\n[C1] 双击第 3 行、翻页之前: ${JSON.stringify({ highlighted: beforeAppend.highlighted, playerTitle: beforeAppend.playerTitle })}`)
+    assert('C1 前置：双击第 3 行后高亮在第 3 行（下标 2），且播放栏是同一首',
+      row3Playing === true && beforeAppend.highlighted.length === 1 && beforeAppend.highlighted[0] === 2
+      && beforeAppend.highlightedTitle === beforeAppend.playerTitle,
+      `${beforeAppend.highlighted} / ${beforeAppend.highlightedTitle} vs ${beforeAppend.playerTitle}`)
+
+    // 滚到底 → 第 2 页追加（100 → 200 行）。追加会把 items 换成**新数组**。
+    const rowsBeforeAppend = (await rowIndexes()).rowCount
+    await scrollToBottom(ws)
+    const appended = await waitFor(ws,
+      `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE * 2}`, 15_000)
+    const afterAppend = await evaluate(ws, PLAYING_SNAPSHOT)
+    const appendedRows = await rowIndexes()
+    console.log(`\n[C1] 翻页追加之后（${rowsBeforeAppend} → ${appendedRows.rowCount} 行，页码 ${JSON.stringify(seen.trackPages)}）: ${JSON.stringify({ highlighted: appendedRows.highlighted, title: afterAppend.highlightedTitle })}`)
+    assert('C1 前置：第 2 页确实追加进来了（100 → 200 行）',
+      appended === true && appendedRows.rowCount === PAGE_SIZE * 2, appendedRows.rowCount)
+    assert('C1：翻页追加之后高亮仍在第 3 行（数组引用换了，行没换）',
+      appendedRows.highlighted.length === 1 && appendedRows.highlighted[0] === 2, appendedRows.highlighted)
+    assert('C1：追加之后点亮的仍是还在放的那一首（标题与播放栏一致），追加进来的新行没有被误点亮',
+      afterAppend.highlightedTitle === beforeAppend.highlightedTitle
+      && afterAppend.playerTitle === beforeAppend.highlightedTitle,
+      `${afterAppend.highlightedTitle} / ${afterAppend.playerTitle}`)
+
+    // 滚回顶部再截一张：刚才停在列表底部，第 3 行不在画面里。
+    // 顺带证明「滚回来之后高亮还在」——用户回头去看那一行，看到的就是证据。
+    await evaluate(ws, `(() => { document.querySelector('.content-area').scrollTop = 0; return true })()`)
+    await sleep(300)
+    const backAtTop = await rowIndexes()
+    assert('C1：滚回顶部之后高亮仍在第 3 行（截图就是这一帧）',
+      backAtTop.highlighted.length === 1 && backAtTop.highlighted[0] === 2, backAtTop.highlighted)
+    const shotAfterAppend = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskC-playing-after-append.png', Buffer.from(shotAfterAppend.data, 'base64'))
+    console.log('截图: probe-output/taskC-playing-after-append.png（翻页追加之后，第 3 行仍在放、仍点亮）')
+
+    // 分区切换：切到专辑（TrackList 卸载），再切回「全部曲目」。
+    // 切回来时 effect 重新 load(1)，store 从 IPC 拿回的是**一批新对象**
+    // ——结构化克隆的必然结果，对象身份在这里也断。
+    await clickNav(ws, '专辑')
+    const albumsUp = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS}`, 15_000)
+    const unmounted = await evaluate(ws, `document.querySelectorAll('.track-row').length === 0`)
+    await clickNav(ws, '全部曲目')
+    // 等到重新取回的第 1 页落地：行数从「追加后的 200」回到 PAGE_SIZE，
+    // 且首行是第 1 首——那一刻比的就是新对象了。
+    const reloaded = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}
+      && document.querySelector('.track-title-text')?.textContent.trim() === '测试曲目 0001'`, 15_000)
+    const afterSwitch = await evaluate(ws, PLAYING_SNAPSHOT)
+    const switchedRows = await rowIndexes()
+    console.log(`\n[C1] 切到专辑再切回之后（重新取回第 1 页，行数 ${switchedRows.rowCount}）: ${JSON.stringify({ highlighted: switchedRows.highlighted, title: afterSwitch.highlightedTitle })}`)
+    assert('C1 前置：切到专辑后曲目表真的卸载了（不是被藏起来）', albumsUp === true && unmounted === true, `${albumsUp} / ${unmounted}`)
+    assert('C1 前置：切回「全部曲目」后重新取回了第 1 页（100 行、首行是第 1 首）', reloaded === true)
+    assert('C1：切走再切回之后高亮仍在第 3 行（列表被重新取回、对象全是新的）',
+      switchedRows.highlighted.length === 1 && switchedRows.highlighted[0] === 2, switchedRows.highlighted)
+    assert('C1：切回来之后点亮的那一行就是还在放的那一首',
+      afterSwitch.highlightedTitle === afterSwitch.playerTitle
+      && afterSwitch.highlightedTitle === beforeAppend.highlightedTitle,
+      `${afterSwitch.highlightedTitle} / ${afterSwitch.playerTitle}`)
+    const shotAfterSwitch = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskC-playing-after-switch.png', Buffer.from(shotAfterSwitch.data, 'base64'))
+    console.log('截图: probe-output/taskC-playing-after-switch.png（切走再切回之后仍然点亮）')
 
     // ---- 4. 表头吸顶的实测：滚下去之后它还在视口顶部 ----
     const scrollProbe = await evaluate(ws, `(() => {
