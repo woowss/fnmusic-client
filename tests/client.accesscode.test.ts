@@ -180,8 +180,11 @@ describe('FnMusicClient.verifyAccessCode', () => {
   })
 
   it('连接失败时抛出 kind=network', async () => {
-    // 真实连接被拒（127.0.0.1:1 上没有监听者）
-    const client = new FnMusicClient({ origin: 'http://127.0.0.1:1' })
+    // 端口必须【不在】mockServer 的 FETCH_BLOCKED_PORTS 表里。
+    // 用 127.0.0.1:1 是错的：1 本身就被 fetch 禁用，undici 在建连前就抛
+    // bad port，根本走不到 ECONNREFUSED——用例会因错误的原因通过。
+    // 取一个高位、未被禁用且无人监听的端口。
+    const client = new FnMusicClient({ origin: 'http://127.0.0.1:49999' })
     await expect(client.verifyAccessCode(CODE)).rejects.toMatchObject({ kind: 'network' })
   })
 

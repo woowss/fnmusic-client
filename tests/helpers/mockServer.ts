@@ -20,11 +20,14 @@ export interface MockServer {
  * 一定会让用例以 `fetch failed` 变红——和被测代码毫无关系。
  */
 const FETCH_BLOCKED_PORTS = new Set([
-  21, 22, 23, 25, 53, 69, 110, 143, 161, 162, 179, 389, 427, 465, 512, 513, 514, 515,
+  21, 22, 23, 25, 53, 69, 110, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
   526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995,
   1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
   6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ])
+
+// 注：161 在表内，162 不在——曾误加 162，实测逐端口枚举后移除。
+// 该表只需覆盖本机临时端口范围（1024~15000）内真实被禁的端口。
 
 /**
  * 监听 0 号端口，直到内核分到一个 fetch 可用的端口。
@@ -76,11 +79,13 @@ export async function startMockServer(routes: MockRoute[]): Promise<MockServer> 
       new Promise<void>((r) => {
         // 先断开 keep-alive 连接再关服务。否则 server.close() 会等待空闲的
         // keep-alive 连接自然结束，测试进程可能挂住而不是失败。
+        // 不加可选链：keep-alive 已启用，若运行时不支持该方法，
+        // server.close() 会等待空闲连接而挂住 afterEach —— 报错比挂住好排查。
         //
         // 注：曾一度把「偶发 fetch failed」归因于 undici 连接池复用刚关闭的
         // socket——那个诊断是错的。真实原因是上面的 FETCH_BLOCKED_PORTS：
         // 内核把禁用端口分给了 mock 服务端，fetch 在建连前就拒绝。
-        server.closeAllConnections?.()
+        server.closeAllConnections()
         server.close(() => r())
       }),
   }

@@ -1,8 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest'
-import type { ServerResponse } from 'node:http'
 import { createHash } from 'node:crypto'
 import { FnMusicClient } from '../src/main/api/client'
-import { startMockServer, header, type MockRoute } from './helpers/mockServer'
+import { startMockServer, header, json, type MockRoute } from './helpers/mockServer'
 
 const USER = 'testuser'
 const PASS = 'hunter2'
@@ -10,11 +9,6 @@ const SHA = createHash('sha256').update(PASS, 'utf8').digest('hex')
 const TOKEN = 'a'.repeat(32)
 /** 访问码 cookie 的值：契约规定由服务端在 /access_code_verify 成功时 Set-Cookie 下发 */
 const ACCESS_COOKIE = 'ac123'
-
-function json(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
-  res.end(JSON.stringify(payload))
-}
 
 let cleanup: (() => Promise<void>) | null = null
 afterEach(async () => {
@@ -252,6 +246,8 @@ describe('FnMusicClient 鉴权请求', () => {
     ])
     cleanup = srv.close
     const client = new FnMusicClient({ origin: srv.baseUrl })
-    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'server' })
+    // 同时断言 status：只查 kind 的话，若前缀写错打到 mock 的 404 兜底页，
+    // 同样是 'server'，本用例会因错误的原因通过。
+    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'server', status: 200 })
   })
 })
