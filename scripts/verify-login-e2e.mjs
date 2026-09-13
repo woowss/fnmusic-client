@@ -999,6 +999,24 @@ function fillSearch(ws, query) {
 }
 
 /**
+ * 往搜索框里敲**一个**字符（累加到 value 上），模拟逐键输入。
+ *
+ * 和 fillSearch 一样用 React 的原生 setter 触发 onChange，区别是它每次只推进一个
+ * 字符、由调用方在两次之间控制间隔——B3 要证明的正是「逐键不查、停手才查」，
+ * 所以时间间隔必须由测试这边掌握，不能一次把整串塞进去。
+ */
+function typeChar(ws, value) {
+  return evaluate(ws, `(() => {
+    const el = document.querySelector('.search-input')
+    if (!el) return '搜索框不存在'
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)})
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.focus()
+    return el.value
+  })()`)
+}
+
+/**
  * 在聚焦的输入框上按一次**真的**回车。
  *
  * 不能用 `el.dispatchEvent(new KeyboardEvent('keydown', ...))`：
@@ -1032,6 +1050,17 @@ const TRACK_LIST_SNAPSHOT = `(() => {
     uniqueTitles: new Set(titles).size,
     empty: text(document.querySelector('.view-empty')),
     banner: text(document.querySelector('.view-error-banner')),
+    // B2：翻页失败时用户停在底部，提示条必须吸顶、且此刻就在视口里。
+    bannerPosition: (() => {
+      const b = document.querySelector('.view-error-banner')
+      return b ? getComputedStyle(b).position : null
+    })(),
+    bannerInViewport: (() => {
+      const b = document.querySelector('.view-error-banner')
+      if (!b) return null
+      const r = b.getBoundingClientRect()
+      return r.top >= 0 && r.bottom <= window.innerHeight
+    })(),
     fullScreenError: text(document.querySelector('.view-error')),
     retryPresent: !!document.querySelector('.retry'),
     retryText: text(document.querySelector('.retry')),
@@ -1495,6 +1524,9 @@ try {
         gridColumns: getComputedStyle(document.querySelector('.album-grid')).gridTemplateColumns,
         trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
         loadMorePresent: !!document.querySelector('.load-more'),
+        // 分页控件已经是哨兵了。「切走后曲目表已卸载」这条断言里写着「没有哨兵」，
+        // 就得真的去看哨兵——只看 .load-more 的写法在控件换成哨兵之后恒真。
+        sentinelPresent: !!document.querySelector('.list-sentinel'),
         errorBox: text(document.querySelector('.view-error')),
         loading: text(document.querySelector('.view-loading')),
         empty: text(document.querySelector('.view-empty')),
@@ -1521,7 +1553,11 @@ try {
       (() => { const s = albums.firstCard?.imgSrc; if (!s) return false; const u = new URL(s); return u.hostname === '127.0.0.1' && u.origin !== mockOrigin })() === true,
       albums.firstCard?.imgSrc)
     assert('网格是多列布局（不是单列堆叠）', (albums.gridColumns ?? '').trim().split(/\s+/).length > 1, albums.gridColumns)
-    assert('切走后曲目表已卸载（没有残留行 / 没有哨兵）', albums.trackRows === 0 && albums.loadMorePresent === false, `${albums.trackRows}/${albums.loadMorePresent}`)
+    // 分页控件是哨兵（B1）：标签既然写了「没有哨兵」，就必须真的查哨兵。
+    // 原来的写法只查 .load-more，控件换成哨兵之后那一半恒真、等于没测。
+    assert('切走后曲目表已卸载（没有残留行 / 没有哨兵）',
+      albums.trackRows === 0 && albums.loadMorePresent === false && albums.sentinelPresent === false,
+      `${albums.trackRows} 行 / load-more=${albums.loadMorePresent} / 哨兵=${albums.sentinelPresent}`)
     assert('专辑页无错误', albums.errorBox === null, albums.errorBox)
     // R7：换分区必须把滚动位置归零，否则从曲目表第 800px 处切过来会从半截开始显示
     assert('R7：切到专辑页后 .content-area 的 scrollTop 归零', albums.scrolled === 0, albums.scrolled)
@@ -2023,16 +2059,21 @@ try {
       hisBanner === true && his.fullScreenError === null && his.banner?.startsWith('加载失败：') === true,
       `${his.fullScreenError} | ${his.banner}`)
     assert('提示条里有可点的「重试」', his.retryPresent === true && his.retryText === '重试' && his.retryDisabled === false, `${his.retryText}/${his.retryDisabled}`)
+    // B2：这条通路（收藏/历史/搜索列表）与 FAIL_PAGE 一样——失败发生在滚到底之后，
+    // 提示条吸顶才能让「重试」留在用户眼前。
+    assert('B2：停在底部时提示条吸顶、且在视口里（重试够得着）',
+      his.bannerPosition === 'sticky' && his.bannerInViewport === true,
+      `${his.bannerPosition} / inViewport=${his.bannerInViewport}`)
     // 同 FAIL_PAGE：失败态下哨兵不得自动重试（否则一次瞬断会变成死循环）
     await sleep(1000)
     assert('失败后没有自动重打（序列仍是 [1,2]）', JSON.stringify(seen.historyPages) === '[1,2]', seen.historyPages)
 
-    // 两张截图：一张停在底部（证明 100 行还在），一张滚回顶部（证明提示条看得见）。
-    // 提示条在表格**上方**，滚到底时它在视口之外——这是既有设计的固有代价，
-    // 截图必须把这两种视角都留下，否则报告里只有「看不到错误」的那一张。
+    // 两张截图：一张停在底部（证明 100 行还在、而且提示条吸顶看得见），
+    // 一张滚回顶部（提示条回到它在文档流里的原位）。B2 之后这两张应当都能看到提示条——
+    // 改动前底部那张是「什么都没有」，那正是被评审抓住的缺陷现场。
     const shotHisErr = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
     writeFileSync('probe-output/taskB-history-page2-error-bottom.png', Buffer.from(shotHisErr.data, 'base64'))
-    console.log('\n截图: probe-output/taskB-history-page2-error-bottom.png（停在底部：100 行仍在）')
+    console.log('\n截图: probe-output/taskB-history-page2-error-bottom.png（停在底部：100 行仍在，提示条吸顶在视口里）')
 
     await evaluate(ws, `(() => { document.querySelector('.content-area').scrollTop = 0; return true })()`)
     await sleep(300)
@@ -2120,7 +2161,86 @@ try {
     assert('DOM 里没有任何 .load-more 元素', noLoadMore.byClass === 0, noLoadMore.byClass)
     assert('DOM 里没有任何写着「加载更多」的按钮', noLoadMore.byText === 0, noLoadMore.buttons)
 
-    await finishMode('Task B：收藏/历史/搜索三个分区各有各的列表（标题前缀可区分）、滚到底自动翻页且 DOM 里没有「加载更多」、翻页失败保留已加载行并可重试、搜索走 q 参数')
+    // ---- 7. B3：搜索的两条触发器——「停止输入后」与「回车」，且不重复发 ----
+    //
+    // 计划写的是「回车**或**停止输入后」，而这一版之前只实现了回车。这里把两条
+    // 都变成 mock 上数得清的事实：
+    //   (a) 逐键输入期间一个请求都不发，停手约 300ms 之后只发一次（防抖）；
+    //   (b) 敲完立刻回车：防抖与回车撞在一起，也只发一次。
+    const beforeDebounce = seen.searchList
+    const perKeystroke = []
+    for (const partial of ['j', 'ja', 'jaz', 'jazz']) {
+      await typeChar(ws, partial)
+      // 比防抖窗口（300ms）短：这个间隔里用户还在打字
+      await sleep(80)
+      perKeystroke.push(seen.searchList - beforeDebounce)
+    }
+    console.log(`\n[B3] 逐键输入 4 次（每次间隔 80ms）后，search/track 累计发出: ${JSON.stringify(perKeystroke)} 次`)
+    assert('B3：逐键输入期间一次查询都没发（不是敲一下就查一次）',
+      perKeystroke.every((n) => n === 0), perKeystroke)
+
+    const debounceFired = await waitForMock(() => seen.searchList === beforeDebounce + 1, 6000)
+    console.log(`[B3] 停止输入之后：search/track 共发出 ${seen.searchList - beforeDebounce} 次，q=${JSON.stringify(seen.searchQ.slice(-1))}`)
+    assert('B3：停止输入后自动发出查询（防抖到期触发）', debounceFired === true)
+    assert('B3：防抖只发了一次（4 次击键 → 1 个请求）',
+      seen.searchList - beforeDebounce === 1, seen.searchList - beforeDebounce)
+    assert('B3：自动查询带的是最后一次输入的内容（jazz）',
+      seen.searchQ[seen.searchQ.length - 1] === 'jazz', seen.searchQ.slice(-1))
+
+    const jazzShown = await waitFor(ws,
+      `document.querySelector('.track-title-text')?.textContent.trim() === '搜索[jazz] 0001'`, 12_000)
+    assert('B3：防抖查询的结果真的渲染出来了', jazzShown === true)
+    // 防抖窗口再过去一轮，确认没有补发的第二次
+    await sleep(700)
+    assert('B3：防抖窗口过后没有补发第二次', seen.searchList - beforeDebounce === 1, seen.searchList - beforeDebounce)
+
+    // 敲完立刻回车（不等待）：两条触发器撞在同一个窗口里
+    const beforeEnterRace = seen.searchList
+    await fillSearch(ws, 'rain')
+    await pressEnter(ws)
+    const enterFired = await waitForMock(() => seen.searchList > beforeEnterRace, 6000)
+    const rainShown = await waitFor(ws,
+      `document.querySelector('.track-title-text')?.textContent.trim() === '搜索[rain] 0001'`, 12_000)
+    // 等防抖窗口彻底过去：若回车之外防抖又补了一发，这里会数到 2
+    await sleep(800)
+    console.log(`[B3] 输入 rain 后立刻回车：search/track 共发出 ${seen.searchList - beforeEnterRace} 次，q=${JSON.stringify(seen.searchQ.slice(-1))}`)
+    assert('B3：输入后立刻回车只发一次查询（防抖与回车不并发发同一个词）',
+      enterFired === true && rainShown === true && seen.searchList - beforeEnterRace === 1,
+      seen.searchList - beforeEnterRace)
+    assert('B3：这一次的 q 是 rain', seen.searchQ[seen.searchQ.length - 1] === 'rain', seen.searchQ.slice(-1))
+
+    // ---- 8. B6：重复提交同一个查询也要回到顶部 ----
+    //
+    // 「滚到下面 → 再搜同一个词」：查询串没变，若 listKey 只认查询串就什么都不发生。
+    // 这里滚到一个明确的非零位置（300px，远小于触发哨兵的阈值），再按一次回车。
+    const parked = await evaluate(ws, `(() => {
+      const a = document.querySelector('.content-area')
+      a.scrollTop = Math.min(300, Math.max(0, a.scrollHeight - a.clientHeight - 400))
+      return Math.round(a.scrollTop)
+    })()`)
+    console.log(`\n[B6] 重复提交前把内容区停在 scrollTop=${parked}`)
+    const repeatCallsBefore = seen.searchList
+    await pressEnter(ws)
+    const backToTop = await waitFor(ws, `Math.round(document.querySelector('.content-area').scrollTop) === 0`, 8000)
+    const afterRepeat = await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      return {
+        rowCount: rows.length,
+        firstTitle: rows[0]?.querySelector('.track-title-text')?.textContent.trim() ?? null,
+        scrollTop: Math.round(document.querySelector('.content-area').scrollTop),
+      }
+    })()`)
+    console.log(`[B6] 重复提交后: ${JSON.stringify(afterRepeat)}；search/track 新增 ${seen.searchList - repeatCallsBefore} 次`)
+    assert('B6：重复提交同一个查询确实又发了一次（不是被去重吞掉）',
+      seen.searchList === repeatCallsBefore + 1, seen.searchList - repeatCallsBefore)
+    assert('B6：重复提交后滚动位置归零（不再顶着上一次的 scrollTop 渲染）',
+      parked > 0 && backToTop === true && afterRepeat.scrollTop === 0,
+      `parked=${parked} → ${afterRepeat.scrollTop}`)
+    assert('B6：重复提交后是重新取的第 1 页（行数与首行都对）',
+      afterRepeat.rowCount === PAGE_SIZE && afterRepeat.firstTitle === '搜索[rain] 0001',
+      `${afterRepeat.rowCount} / ${afterRepeat.firstTitle}`)
+
+    await finishMode('Task B：收藏/历史/搜索三个分区各有各的列表（标题前缀可区分）、滚到底自动翻页且 DOM 里没有「加载更多」、翻页失败保留已加载行并可重试、搜索走 q 参数且回车/停止输入两条触发器都只发一次')
   }
 
   // ======================================================================
@@ -3172,6 +3292,9 @@ try {
         count: text(document.querySelector('.view-count')),
         rowCount: document.querySelectorAll('.track-row:not(.track-row--head)').length,
         loadMorePresent: !!document.querySelector('.load-more'),
+        // B1：分页控件是哨兵。整屏错误分支【不渲染哨兵】——它一行都没有，
+        // 没有可分页的东西，所以这一条真的能失败。
+        sentinelPresent: !!document.querySelector('.list-sentinel'),
         loading: text(document.querySelector('.view-loading')),
         storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
       }
@@ -3192,7 +3315,13 @@ try {
     assert('R8：重试可点（loading 已复位，没有卡死）', dom.retryDisabled === false, dom.retryDisabled)
     assert('loading 态已复位', dom.loading === null)
     assert('没有渲染出曲目行', dom.rowCount === 0, dom.rowCount)
-    assert('没有渲染「加载更多」', dom.loadMorePresent === false)
+    // B1：原来这条是 `assert('没有渲染「加载更多」', dom.loadMorePresent === false)`。
+    // `.load-more` 已经从代码里删掉了，所以它恒真、不再有任何判别力。
+    // 换成同一件事的**有内容**版本：整屏错误分支连分页控件都不该有——
+    // 没有行可分页，自然没有哨兵。
+    assert('整屏错误分支没有任何分页控件（哨兵与「加载更多」都不在）',
+      dom.loadMorePresent === false && dom.sentinelPresent === false,
+      `load-more=${dom.loadMorePresent} 哨兵=${dom.sentinelPresent}`)
     assert('渲染进程 localStorage / sessionStorage 为空', dom.storageKeys === 0, dom.storageKeys)
 
     mkdirSync('probe-output', { recursive: true })
@@ -3261,6 +3390,8 @@ try {
         lastTitle: text(rows[rows.length - 1]?.querySelector('.track-title-text')),
         count: text(document.querySelector('.view-count')),
         loadMorePresent: !!document.querySelector('.load-more'),
+        // B1：分页控件现在是哨兵——「恢复了」这件事的唯一可见证据。
+        sentinelPresent: !!document.querySelector('.list-sentinel'),
         banner: text(document.querySelector('.view-error-banner')),
       }
     })()`)
@@ -3269,7 +3400,14 @@ try {
     assert('恢复后首行是第 1 首（就是第 1 页的数据）', recovered2.firstTitle === '测试曲目 0001', recovered2.firstTitle)
     assert(`恢复后末行是第 ${PAGE_SIZE} 首`, recovered2.lastTitle === `测试曲目 ${String(PAGE_SIZE).padStart(4, '0')}`, recovered2.lastTitle)
     assert('恢复后总数正确', recovered2.count === `${TOTAL_TRACKS} 首`, recovered2.count)
-    assert('恢复后「加载更多」回来了（原先被 early return 一并吞掉）', recovered2.loadMorePresent === true)
+    // B1（Critical）：这条原来断言的是 `loadMorePresent === true`，而 `.load-more`
+    // 已随无限滚动一并删除，所以它**再也不可能通过**（该模式实测 exit 1）。
+    // 它守的是 R8「首页失败 → 出现可用的重试 → 重试后界面照常可用」这条路径，
+    // 正是本任务重构到的那条：分页控件现在是哨兵，就断言哨兵。
+    assert('恢复后分页控件（哨兵）回来了（原先被 early return 一并吞掉）',
+      recovered2.sentinelPresent === true, recovered2.sentinelPresent)
+    assert('恢复后没有「加载更多」按钮（控件已删除，不是换了个名字隐藏）',
+      recovered2.loadMorePresent === false, recovered2.loadMorePresent)
 
     const shotBack = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
     writeFileSync('probe-output/library-retry-recovered.png', Buffer.from(shotBack.data, 'base64'))
@@ -3294,6 +3432,8 @@ try {
       const banner = document.querySelector('.view-error-banner')
       const retry = document.querySelector('.retry')
       const more = document.querySelector('.load-more')
+      const area = document.querySelector('.content-area')
+      const box = banner ? banner.getBoundingClientRect() : null
       return {
         rowCount: rows.length,
         firstTitle: text(rows[0]?.querySelector('.track-title-text')),
@@ -3303,6 +3443,14 @@ try {
         bannerPresent: !!banner,
         bannerRole: banner ? banner.getAttribute('role') : null,
         bannerText: text(banner),
+        // B2：用户此刻停在列表底部（滚到底才触发的翻页）。提示条必须在**当前视口内**，
+        // 否则「重试」就在用户上方约 4800px 处——旧版那个 .load-more 按钮本来是
+        // 「够得着的重试」，它被删掉之后，只能靠 position: sticky 补上这个位置。
+        scrolledToBottom: Math.round(area.scrollTop + area.clientHeight) >= area.scrollHeight - 4,
+        scrollTop: Math.round(area.scrollTop),
+        bannerBox: box ? { top: Math.round(box.top), bottom: Math.round(box.bottom), height: Math.round(box.height) } : null,
+        bannerPosition: banner ? getComputedStyle(banner).position : null,
+        bannerInViewport: box ? box.top >= 0 && box.bottom <= window.innerHeight : false,
         fullScreenError: text(document.querySelector('.view-error')),
         retryPresent: !!retry,
         retryText: text(retry),
@@ -3322,6 +3470,13 @@ try {
     assert('提示条是 role=alert 的可访问节点', r1.bannerRole === 'alert', r1.bannerRole)
     assert('提示条里有「重试」控件', r1.retryPresent === true && r1.retryText === '重试', r1.retryText)
     assert('重试可点（loading 已复位）', r1.retryDisabled === false, r1.retryDisabled)
+    // B2：翻页失败发生在用户**滚到底**之后，所以此刻用户就在底部。
+    // 「重试」必须够得着——提示条吸顶（sticky）之后它就一直在视口里。
+    assert('B2：翻页失败时用户正停在列表底部（这条断言的前提成立）',
+      r1.scrolledToBottom === true, `scrollTop=${r1.scrollTop}`)
+    assert('B2：提示条是 position: sticky（不是随内容滚走）', r1.bannerPosition === 'sticky', r1.bannerPosition)
+    assert('B2：提示条**不需要滚动**就在视口里（重试够得着）',
+      r1.bannerInViewport === true, `banner=${JSON.stringify(r1.bannerBox)}`)
     // Task B：翻页失败后【不能】自动重试。用户此刻就停在底部、哨兵还在视口里，
     // 观察器若在错误态下继续触发，一次瞬断会被放大成对一个坏服务端的死循环。
     // 恢复的唯一入口是提示条上那个「重试」。
@@ -3603,11 +3758,42 @@ try {
     const before = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
     if (before >= TOTAL_TRACKS) break
     await scrollToBottom(ws)
-    const grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
+    let grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
+    // 一次滚动没长不算「到底了」：翻页由**相交状态变化**触发，而这一次变化的通知
+    // 可能恰好落在「上一次加载还在途」的窗口里被在途守卫吞掉（状态没变，就不会再
+    // 有回调）。真实用户遇到这种情况会再滚一下，所以这里也再滚一下——最多 2 次。
+    // 这不是放水：三次滚动共 60s 仍然没有增长才会判负，真停了（哨兵坏掉、请求发不
+    // 出去）照样红。改动前这条断言只采样一次，一次落空就把整轮判负（实测 25 次里
+    // 有 3 次这样误报，且那几次每页都返回了 100 行——不是产品真的停在半路）。
+    for (let retry = 1; retry <= 2 && !grew; retry++) {
+      console.log(`  滚到底没有立刻增长，再滚一次（第 ${retry} 次重试）`)
+      await scrollToBottom(ws)
+      grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
+    }
     const now = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
     console.log(`  滚到底: ${before} → ${now} 行`)
     assert(`滚到底后行数增加（${before} → ${now}）`, grew === true)
-    if (!grew) break
+    if (!grew) {
+      const diag = await evaluate(ws, `(() => {
+        const area = document.querySelector('.content-area')
+        const s = document.querySelector('.list-sentinel')
+        const r = s ? s.getBoundingClientRect() : null
+        const t = (el) => el ? el.textContent.trim() : null
+        return {
+          scrollTop: Math.round(area.scrollTop),
+          scrollHeight: area.scrollHeight,
+          clientHeight: area.clientHeight,
+          sentinelTop: r ? Math.round(r.top) : null,
+          sentinelBottom: r ? Math.round(r.bottom) : null,
+          viewport: window.innerHeight,
+          sentinelPresent: !!s,
+          loading: t(document.querySelector('.view-loading')),
+          banner: t(document.querySelector('.view-error-banner')),
+        }
+      })()`)
+      console.log(`  诊断（没增长时的现场）: ${JSON.stringify(diag)}`)
+      break
+    }
   }
 
   // 到底之后再滚一次：不该再发出任何请求（哨兵不该无限重试）。

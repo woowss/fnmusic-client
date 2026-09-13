@@ -1,6 +1,13 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import type { Album, Artist, Paged, Result, Track } from '@shared/types'
-import { PAGE_SIZE, useLibraryStore } from './libraryStore'
+import {
+  PAGE_SIZE,
+  searchPaged,
+  searchTracks,
+  useLibraryStore,
+  useSearchQuery,
+  useSearchStore,
+} from './libraryStore'
 
 /**
  * 曲目表的 store 层测试。
@@ -109,6 +116,10 @@ function paged<T>(list: T[]): Result<Paged<T>> {
 afterEach(() => {
   ;(globalThis as unknown as { window: unknown }).window = realWindow
   useLibraryStore.getState().reset()
+  // 搜索列表**不挂在** useLibraryStore 上（它有自己的实例，只有 logout 那条路
+  // 会经 resetAllPagedLists 一起清），所以这里单独清，免得上一条用例的结果
+  // 漏进下一条。
+  searchPaged.resetAll()
 })
 
 describe('libraryStore.loadTracks', () => {
@@ -568,5 +579,57 @@ describe('libraryStore 的待补发「重新开始」（R6）', () => {
     await useLibraryStore.getState().loadTracks(1)
     expect(seen).toEqual([1, 2, 1])
     expect(useLibraryStore.getState().lastPage).toBe(1)
+  })
+})
+
+/**
+ * 搜索的提交语义（B6）。
+ *
+ * 「换关键词 → 回到顶部」上一轮已经修过了，靠的是 ContentArea 的 listKey
+ * （`search:${query}`）。但它只在**查询串变化**时改变，于是「滚到下面 → 再搜
+ * 同一个词」仍会命中同一个缺陷：新结果顶着上一次的 scrollTop 渲染。
+ * 修法是让「每一次提交」都算一次重新开始——所以这里钉住的是那个计数器。
+ *
+ * 为什么这条不在 e2e 里验：列表被 reset() 清空时浏览器会把 scrollTop 钳回 0，
+ * 两个版本（有/无计数器）的**最终** scrollTop 因此都是 0，断言没有判别力。
+ * 有判别力的只有「listKey 换没换」这件事本身，它发生在这里。
+ */
+describe('libraryStore.searchTracks（B6：重复提交同一个词也算一次重新开始）', () => {
+  it('B6：每一次提交都让 submission 自增（重复提交同一个词也换 listKey）', async () => {
+    installLibrary({ search: async (_q, pageNo) => page('S', pageNo) })
+
+    const before = useSearchQuery.getState().submission
+    await searchTracks('love')
+    const first = useSearchQuery.getState()
+    expect(first.query).toBe('love')
+    expect(first.submission).toBe(before + 1)
+
+    // 同一个词再搜一次：查询串没变，submission 必须还要变——不变的话
+    // ContentArea 的 listKey 就不变，滚动位置会留在上一次的地方。
+    await searchTracks('love')
+    const again = useSearchQuery.getState()
+    expect(again.query).toBe('love')
+    expect(again.submission).toBe(first.submission + 1)
+  })
+
+  it('B6：重复提交是真的重新取第 1 页（不是把旧结果留在原地）', async () => {
+    const seen: number[] = []
+    installLibrary({
+      search: async (_q, pageNo) => {
+        seen.push(pageNo)
+        return page('S', pageNo)
+      },
+    })
+
+    await searchTracks('love')
+    expect(seen).toEqual([1])
+
+    await searchTracks('love')
+    // 又打了一次第 1 页：覆盖语义（reset + load(1)），不是追加
+    expect(seen).toEqual([1, 1])
+    const s = useSearchStore.getState()
+    expect(s.items).toHaveLength(PAGE_SIZE)
+    expect(s.lastPage).toBe(1)
+    expect(s.items[0]?.title).toBe('S 曲目 0001')
   })
 })

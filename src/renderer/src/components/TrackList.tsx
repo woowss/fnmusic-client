@@ -52,6 +52,20 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
   const sentinelRef = useRef<HTMLDivElement>(null)
 
   /**
+   * 「上一次自动请求时列表长什么样」（页码 + 行数）。
+   *
+   * 用来挡第四种情况：请求**成功**了、`lastPage` 也推进了，但这一页一行都没返回
+   * （`items.length` 没变）而 `total` 仍然大于行数。此时哨兵位置纹丝不动，
+   * 每次 `loading` 翻转都会重新武装观察器、再发一次请求——每个往返一次，
+   * 可以无限发下去。上面三道闸（在途 / 有错 / 到底）都拦不住它，因为它一路都是
+   * 「成功」。
+   *
+   * 判据刻意用「推进了」而不是「变了」：reset() 会让 lastPage 退回去（换分区、
+   * 重新搜索），那是「重新开始」而不是「卡住」，不能误判成停手。
+   */
+  const lastProgressRef = useRef<{ lastPage: number; count: number } | null>(null)
+
+  /**
    * 观察器回调。
    *
    * 必须放在 ref 里、且从 store 现取现判：回调若直接闭包渲染期的值，
@@ -72,6 +86,12 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
     // 恢复入口只有提示条上那个「重试」。
     if (s.error !== null) return
     if (s.items.length >= s.total) return
+    // 上一页成功但一行没长 → 停手。**不更新** lastProgressRef：停手之后就不再
+    // 自动请求，直到用户点「重试」真的取回行数（行数一变，这里的判据自然不成立，
+    // 自动翻页随之恢复）。
+    const prev = lastProgressRef.current
+    if (prev && s.lastPage > prev.lastPage && s.items.length === prev.count) return
+    lastProgressRef.current = { lastPage: s.lastPage, count: s.items.length }
     void s.load(s.lastPage + 1)
   }
 
@@ -153,10 +173,18 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
           <span className="col-duration">时长</span>
         </div>
 
+        {/* key 不能只用 t.guid：**播放历史里同一个 guid 可以出现多次**——
+            同一首歌播两次就是两条记录。实测的返回形状确认了这一点：
+            `play-history/list` 返回的就是曲目形状的对象（`Paged<Track>`，
+            `accessStatus` 出现在收藏/历史列表里），**没有**自己的条目 id，
+            所以「播过两次」的两行在数据上真的只差位置。
+            重复 key 会让 React 复用错 DOM 节点，双击时按索引取队列也会指错行。
+            注意：`items.length` 为 1016 时这是常态而非边界情况。
+            用「guid#下标」：既保证唯一，又让追加页里的旧行保持原来的 key。 */}
         {items.map((t, i) => (
           <div
             className="track-row"
-            key={t.guid}
+            key={`${t.guid}#${i}`}
             onDoubleClick={() => void usePlayerStore.getState().playQueue(items, i)}
           >
             <span className="col-index">{i + 1}</span>

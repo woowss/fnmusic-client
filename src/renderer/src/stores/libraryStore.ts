@@ -66,15 +66,22 @@ export const historyPaged = createPagedList<Track>({
 let searchQuery = ''
 
 /**
- * 当前关键词的**可订阅**副本。
+ * 当前关键词的**可订阅**副本，外加一个「第几次提交」的计数器。
  *
  * `searchQuery` 那一份是给请求闭包读的（渲染进程不该为了发请求去订阅状态）；
  * 这一份是给界面读的：换关键词 = 换了一个列表，ContentArea 必须据此把滚动位置
  * 归零。少了它，用户在第 2 页的位置上搜一个新词，新结果会顶着一万像素的
  * scrollTop 渲染——屏幕上直接是结果中段，而且哨兵当场在视口里，
  * 会立刻再多取一页。
+ *
+ * `submission` 是「再搜一次同一个词」的判据：只认查询串的话，第二次搜 `love`
+ * 时 query 没变、listKey 也没变，滚动位置就留在了上一次的位置上——同一首词
+ * 搜第二次，看到的还是结果中段。计数器让**每一次提交**都算一次重新开始。
  */
-const searchQueryState = create<{ query: string }>(() => ({ query: '' }))
+const searchQueryState = create<{ query: string; submission: number }>(() => ({
+  query: '',
+  submission: 0,
+}))
 export const useSearchQuery = searchQueryState
 
 export const searchPaged = createPagedList<Track>({
@@ -93,7 +100,8 @@ export const useSearchStore = searchPaged.useStore
  */
 export function searchTracks(query: string): Promise<void> {
   searchQuery = query
-  searchQueryState.setState({ query })
+  // submission 每次提交都自增（含重复提交同一个词）：ContentArea 据此归零滚动位置。
+  searchQueryState.setState((s) => ({ query, submission: s.submission + 1 }))
   // 新查询是一次「重新开始」：作废仍在飞的上一次查询的响应（换关键词后
   // 旧结果不能追加到新结果上），再取第 1 页。
   useSearchStore.getState().reset()

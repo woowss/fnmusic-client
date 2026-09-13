@@ -50,13 +50,17 @@ function sectionView(section: NavSection) {
 export function ContentArea() {
   const section = useNavStore((s) => s.section)
   const query = useSearchQuery((s) => s.query)
+  const submission = useSearchQuery((s) => s.submission)
   const areaRef = useRef<HTMLElement>(null)
 
   // 「当前显示的是哪一个列表」。搜索不是换分区就够的：在结果页上再搜一次时
   // section 一直就是 'search'，只有关键词变了——那也是换了一个列表，
   // 必须回到顶部。否则新结果会顶着上一次的 scrollTop 渲染（屏幕上是中段），
   // 而且底部哨兵当场就在视口里，列表会立刻自行多取一页。
-  const listKey = section === 'search' ? `search:${query}` : section
+  //
+  // submission 这一项管的是「再搜一次同一个词」：关键词没变、列表却重新取过了，
+  // 那也是一次重新开始，同样得回到顶部。
+  const listKey = section === 'search' ? `search:${query}:${submission}` : section
 
   useEffect(() => {
     if (areaRef.current) areaRef.current.scrollTop = 0
