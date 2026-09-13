@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { createApp } from './app'
 import { createElectronCredentialStore } from './credentials.electron'
 import { registerIpc } from './ipc'
+import { installAppMenu } from './menu'
 import { installCertificatePolicy } from './net'
 import { IPC } from '@shared/ipc'
 import { createTray, type TrayHandle } from './system/tray'
@@ -52,6 +53,12 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(async () => {
+  // 中文应用菜单。不装的话 Electron 会显示它自带的 File/Edit/View/Window/Help：
+  // 渲染进程的文案早就全是中文，只剩菜单栏还是英文。
+  // 标准 role 全部保留，快捷键与行为不变（见 menu.ts 的说明）。
+  // 「文件 ▸ 退出」用的也是 role:quit，走 app.quit()，before-quit 清理链照旧。
+  installAppMenu()
+
   // createElectronCredentialStore 内部要 app.getPath('userData')，
   // 在 whenReady 之前调用会直接抛——必须在这之后构造。
   const credentialStore = createElectronCredentialStore()

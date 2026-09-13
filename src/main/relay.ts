@@ -1,5 +1,6 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { describeNetworkError } from './errors'
 
 export interface RelayHandle {
   port: number
@@ -155,8 +156,12 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
     } catch (err) {
       if (!res.headersSent) {
         // 上游不可达时给一个明确的状态码，别让 <audio> 挂在那里等。
+        // body 里放的是上游那句原始错误（relay 自己不产生错误文案），
+        // 但它同样过一遍中文映射：拿到这个 502 去排查时，
+        // 看到的应当是「连不上服务器，请检查地址与网络（net::ERR_CONNECTION_REFUSED）」
+        // 而不是一串只有协议栈才懂的英文——原始码仍然原样留着。
         res.writeHead(502)
-        res.end(String((err as Error).message ?? err))
+        res.end(describeNetworkError(String((err as Error).message ?? err)))
         return
       }
       // 响应头已发出、body 已经开始：此时往音频流里追加错误文本会污染二进制内容；

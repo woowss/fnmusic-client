@@ -31,6 +31,11 @@
  *                                       侧边栏图标与搜索框、无限滚动取代「加载更多」。
  *                                       无限滚动**没有按钮可点**，所以三个旧模式里
  *                                       「点 .load-more」的地方一律改成把内容区滚到底。
+ *   TASK_C=1                            Task C：汉化（应用菜单中文 + 原始网络错误码 → 中文）
+ *                                       与「宽松大封面」视觉。视觉必须**量尺寸**才说得清，
+ *                                       所以这个模式把行高 / 封面 / 内边距全部量出来。
+ *                                       应用菜单长在主进程里，渲染进程的 CDP 看不到，
+ *                                       因此额外开 `--inspect` 读 Menu.getApplicationMenu()。
  *
  * PLAYER 模式的要害是**拖动进度条必须另发一次 Range 请求**——那正是 Task 6 本地代理
  * 存在的理由。mock 的 /music/api/v1/track/stream 会按 §4.1 的契约回 206 + Accept-Ranges
@@ -176,6 +181,20 @@ const REDIRECT = process.env.REDIRECT === '1'
 const TASK_B = process.env.TASK_B === '1'
 
 /**
+ * 设 TASK_C=1 时跑 Phase 2 前置 Task C：汉化 + 宽松大封面。
+ *
+ * 汉化两块：应用菜单（`Menu.setApplicationMenu` 装的中文菜单）与原始网络错误码
+ * （`net::ERR_*`）的中文映射。前者**长在主进程里**，渲染进程的 CDP 一眼都看不到，
+ * 所以这个模式额外开主进程 inspector，读 `Menu.getApplicationMenu()` 的真对象。
+ * 后者走真 `net.fetch` 打一个没人监听的端口拿真字符串，不打桩。
+ *
+ * 视觉这块是「宽松大封面」，全是尺寸数字：行高、封面、内边距、侧边栏图标。
+ * 截图能看，但「大了多少」只有量出来才算证明，所以下面把每一项都量一遍。
+ * 同时把吸顶提示条与无限滚动再验一遍——这一版动的是同一个 CSS 文件与同一个组件。
+ */
+const TASK_C = process.env.TASK_C === '1'
+
+/**
  * Task B 的假数据规模。刻意都不是 PAGE_SIZE 的整数倍：
  * 末页不满是最容易被写坏的边界（少返时会暴露「页码从行数推算」这类错误）。
  * 收藏 250 → 100/100/50；历史 130 → 100/30；搜索命中 120 → 100/20。
@@ -267,6 +286,17 @@ let slowFailNextTrackList = 0
  */
 let failFavPage = 0
 let failHistoryPage = 0
+
+/**
+ * TASK_C 用：让【下一个】打到 `delayListPath` 的列表请求延迟 `delayListMs`
+ * 毫秒再**成功**返回。
+ *
+ * 存在的理由：「加载中…」这一态平时只存在几毫秒，100ms 轮询的 waitFor 根本
+ * 抓不到它，于是「加载态更好看了」这句话没有任何证据。人为拉长一个请求，
+ * 就能把那一帧钉住、截图、量样式。默认关闭，只影响显式打开它的那次调用。
+ */
+let delayListPath = null
+let delayListMs = 0
 
 /** 一首曲目的封面形态：none = 没有 coverId；missing = 有 coverId 但上游 404；ok = 正常 */
 function coverKind(n) {
@@ -373,6 +403,8 @@ const seen = {
   searchList: 0, searchQ: [], searchKeyword: [], searchPages: [], searchBadRequest: 0,
   /** R1(b)：慢失败的那次曲目请求「发出去了」几次、「失败响应落地了」几次 */
   trackSlowRequested: 0, trackSlowFailed: 0,
+  /** Task C：为了把「加载中」钉住而被人为拉长的请求次数 */
+  delayedList: 0,
   /**
    * Task 12：每次 /track/stream 收到的 guid 与 Range 头（原样），
    * 以及实际回出去的区间与状态码。拖进度条是否真的另发了 Range 请求，
@@ -628,15 +660,28 @@ async function startMockNas(cdnOrigin = null) {
       const page = Number(url.searchParams.get('page') ?? '1')
       const size = Number(url.searchParams.get('size') ?? '0')
       seen.historyPages.push(page)
+      const send = () => {
+        const start = (page - 1) * size
+        const list = []
+        for (let n = start + 1; n <= Math.min(start + size, TOTAL_HISTORY); n++) list.push(historyTrack(n))
+        json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_HISTORY } })
+      }
+      // TASK_C：把「加载中」钉住（一次性的，用完即清）。
+      // 放在失败判定【之前】：这条通路要的是慢成功，不是慢失败。
+      if (url.pathname === delayListPath && delayListMs > 0) {
+        const ms = delayListMs
+        delayListPath = null
+        delayListMs = 0
+        seen.delayedList += 1
+        setTimeout(send, ms)
+        return
+      }
       if (failHistoryPage && page === failHistoryPage && !seen.historyFailed.includes(page)) {
         seen.historyFailed.push(page)
         json(res, 200, { code: 100002, msg: 'mock 历史第 2 页瞬断', data: null })
         return
       }
-      const start = (page - 1) * size
-      const list = []
-      for (let n = start + 1; n <= Math.min(start + size, TOTAL_HISTORY); n++) list.push(historyTrack(n))
-      json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_HISTORY } })
+      send()
       return
     }
     if (url.pathname === '/music/api/v1/search/track') {
@@ -1075,8 +1120,13 @@ const TRACK_LIST_SNAPSHOT = `(() => {
   }
 })()`
 
-/** 填登录表单并提交（用 React 的原生 setter 触发 onChange）。 */
-async function fillAndSubmitLogin(ws) {
+/**
+ * 填登录表单并提交（用 React 的原生 setter 触发 onChange）。
+ *
+ * `origin` 可换：Task C 要用一个**真的连不上**的源（没人监听的端口 / 不支持的协议）
+ * 把原始网络错误码逼出来，那是登录页上唯一造得出这种失败的入口。
+ */
+async function fillAndSubmitLogin(ws, origin = mockOrigin) {
   const fill = await evaluate(ws, `(() => {
     const set = (el, v) => {
       const proto = el instanceof HTMLTextAreaElement
@@ -1086,7 +1136,7 @@ async function fillAndSubmitLogin(ws) {
     }
     const inputs = [...document.querySelectorAll('.login-card input')]
     if (inputs.length < 4) return 'input 数量不对: ' + inputs.length
-    set(inputs[0], ${JSON.stringify(mockOrigin)})
+    set(inputs[0], ${JSON.stringify(origin)})
     set(inputs[1], ${JSON.stringify(FAKE_CODE)})
     set(inputs[2], ${JSON.stringify(FAKE_USER)})
     set(inputs[3], ${JSON.stringify(FAKE_PASS)})
@@ -1278,7 +1328,7 @@ if (SYSTEM) console.log(`媒体键占用进程: ${JSON.stringify(holderResult)}�
 
 const appArgs = ['.', `--remote-debugging-port=${CDP_PORT}`]
 // 托盘与媒体键在主进程里，渲染进程的 CDP 照不到——SYSTEM 模式额外开主进程 inspector
-if (SYSTEM || SELF_SIGNED) appArgs.push(`--inspect=${INSPECT_PORT}`)
+if (SYSTEM || SELF_SIGNED || TASK_C) appArgs.push(`--inspect=${INSPECT_PORT}`)
 const app = spawn(ELECTRON, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
 
 /** 主进程的 stdout：应用会在这里报告媒体键的注册结果 */
@@ -1338,6 +1388,51 @@ try {
 
   const before = await evaluate(ws, `document.body.innerText.trim()`)
   console.log(`\n登录前界面:\n${before.split('\n').map((l) => '  ' + l).join('\n')}`)
+
+  // ---- Task C：原始网络错误码 → 中文（必须在登录成功【之前】跑） ----
+  //
+  // 登录页是唯一能造出网络失败又不拆会话的地方：把源填成一个没人监听的端口
+  // （或一个不支持的协议），提交，读 `.login-error`。
+  // 这里**不打桩**：走的是真 net.fetch，拿到的就是用户会拿到的那个字符串。
+  if (TASK_C) {
+    const CASES = [
+      {
+        origin: 'http://127.0.0.1:49997',
+        code: 'net::ERR_CONNECTION_REFUSED',
+        zh: '连不上服务器，请检查地址与网络',
+        why: '端口没人监听 —— 开机时 NAS 没开就是这个形状',
+      },
+      {
+        origin: 'ftp://127.0.0.1:49997',
+        code: 'net::ERR_UNKNOWN_URL_SCHEME',
+        zh: '服务器地址格式不对，需要以 http:// 或 https:// 开头',
+        why: '源不是 http(s) —— 用户手填地址时最常犯的错',
+      },
+    ]
+
+    for (const [i, c] of CASES.entries()) {
+      await fillAndSubmitLogin(ws, c.origin)
+      const shown = await waitFor(ws, `document.querySelector('.login-error') !== null`, 12_000)
+      const errText = await evaluate(ws, `document.querySelector('.login-error')?.textContent.trim() ?? null`)
+      const stillOnLogin = await evaluate(ws, `document.querySelector('.login-card') !== null`)
+      console.log(`\n[C] 错误映射现场 #${i + 1}（${c.why}）:`)
+      console.log(`  源        = ${c.origin}`)
+      console.log(`  错误框文案 = ${JSON.stringify(errText)}`)
+
+      assert(`C：${c.code} 的错误框以中文句子呈现`, shown === true && typeof errText === 'string' && errText.startsWith(c.zh),
+        errText)
+      assert(`C：${c.code} 的原始码原样附在后面（可归因，不是把码扔掉换成一句中文）`,
+        typeof errText === 'string' && errText.includes(c.code), errText)
+      assert('C：失败后仍停在登录页（没有半登录态）', stillOnLogin === true)
+
+      if (i === 0) {
+        mkdirSync('probe-output', { recursive: true })
+        const shotErr = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+        writeFileSync('probe-output/taskC-login-error.png', Buffer.from(shotErr.data, 'base64'))
+        console.log('截图: probe-output/taskC-login-error.png（登录表单里的中文错误提示）')
+      }
+    }
+  }
 
   // 填表并提交
   const fill = await fillAndSubmitLogin(ws)
@@ -2241,6 +2336,394 @@ try {
       `${afterRepeat.rowCount} / ${afterRepeat.firstTitle}`)
 
     await finishMode('Task B：收藏/历史/搜索三个分区各有各的列表（标题前缀可区分）、滚到底自动翻页且 DOM 里没有「加载更多」、翻页失败保留已加载行并可重试、搜索走 q 参数且回车/停止输入两条触发器都只发一次')
+  }
+
+  // ======================================================================
+  // Task C：汉化（应用菜单 + 原始网络错误码）与「宽松大封面」
+  //
+  // 这一版动的全是表现层，而表现层恰恰最容易悄悄弄坏别的东西：行被撑高之后，
+  // 哨兵的几何、吸顶提示条的位置、行点击热区全都会跟着动。所以下面除了量尺寸，
+  // 还把吸顶提示条与无限滚动在这套新样式下**重跑一遍**。
+  // ======================================================================
+  if (TASK_C) {
+    mkdirSync('probe-output', { recursive: true })
+    const rowsReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`Task C 前置：曲目表渲染 ${PAGE_SIZE} 行`, rowsReady === true)
+
+    // ---- 1. 应用菜单：从主进程读 Menu.getApplicationMenu() 的真对象 ----
+    //
+    // 不能靠「主进程里调过 setApplicationMenu」这句话本身：那只是自报。
+    // 读回来的必须是一棵真实的菜单树。
+    const mainTarget = await findMainTarget()
+    assert('主进程 inspector 可达（--inspect），能读应用菜单', mainTarget !== null, mainTarget?.url)
+    const mws = mainTarget?.webSocketDebuggerUrl
+
+    const MENU_DUMP = `(() => {
+      const { Menu } = require('electron')
+      const m = Menu.getApplicationMenu()
+      if (!m) return { present: false }
+      const dump = (items) => items.map((i) => ({
+        label: i.label,
+        role: i.role ?? null,
+        type: i.type,
+        accelerator: i.accelerator ?? null,
+        // role 项由 Electron 自己挂上 click。它不是 undefined 才说明
+        // 「这一项点下去真的有事发生」——只画了标签没接 role 的菜单项
+        // 在界面上长得一模一样。
+        hasClick: typeof i.click === 'function',
+        submenu: i.submenu ? dump(i.submenu.items) : null,
+      }))
+      return { present: true, top: dump(m.items) }
+    })()`
+
+    const menu = mws ? await evalMain(mws, MENU_DUMP) : { present: false }
+    console.log(`\n[C] Menu.getApplicationMenu() 读回来:\n${JSON.stringify(menu, null, 2)}`)
+
+    const topItems = menu?.top ?? []
+    const topLabels = topItems.map((i) => i.label)
+    const findTop = (label) => topItems.find((i) => i.label === label)
+    const subs = (label) => (findTop(label)?.submenu ?? [])
+    const subLabels = (label) => subs(label).filter((i) => i.type !== 'separator').map((i) => i.label)
+    const item = (menuLabel, itemLabel) => subs(menuLabel).find((i) => i.label === itemLabel)
+    // 全部标签（含子项），用来抓「还有英文漏网」
+    const allLabels = topItems.flatMap((i) => [i.label, ...(i.submenu ?? []).map((s) => s.label)])
+    const englishLeft = allLabels.filter((l) => /^[A-Za-z][A-Za-z ]*$/.test(l))
+
+    console.log(`\n[C] 顶级菜单: ${JSON.stringify(topLabels)}`)
+    console.log(`[C] 编辑: ${JSON.stringify(subLabels('编辑'))}`)
+    console.log(`[C] 视图: ${JSON.stringify(subLabels('视图'))}`)
+    console.log(`[C] 窗口: ${JSON.stringify(subLabels('窗口'))}`)
+    console.log(`[C] 帮助: ${JSON.stringify(subLabels('帮助'))}`)
+    console.log(`[C] 仍是英文的标签: ${JSON.stringify(englishLeft)}`)
+
+    assert('应用菜单真的装上了（Menu.getApplicationMenu() 非空）', menu?.present === true)
+    assert('顶级菜单是 文件/编辑/视图/窗口/帮助',
+      JSON.stringify(topLabels) === JSON.stringify(['文件', '编辑', '视图', '窗口', '帮助']), topLabels)
+    // 只改标签、不改行为：每一项都必须是标准 role —— 快捷键与行为由 role 提供，
+    // 自己写 label 而不写 role 的话，菜单会画出来但点了没反应。
+    assert('文件 ▸ 退出 保留了 role=quit（走 app.quit()，before-quit 清理链照旧）',
+      item('文件', '退出')?.role === 'quit', item('文件', '退出'))
+    // role 项的动作由 Electron 挂载；没有 click 就是「画出来但点了没反应」。
+    // 注意：这里**不点**它——点下去进程就没了，整个模式会被一起带走。
+    // 真正走一遍 app.quit() → before-quit 清理链的是 SYSTEM 模式（托盘 ▸ 退出），
+    // 两条路用的是同一个 app.quit()。
+    assert('菜单项都真的接了动作（click 不是空壳）',
+      topItems.every((i) => i.submenu === null || i.submenu.every((s) => s.type === 'separator' || s.hasClick === true)),
+      topItems.flatMap((i) => (i.submenu ?? []).filter((s) => s.type !== 'separator' && !s.hasClick).map((s) => s.label)))
+    assert('编辑 ▸ 复制/粘贴/剪切/全选 的 role 都在（中文标签不是自己画的样子货）',
+      ['复制', '粘贴', '剪切', '全选', '撤销', '重做'].every((l) => {
+        const it = item('编辑', l)
+        return it && typeof it.role === 'string' && it.role.length > 0
+      }), subLabels('编辑'))
+    assert('编辑 ▸ 复制 的 role 就是 copy、粘贴就是 paste',
+      item('编辑', '复制')?.role === 'copy' && item('编辑', '粘贴')?.role === 'paste',
+      `${item('编辑', '复制')?.role} / ${item('编辑', '粘贴')?.role}`)
+    // Electron 构筑菜单时会把 role 归一成小写（读回来是 'toggledevtools'），
+    // 所以这里比的是小写形式——单测那边拿到的是模板原文（camelCase）。
+    assert('视图 ▸ 重新加载/开发者工具 保留了 role',
+      item('视图', '重新加载')?.role === 'reload'
+      && String(item('视图', '开发者工具')?.role).toLowerCase() === 'toggledevtools',
+      `${item('视图', '重新加载')?.role} / ${item('视图', '开发者工具')?.role}`)
+    assert('窗口 ▸ 最小化/关闭 保留了 role',
+      item('窗口', '最小化')?.role === 'minimize' && item('窗口', '关闭')?.role === 'close',
+      `${item('窗口', '最小化')?.role} / ${item('窗口', '关闭')?.role}`)
+    assert('整棵菜单树里再没有英文标签（默认的 File/Edit/View/… 已被替换掉）',
+      englishLeft.length === 0, englishLeft)
+
+    // ---- 2. 宽松大封面的尺寸：全部量出来，不靠肉眼 ----
+    // 这一条是「宽松大封面」的全部内容。上一版是行 48px / 封面 36px，
+    // 计划要求封面 48–56px，行高跟着封面走。
+    const metrics = await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const head = document.querySelector('.track-row--head')
+      const row = rows[0]
+      const cover = row.querySelector('img.cover') || row.querySelector('.cover-placeholder')
+      const rs = row ? getComputedStyle(row) : null
+      const hs = head ? getComputedStyle(head) : null
+      const box = (el) => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } }
+      const icon = document.querySelector('.sidebar-item-icon')
+      const sidebarItems = [...document.querySelectorAll('.sidebar-item')]
+      return {
+        rowCount: rows.length,
+        rowHeight: row ? Math.round(row.getBoundingClientRect().height) : null,
+        rowGap: rs ? rs.rowGap : null,
+        rowPadding: rs ? rs.paddingTop + ' ' + rs.paddingBottom : null,
+        coverBox: cover ? box(cover) : null,
+        coverRadius: cover ? getComputedStyle(cover).borderRadius : null,
+        coverFit: cover ? getComputedStyle(cover).objectFit : null,
+        headPosition: hs ? hs.position : null,
+        headTop: hs ? hs.top : null,
+        headBackground: hs ? hs.backgroundColor : null,
+        titleFontSize: row ? getComputedStyle(row.querySelector('.track-title-text')).fontSize : null,
+        sidebarWidth: Math.round(document.querySelector('.sidebar').getBoundingClientRect().width),
+        iconCount: document.querySelectorAll('svg.sidebar-item-icon').length,
+        iconsSized: sidebarItems.filter(e => {
+          const s = e.querySelector('svg.sidebar-item-icon')
+          if (!s) return false
+          const b = s.getBoundingClientRect()
+          return b.width >= 16 && b.height >= 16
+        }).length,
+        iconBox: icon ? box(icon) : null,
+      }
+    })()`)
+    console.log(`\n[C] 曲目表 / 侧边栏的实测尺寸:\n${JSON.stringify(metrics, null, 2)}`)
+
+    assert(`行高从 48px 提到 ${metrics.rowHeight}px（宽松）`, metrics.rowHeight !== null && metrics.rowHeight >= 64, metrics.rowHeight)
+    assert('封面是 48–56px 的方形（上一版 36px）',
+      metrics.coverBox !== null && metrics.coverBox.w === metrics.coverBox.h
+      && metrics.coverBox.w >= 48 && metrics.coverBox.w <= 56, metrics.coverBox)
+    assert('行内边距放宽（上下各 ≥ 8px）',
+      metrics.rowPadding === '10px 10px' || metrics.rowPadding === '12px 12px' || /^(8|9|1[0-9])px (8|9|1[0-9])px$/.test(metrics.rowPadding ?? ''),
+      metrics.rowPadding)
+    assert('表头吸顶（position: sticky, top: 0）',
+      metrics.headPosition === 'sticky' && metrics.headTop === '0px', `${metrics.headPosition} ${metrics.headTop}`)
+    assert('表头有不透明底色（否则吸顶会与下面的行叠字）',
+      metrics.headBackground !== 'rgba(0, 0, 0, 0)' && metrics.headBackground !== 'transparent', metrics.headBackground)
+    assert('侧边栏五栏的内联 SVG 图标都真的渲染出来了（有实际尺寸）',
+      metrics.iconCount === 5 && metrics.iconsSized === 5, `${metrics.iconCount}/${metrics.iconsSized}`)
+
+    const shotRows = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskC-tracks-spacious.png', Buffer.from(shotRows.data, 'base64'))
+    console.log('\n截图: probe-output/taskC-tracks-spacious.png（宽松大封面的曲目表）')
+
+    // ---- 3. 当前播放行高亮 ----
+    // 双击第 3 行起播，再双击第 6 行，验证高亮**跟着走**而不是两行一起亮。
+    const dblclick = (n) => evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[${n}].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const PLAYING_SNAPSHOT = `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const norm = rows.find(r => !r.classList.contains('track-row--playing'))
+      const cs = (el) => { const s = getComputedStyle(el); return { bg: s.backgroundColor, titleColor: getComputedStyle(el.querySelector('.track-title-text')).color, boxShadow: s.boxShadow } }
+      return {
+        highlighted: rows.map((r, i) => r.classList.contains('track-row--playing') ? i : null).filter(v => v !== null),
+        bars: rows.filter(r => r.querySelector('.playing-bars')).length,
+        playerTitle: document.querySelector('.player-title')?.textContent.trim() ?? null,
+        playing: cs(rows[rows.findIndex(r => r.classList.contains('track-row--playing'))] ?? rows[0]),
+        normal: norm ? cs(norm) : null,
+        highlightedTitle: (() => {
+          const r = rows.find(x => x.classList.contains('track-row--playing'))
+          return r ? r.querySelector('.track-title-text').textContent.trim() : null
+        })(),
+      }
+    })()`
+
+    await dblclick(2)
+    const playingShown = await waitFor(ws, `document.querySelector('.track-row--playing') !== null`, 12_000)
+    const play1 = await evaluate(ws, PLAYING_SNAPSHOT)
+    console.log(`\n[C] 双击第 3 行之后:\n${JSON.stringify(play1, null, 2)}`)
+
+    assert('双击一行后那一行高亮（.track-row--playing）', playingShown === true && play1.highlighted.length === 1, play1.highlighted)
+    assert('高亮的是被双击的那一行（下标 2），且标题与播放栏一致',
+      play1.highlighted[0] === 2 && play1.highlightedTitle === play1.playerTitle,
+      `${play1.highlighted} / ${play1.highlightedTitle} vs ${play1.playerTitle}`)
+    assert('当前播放行的底色与普通行**不同**（是可见的区分，不只是多一个类名）',
+      play1.normal !== null && play1.playing.bg !== play1.normal.bg,
+      `${play1.playing.bg} vs ${play1.normal.bg}`)
+    assert('当前播放行有播放指示条（.playing-bars，内联元素，无新依赖）',
+      play1.bars === 1, play1.bars)
+
+    const shotPlaying = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskC-playing-row.png', Buffer.from(shotPlaying.data, 'base64'))
+    console.log('截图: probe-output/taskC-playing-row.png（当前播放行高亮）')
+
+    await dblclick(5)
+    const moved = await waitFor(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      return rows[5] && rows[5].classList.contains('track-row--playing') && !rows[2].classList.contains('track-row--playing')
+    })()`, 12_000)
+    const play2 = await evaluate(ws, PLAYING_SNAPSHOT)
+    assert('换一首之后高亮跟着走（同一时刻只有一行高亮）',
+      moved === true && play2.highlighted.length === 1 && play2.highlighted[0] === 5, play2.highlighted)
+
+    // ---- 3b. 行热区：整行都是双击起播的靶子，而且比上一版更高 ----
+    // 表现层最容易悄悄弄坏的就是这个：封面变大、加了指示条之后，
+    // 如果哪一层把双击挡在了子元素上，用户就得正好点到标题文字才行。
+    // 这里**故意点最右边那格**（时长），证明命中的是整行。
+    await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[7].querySelector('.col-duration').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const fromFarCell = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0008'`, 12_000)
+    const hitBox = await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const r = rows[7].getBoundingClientRect()
+      return {
+        w: Math.round(r.width), h: Math.round(r.height),
+        highlighted: rows.map((x, i) => x.classList.contains('track-row--playing') ? i : null).filter((v) => v !== null),
+      }
+    })()`)
+    console.log(`\n[C] 双击最右边的「时长」格之后: ${JSON.stringify(hitBox)}`)
+    assert('整行都是双击热区（点最右边的「时长」格也能起播）',
+      fromFarCell === true && hitBox.highlighted.length === 1 && hitBox.highlighted[0] === 7, hitBox.highlighted)
+    assert(`行热区是整行宽 × ${hitBox.h}px（上一版是 48px，热区跟着变大而不是变小）`,
+      hitBox.h >= 64 && hitBox.w > 400, `${hitBox.w}×${hitBox.h}`)
+
+    // ---- 4. 表头吸顶的实测：滚下去之后它还在视口顶部 ----
+    const scrollProbe = await evaluate(ws, `(() => {
+      const a = document.querySelector('.content-area')
+      a.scrollTop = 400
+      const head = document.querySelector('.track-row--head')
+      const hr = head.getBoundingClientRect()
+      const ar = a.getBoundingClientRect()
+      return {
+        scrollTop: Math.round(a.scrollTop),
+        headTopInViewport: Math.round(hr.top),
+        areaTopInViewport: Math.round(ar.top),
+        delta: Math.round(hr.top - ar.top),
+      }
+    })()`)
+    console.log(`\n[C] 滚到 400 之后的表头位置: ${JSON.stringify(scrollProbe)}`)
+    assert('滚动 400px 后表头仍贴在滚动容器顶部（delta 为 0）',
+      scrollProbe.scrollTop > 0 && Math.abs(scrollProbe.delta) <= 1, scrollProbe.delta)
+
+    await evaluate(ws, `(() => { document.querySelector('.content-area').scrollTop = 0; return true })()`)
+
+    // ---- 5. 「加载中」这一态（人为拉长一个请求才抓得住） ----
+    delayListPath = '/music/api/v1/play-history/list'
+    delayListMs = 1500
+    // 先把要延迟多久记下来：mock 那侧一收到请求就会把 delayListMs 清零，
+    // 后面再读它只会打印出 0ms。
+    const intendedDelay = delayListMs
+    await clickNav(ws, '播放历史')
+    const loadingSeen = await waitFor(ws, `document.querySelector('.view-loading') !== null`, 5000)
+    const loadingShot = await evaluate(ws, `(() => {
+      const el = document.querySelector('.view-loading')
+      if (!el) return null
+      const s = getComputedStyle(el)
+      return {
+        text: el.textContent.trim(),
+        spinner: !!el.querySelector('.spinner'),
+        padding: s.paddingTop,
+        textAlign: s.textAlign ?? null,
+      }
+    })()`)
+    console.log(`\n[C] 「加载中」现场（这一页被人为延迟了 ${intendedDelay}ms；mock 实际延迟了 ${seen.delayedList} 次）:\n${JSON.stringify(loadingShot, null, 2)}`)
+    assert('C：列表在途时确实渲染「加载中」态', loadingSeen === true && loadingShot !== null, loadingShot)
+    assert('C：加载态里有真的加载指示器（.spinner），不是干巴巴一行字',
+      loadingShot?.spinner === true, loadingShot?.spinner)
+    if (loadingSeen) {
+      const shotLoading = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+      writeFileSync('probe-output/taskC-loading.png', Buffer.from(shotLoading.data, 'base64'))
+      console.log('截图: probe-output/taskC-loading.png（加载态）')
+    }
+    const historyReady = await waitFor(ws,
+      `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}
+       && document.querySelector('.track-title-text')?.textContent.trim() === '历史曲目 0001'`, 15_000)
+    assert(`C：延迟结束后历史第 1 页照常渲染（${PAGE_SIZE} 行）`, historyReady === true)
+
+    // ---- 6. 无限滚动在新行高下仍然成立 ----
+    await scrollToBottom(ws)
+    const grewWithNewRows = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${TOTAL_HISTORY}`, 15_000)
+    const hisAfter = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[C] 滚到底之后的历史列表: rows=${hisAfter.rowCount} page=${JSON.stringify(seen.historyPages)}`)
+    assert(`C：行被撑高之后滚到底照样自动取下一页（共 ${TOTAL_HISTORY} 行）`,
+      grewWithNewRows === true && hisAfter.rowCount === TOTAL_HISTORY, hisAfter.rowCount)
+    assert('C：页码序列为 [1,2]（无限滚动机制未变）', JSON.stringify(seen.historyPages) === '[1,2]', seen.historyPages)
+    assert('C：DOM 里仍然没有「加载更多」控件',
+      hisAfter.loadMoreControls === 0 && hisAfter.sentinelPresent === true, `${hisAfter.loadMoreControls}/${hisAfter.sentinelPresent}`)
+
+    // ---- 7. 吸顶错误提示条在新样式下仍然吸得住、够得着 ----
+    // 这是 B2 的现场，也是这一版最容易弄坏的东西：表格行变高、表头刚加上
+    // position:sticky，任何一个 z-index 写错都会把提示条压到后面去。
+    failFavPage = 2
+    await clickNav(ws, '我的收藏')
+    const favReady = await waitFor(ws,
+      `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}
+       && document.querySelector('.track-title-text')?.textContent.trim() === '收藏曲目 0001'`, 15_000)
+    assert(`C：收藏页渲染 ${PAGE_SIZE} 行（前置）`, favReady === true)
+    await scrollToBottom(ws)
+    const bannerUp = await waitFor(ws, `document.querySelector('.view-error-banner') !== null`, 12_000)
+    const banner = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[C] 收藏第 2 页失败、停在底部时的提示条:\n${JSON.stringify({
+      rowCount: banner.rowCount, banner: banner.banner, position: banner.bannerPosition,
+      inViewport: banner.bannerInViewport, retryDisabled: banner.retryDisabled,
+      headerSticky: metrics.headPosition,
+    }, null, 2)}`)
+
+    assert(`C：第 2 页失败后已加载的 ${PAGE_SIZE} 行仍在（没被错误屏替换）`, banner.rowCount === PAGE_SIZE, banner.rowCount)
+    assert('C：错误降级成行内提示条而不是整屏错误',
+      bannerUp === true && banner.fullScreenError === null && banner.banner?.startsWith('加载失败：') === true, banner.banner)
+    assert('C：提示条仍是 sticky、且此刻就在视口里（用户够得着重试）',
+      banner.bannerPosition === 'sticky' && banner.bannerInViewport === true,
+      `${banner.bannerPosition} / ${banner.bannerInViewport}`)
+    assert('C：提示条里的「重试」可点', banner.retryPresent === true && banner.retryDisabled === false, banner.retryDisabled)
+
+    // z-index 的实测：提示条必须画在吸顶表头**之上**，否则「重试」会被表头盖住。
+    const bannerOnTop = await evaluate(ws, `(() => {
+      const b = document.querySelector('.view-error-banner')
+      const h = document.querySelector('.track-row--head')
+      if (!b || !h) return null
+      const r = b.getBoundingClientRect()
+      const hit = document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2))
+      return { hitClass: hit ? hit.className : null, insideBanner: !!(hit && hit.closest('.view-error-banner')) }
+    })()`)
+    console.log(`[C] 提示条中心点上命中测试: ${JSON.stringify(bannerOnTop)}`)
+    assert('C：提示条中心点上命中的是提示条自己（没有被吸顶表头压住）',
+      bannerOnTop?.insideBanner === true, bannerOnTop)
+
+    const shotBanner = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskC-banner-sticky.png', Buffer.from(shotBanner.data, 'base64'))
+    console.log('截图: probe-output/taskC-banner-sticky.png（停在底部：行还在、提示条吸顶）')
+
+    failFavPage = 0
+    const favCallsBeforeRetry = seen.favoriteList
+    await evaluate(ws, `document.querySelector('.retry').click(); true`)
+    // 重试打的是失败的第 2 页 → 100 + 100 = 200 行。**不是** 250：
+    // 追加进来的 100 行把内容撑高，哨兵已经不在视口里了，第 3 页要等用户
+    // 再滚到底才会取——这正是「到底才加载」该有的样子。
+    const favRecovered = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE * 2}`, 15_000)
+    const favAfter = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`\n[C] 收藏重试之后: rows=${favAfter.rowCount} page=${JSON.stringify(seen.favoritePages)}`)
+    assert(`C：重试补上失败的第 2 页（${PAGE_SIZE * 2} 行，页码序列 [1,2,2]）`,
+      favRecovered === true && favAfter.rowCount === PAGE_SIZE * 2
+      && JSON.stringify(seen.favoritePages) === '[1,2,2]',
+      `${favAfter.rowCount} / ${JSON.stringify(seen.favoritePages)}`)
+    assert('C：重试成功后提示条消失、错误槽清空', favAfter.banner === null && favAfter.fullScreenError === null, favAfter.banner)
+    assert('C：重试只发了这一次请求（没连带重发别的页）', seen.favoriteList === favCallsBeforeRetry + 1, seen.favoriteList - favCallsBeforeRetry)
+
+    // 再滚到底：第 3 页（250 = 100 + 100 + 50，末页不满）应当自动补上。
+    await scrollToBottom(ws)
+    const favDone = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${TOTAL_FAVORITES}`, 15_000)
+    const favFinal = await evaluate(ws, TRACK_LIST_SNAPSHOT)
+    console.log(`[C] 滚到底之后: rows=${favFinal.rowCount} last=${favFinal.lastTitle} page=${JSON.stringify(seen.favoritePages)}`)
+    assert(`C：再滚到底自动补齐末页（共 ${TOTAL_FAVORITES} 行，末行「收藏曲目 0${TOTAL_FAVORITES}」）`,
+      favDone === true && favFinal.rowCount === TOTAL_FAVORITES && favFinal.lastTitle === `收藏曲目 0${TOTAL_FAVORITES}`,
+      `${favFinal.rowCount} / ${favFinal.lastTitle}`)
+    assert('C：页码序列为 [1,2,2,3]（重试没打乱分页）',
+      JSON.stringify(seen.favoritePages) === '[1,2,2,3]', seen.favoritePages)
+
+    // ---- 8. 空状态 ----
+    emptyAlbums = true
+    await clickNav(ws, '专辑')
+    const emptyShown = await waitFor(ws, `document.querySelector('.view-empty') !== null`, 12_000)
+    const emptyStyle = await evaluate(ws, `(() => {
+      const el = document.querySelector('.view-empty')
+      if (!el) return null
+      const s = getComputedStyle(el)
+      return {
+        text: el.textContent.trim(),
+        padding: s.paddingTop,
+        fontSize: s.fontSize,
+        color: s.color,
+        hasIcon: !!el.querySelector('svg'),
+        box: (() => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } })(),
+      }
+    })()`)
+    console.log(`\n[C] 空状态（/album/list 成功但返回空）:\n${JSON.stringify(emptyStyle, null, 2)}`)
+    assert('C：空状态文案仍在（加载完但为空 ≠ 加载中）', emptyShown === true && emptyStyle?.text === '暂无专辑', emptyStyle?.text)
+    assert('C：空状态是有排版的块（有内边距、不是贴着表头的一行灰字）',
+      emptyStyle !== null && parseFloat(emptyStyle.padding) >= 16,
+      `${emptyStyle?.padding} / ${emptyStyle?.box?.h}px 高`)
+    const shotEmpty = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/taskC-empty.png', Buffer.from(shotEmpty.data, 'base64'))
+    console.log('截图: probe-output/taskC-empty.png（空状态）')
+    emptyAlbums = false
+
+    await finishMode(`Task C：应用菜单已汉化（${topLabels.join('/')}，role 保留）、原始网络错误码附中文与码、行高 ${metrics.rowHeight}px / 封面 ${metrics.coverBox?.w}px、当前播放行高亮、侧边栏图标、表头吸顶，且吸顶提示条与无限滚动未回归`)
   }
 
   // ======================================================================
@@ -3672,7 +4155,11 @@ try {
       && coverSrc.pathname.startsWith('/cover/')
       && coverSrc.searchParams.get('t') !== null,
     p1.coverSrcSample)
-  assert('缩略图为 36×36 圆角', p1.thumbBox?.w === 36 && p1.thumbBox?.h === 36, p1.thumbBox)
+  // Task C：「宽松大封面」把行封面从 36px 提到 52px（见 TrackList 的 COVER_SIZE）。
+  // 这条断言原来钉的是 36，改版时必须同步——它钉的是尺寸本身，
+  // 不是某一次改动的结果；下面仍然要求封面是正方形。
+  assert('缩略图为 52×52 圆角（Task C 放宽到 48–56 区间）',
+    p1.thumbBox?.w === 52 && p1.thumbBox?.h === 52, p1.thumbBox)
   assert('无错误框 / 无 loading 残留', p1.errorBox === null && p1.loading === null)
   // Task B：翻页控件由「加载更多」按钮换成了无限滚动的哨兵。
   // 这里**必须**同时钉住「哨兵在」与「按钮没了」：只断言后者的话，

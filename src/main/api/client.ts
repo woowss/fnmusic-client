@@ -5,6 +5,7 @@ import type { LoginResult, ServerConfig } from '@shared/types'
 import { CookieJar } from './cookies'
 import { ACCESS_CODE_PATH, API_PREFIX, EP } from './endpoints'
 import { FnMusicApiError, parseEnvelope } from './envelope'
+import { describeNetworkError } from '../errors'
 
 export interface ClientOptions {
   origin: string
@@ -64,8 +65,13 @@ export class FnMusicClient {
     try {
       res = await this.fetchImpl(this.url(path), { method, headers, body: payload, redirect: 'manual' })
     } catch (err) {
+      // 两条栈的故障码形状不同，都要取到：
+      // - undici（Node 的 fetch）把码放在 `err.cause.code`，如 'ECONNREFUSED'
+      // - net.fetch（Chromium）直接放在 `err.message`，如 'net::ERR_CONNECTION_REFUSED'
+      // 这里**只翻译、不加料**：中文在前、原始码原样附在后面，
+      // 因为用户与后续排查都靠那个码区分「证书不被信任」和「端口没开」。
       const cause = (err as { cause?: { code?: string } })?.cause?.code
-      throw new FnMusicApiError('network', cause || (err as Error).message)
+      throw new FnMusicApiError('network', describeNetworkError(cause || (err as Error).message))
     }
     this.jar.setFromResponse(res)
     return res

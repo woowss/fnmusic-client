@@ -47,6 +47,11 @@ export function Sidebar() {
 
       <SearchBox />
 
+      {/* 分组标签。五个入口是同一种东西（曲库的五个视角），给它们一个标题，
+          侧边栏就不再是一串孤立的按钮。它不是 .sidebar-item，所以
+          「侧边栏有哪些栏目」的那套断言读到的仍然只有那五项。 */}
+      <div className="sidebar-group">音乐库</div>
+
       <nav className="sidebar-nav">
         {ITEMS.map((it) => (
           <button

@@ -33,7 +33,7 @@ export function ArtistsView() {
           <h2>艺术家</h2>
         </header>
         {artistsLoading
-          ? <div className="view-loading">加载中…</div>
+          ? <div className="view-loading"><span className="spinner" aria-hidden="true" />加载中…</div>
           : <div className="view-empty">暂无艺术家</div>}
       </div>
     )

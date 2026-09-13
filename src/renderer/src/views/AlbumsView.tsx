@@ -37,7 +37,7 @@ export function AlbumsView() {
           <h2>专辑</h2>
         </header>
         {albumsLoading
-          ? <div className="view-loading">加载中…</div>
+          ? <div className="view-loading"><span className="spinner" aria-hidden="true" />加载中…</div>
           : <div className="view-empty">暂无专辑</div>}
       </div>
     )

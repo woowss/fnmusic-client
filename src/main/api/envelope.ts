@@ -1,4 +1,5 @@
 import type { ApiError, ApiErrorKind, Envelope } from '@shared/types'
+import { describeNetworkError } from '../errors'
 
 export class FnMusicApiError extends Error implements ApiError {
   kind: ApiErrorKind
@@ -55,7 +56,10 @@ export function toApiError(input: {
   inAccessCodeCheck?: boolean
 }): ApiError {
   if (input.networkMessage) {
-    return { kind: 'network', code: null, status: null, message: input.networkMessage }
+    // 网络异常一律先过中文映射（原始码保留在括号里）。这里是「网络错误」
+    // 唯一的收口，和 client.ts 的 raw() catch 用的是同一个函数——
+    // 两处只要有一处忘了翻，用户就会在同一次故障里看到两种语言。
+    return { kind: 'network', code: null, status: null, message: describeNetworkError(input.networkMessage) }
   }
   if (input.inAccessCodeCheck) {
     return { kind: 'access-code', code: null, status: input.status ?? null, message: '访问码错误' }

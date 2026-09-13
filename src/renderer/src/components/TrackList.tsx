@@ -17,6 +17,13 @@ function formatDuration(ms: number): string {
 const PRELOAD_MARGIN = 200
 
 /**
+ * 行封面尺寸。属于「宽松大封面」那一版的选择（上一版是 36px）：
+ * 封面是这张表里唯一能一眼认出歌的东西，太小就只能靠读字。
+ * 行高由它决定（见 styles.css 的 .track-row min-height），改这里要一起看那边。
+ */
+const COVER_SIZE = 52
+
+/**
  * 哨兵此刻是否【已经在视口里】（含与观察器相同的 200px 预取余量）。
  *
  * 几何必须和观察器那一份对齐，否则两条触发路径会在边界上打架：
@@ -31,6 +38,23 @@ function sentinelInView(el: HTMLElement, root: Element | null): boolean {
   const top = (view ? view.top : 0) - PRELOAD_MARGIN
   const bottom = (view ? view.bottom : window.innerHeight) + PRELOAD_MARGIN
   return box.top <= bottom && box.bottom >= top
+}
+
+/**
+ * 「加载中」这一行。
+ *
+ * 抽成一个组件是为了四个列表（全部曲目 / 收藏 / 历史 / 搜索）里长得一模一样：
+ * 之前它只是一行灰字，翻页时要靠读字才知道还在转。加了转圈（纯 CSS，无依赖）
+ * 与内边距之后，它在屏幕底部是一个看得见的块，而不是一行容易被忽略的小字。
+ * 文案不变：`textContent` 仍是「加载中…」，沿用它的断言不需要改。
+ */
+function LoadingRow() {
+  return (
+    <div className="view-loading">
+      <span className="spinner" aria-hidden="true" />
+      加载中…
+    </div>
+  )
 }
 
 export interface TrackListProps {
@@ -59,6 +83,23 @@ export interface TrackListProps {
  */
 export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackListProps) {
   const { items, total, loading, error, lastPage, load } = useList()
+
+  /**
+   * 当前播放的是列表里的哪一行。
+   *
+   * 用「队列引用 + 下标」判定，而不是比对 guid：**播放历史里同一个 guid 会出现
+   * 多次**（同一首歌播两遍就是两条记录，用户的 1016 条历史里这是常态）。
+   * 按 guid 比对会把两行同时点亮，而下标唯一。
+   *
+   * 队列表引用必须相等：`playQueue(items, i)` 存的是当时那个数组的快照，
+   * 之后翻页追加会换成一个新数组——那时队列里的仍然是旧的 100 行，
+   * 本列表就不该再声称「正在放的就是你看到的这一行」。这一条按引用比较才对。
+   *
+   * 订阅的是 queue / currentIndex / playing 三个**引用或标量**，不是 position：
+   * 进度每几百毫秒变一次，订阅了会让整张表跟着重渲染。
+   */
+  const playingIndex = usePlayerStore((s) => (s.queue === items ? s.currentIndex : -1))
+  const isPlaying = usePlayerStore((s) => s.playing)
 
   useEffect(() => {
     if (autoLoad) void load(1)
@@ -175,7 +216,7 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
           <h2>{title}</h2>
         </header>
         <LoadError className="view-error" message={error} disabled={loading} onRetry={retry} />
-        {loading && <div className="view-loading">加载中…</div>}
+        {loading && <LoadingRow />}
       </div>
     )
   }
@@ -217,13 +258,24 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
             用「guid#下标」：既保证唯一，又让追加页里的旧行保持原来的 key。 */}
         {items.map((t, i) => (
           <div
-            className="track-row"
+            // 「当前播放」只是一个视觉标记，不影响数据与交互：整行仍然是
+            // 双击起播的热区（行高从 48px 提到 72px，热区跟着变大）。
+            className={`track-row${i === playingIndex ? ' track-row--playing' : ''}`}
             key={`${t.guid}#${i}`}
             onDoubleClick={() => void usePlayerStore.getState().playQueue(items, i)}
           >
-            <span className="col-index">{i + 1}</span>
+            <span className="col-index">
+              {/* 播放指示条。内联的三个空 <i>（纯 CSS 动画，不引图标依赖），
+                  它们没有文本，所以 `.col-index` 的 textContent 仍是序号本身。 */}
+              {i === playingIndex && (
+                <span className={`playing-bars${isPlaying ? '' : ' playing-bars--paused'}`} aria-hidden="true">
+                  <i /><i /><i />
+                </span>
+              )}
+              {i + 1}
+            </span>
             <span className="col-title">
-              <CoverImage coverId={t.coverId} size={36} alt={t.title} />
+              <CoverImage coverId={t.coverId} size={COVER_SIZE} alt={t.title} />
               <span className="track-title-text">{t.title}</span>
             </span>
             <span className="col-artist">{t.artists.map((a) => a.name).join('、') || '—'}</span>
@@ -233,7 +285,7 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
         ))}
       </div>
 
-      {loading && <div className="view-loading">加载中…</div>}
+      {loading && <LoadingRow />}
 
       {/* 无限滚动的哨兵。没有可点的控件了——「加载更多」按钮已删除，
           翻页由它进入视口触发。高度为 0，不占视觉位置。 */}
