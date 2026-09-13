@@ -55,6 +55,9 @@ export function registerIpc(app: AppState, hooks: IpcHooks = {}): void {
   ipcMain.handle(IPC.libraryTracks, (_e, page: number, size: number) => app.listTracks(page, size))
   ipcMain.handle(IPC.libraryAlbums, (_e, page: number, size: number) => app.listAlbums(page, size))
   ipcMain.handle(IPC.libraryArtists, (_e, page: number, size: number) => app.listArtists(page, size))
+  ipcMain.handle(IPC.libraryFavorites, (_e, page: number, size: number) => app.listFavorites(page, size))
+  ipcMain.handle(IPC.libraryHistory, (_e, page: number, size: number) => app.listHistory(page, size))
+  ipcMain.handle(IPC.librarySearch, (_e, query: string, page: number, size: number) => app.searchTracks(query, page, size))
   ipcMain.handle(IPC.libraryCover, (_e, coverId: string) => app.coverUrl(coverId))
 
   ipcMain.handle(IPC.playerStream, (_e, guid: string) => app.streamUrl(guid))

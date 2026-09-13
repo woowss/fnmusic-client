@@ -22,6 +22,12 @@ const bridge = {
       ipcRenderer.invoke(IPC.libraryAlbums, page, size),
     artists: (page: number, size: number): Promise<Result<Paged<Artist>>> =>
       ipcRenderer.invoke(IPC.libraryArtists, page, size),
+    favorites: (page: number, size: number): Promise<Result<Paged<Track>>> =>
+      ipcRenderer.invoke(IPC.libraryFavorites, page, size),
+    history: (page: number, size: number): Promise<Result<Paged<Track>>> =>
+      ipcRenderer.invoke(IPC.libraryHistory, page, size),
+    search: (query: string, page: number, size: number): Promise<Result<Paged<Track>>> =>
+      ipcRenderer.invoke(IPC.librarySearch, query, page, size),
     coverUrl: (coverId: string): Promise<Result<string>> => ipcRenderer.invoke(IPC.libraryCover, coverId),
   },
   player: {

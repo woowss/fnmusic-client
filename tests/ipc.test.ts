@@ -26,7 +26,7 @@ vi.mock('electron', () => ({
 import { registerIpc } from '../src/main/ipc'
 import type { NowPlayingInfo } from '../src/main/ipc'
 
-/** 被测的 8 条 handle 通道。 */
+/** 被测的 11 条 handle 通道。 */
 const HANDLED_CHANNELS = [
   IPC.authStatus,
   IPC.authLogin,
@@ -34,6 +34,9 @@ const HANDLED_CHANNELS = [
   IPC.libraryTracks,
   IPC.libraryAlbums,
   IPC.libraryArtists,
+  IPC.libraryFavorites,
+  IPC.libraryHistory,
+  IPC.librarySearch,
   IPC.libraryCover,
   IPC.playerStream,
 ]
@@ -50,7 +53,8 @@ const LOGIN_INPUT: LoginInput = {
 function stubApp() {
   const names = [
     'status', 'login', 'logout', 'currentOrigin', 'close',
-    'listTracks', 'listAlbums', 'listArtists', 'coverUrl', 'streamUrl',
+    'listTracks', 'listAlbums', 'listArtists', 'listFavorites', 'listHistory', 'searchTracks',
+    'coverUrl', 'streamUrl',
   ]
   const calls: Record<string, unknown[][]> = {}
   const results: Record<string, string> = {}
@@ -78,6 +82,9 @@ const CASES: Array<{ channel: string; method: string; args: unknown[]; passesRes
   { channel: IPC.libraryTracks, method: 'listTracks', args: [2, 25], passesResult: true },
   { channel: IPC.libraryAlbums, method: 'listAlbums', args: [3, 15], passesResult: true },
   { channel: IPC.libraryArtists, method: 'listArtists', args: [4, 5], passesResult: true },
+  { channel: IPC.libraryFavorites, method: 'listFavorites', args: [1, 20], passesResult: true },
+  { channel: IPC.libraryHistory, method: 'listHistory', args: [2, 30], passesResult: true },
+  { channel: IPC.librarySearch, method: 'searchTracks', args: ['love', 1, 40], passesResult: true },
   { channel: IPC.libraryCover, method: 'coverUrl', args: ['track_abc'], passesResult: true },
   { channel: IPC.playerStream, method: 'streamUrl', args: ['t1'], passesResult: true },
 ]
@@ -96,7 +103,7 @@ describe('registerIpc', () => {
     mocked.listeners.clear()
   })
 
-  it('注册的通道集合恰好是这 8 条', () => {
+  it('注册的通道集合恰好是这 11 条', () => {
     registerIpc(stubApp().app)
     expect([...mocked.handlers.keys()].sort()).toEqual([...HANDLED_CHANNELS].sort())
   })
@@ -191,6 +198,9 @@ describe('registerIpc', () => {
       libraryTracks: 'library:tracks',
       libraryAlbums: 'library:albums',
       libraryArtists: 'library:artists',
+      libraryFavorites: 'library:favorites',
+      libraryHistory: 'library:history',
+      librarySearch: 'library:search',
       libraryCover: 'library:cover',
       playerStream: 'player:stream',
       playerCommand: 'player:command',

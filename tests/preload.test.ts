@@ -85,10 +85,10 @@ describe('preload 桥面', () => {
   })
 
   it('桥面上每一个叶子都是我们包装出来的函数', () => {
-    // 只数叶子（非对象值）：4 组共 10 个方法。
+    // 只数叶子（非对象值）：4 组共 13 个方法。
     // 数量写死是为了挡住「把某个内部对象/模块整块挂上来」这类改动。
     const leaves = valuesDeep(bridge).filter((v) => typeof v !== 'object' || v === null)
-    expect(leaves).toHaveLength(10)
+    expect(leaves).toHaveLength(13)
     for (const leaf of leaves) expect(typeof leaf).toBe('function')
   })
 
@@ -99,6 +99,9 @@ describe('preload 桥面', () => {
     { label: 'library.tracks', call: () => bridge.library.tracks(2, 25), channel: IPC.libraryTracks, args: [2, 25] },
     { label: 'library.albums', call: () => bridge.library.albums(3, 15), channel: IPC.libraryAlbums, args: [3, 15] },
     { label: 'library.artists', call: () => bridge.library.artists(4, 5), channel: IPC.libraryArtists, args: [4, 5] },
+    { label: 'library.favorites', call: () => bridge.library.favorites(1, 20), channel: IPC.libraryFavorites, args: [1, 20] },
+    { label: 'library.history', call: () => bridge.library.history(2, 30), channel: IPC.libraryHistory, args: [2, 30] },
+    { label: 'library.search', call: () => bridge.library.search('love', 1, 40), channel: IPC.librarySearch, args: ['love', 1, 40] },
     { label: 'library.coverUrl', call: () => bridge.library.coverUrl('track_abc'), channel: IPC.libraryCover, args: ['track_abc'] },
     { label: 'player.streamUrl', call: () => bridge.player.streamUrl('t1'), channel: IPC.playerStream, args: ['t1'] },
   ]

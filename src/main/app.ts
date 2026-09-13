@@ -37,6 +37,9 @@ export interface AppState {
   listTracks(page: number, size: number): Promise<Result<Paged<Track>>>
   listAlbums(page: number, size: number): Promise<Result<Paged<Album>>>
   listArtists(page: number, size: number): Promise<Result<Paged<Artist>>>
+  listFavorites(page: number, size: number): Promise<Result<Paged<Track>>>
+  listHistory(page: number, size: number): Promise<Result<Paged<Track>>>
+  searchTracks(query: string, page: number, size: number): Promise<Result<Paged<Track>>>
   coverUrl(coverId: string): Promise<Result<string>>
   streamUrl(guid: string): Promise<Result<string>>
   close(): Promise<void>
@@ -253,6 +256,19 @@ export function createApp(deps: AppDeps): AppState {
 
     listArtists(page, size) {
       return ok(async () => requireClient().get<Paged<Artist>>(EP.artistList, { page, size }))
+    },
+
+    listFavorites(page, size) {
+      return ok(async () => requireClient().get<Paged<Track>>(EP.favoriteList, { page, size }))
+    },
+
+    listHistory(page, size) {
+      return ok(async () => requireClient().get<Paged<Track>>(EP.playHistoryList, { page, size }))
+    },
+
+    searchTracks(query, page, size) {
+      // 参数名是 `q`，不是 `keyword`：写错返回 code 100002 invalid arguments（HTTP 仍是 200）。
+      return ok(async () => requireClient().get<Paged<Track>>(EP.searchTrack, { q: query, page, size }))
     },
 
     async coverUrl(coverId: string): Promise<Result<string>> {

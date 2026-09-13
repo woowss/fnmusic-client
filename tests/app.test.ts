@@ -87,6 +87,12 @@ function baseRoutes(capture?: Capture): MockRoute[] {
       json(res, 200, { code: 0, msg: '', data: { list: [{ guid: 'al1', name: '专辑', coverId: null, releaseDate: null, barcode: null, createdAt: 1, updatedAt: 1, artists: [], trackCount: 3 }], total: 1 } }) },
     { method: 'GET', path: '/music/api/v1/artist/list', handler: (_r, res) =>
       json(res, 200, { code: 0, msg: '', data: { list: [{ guid: 'ar1', name: '歌手', coverId: null, createdAt: 1, updatedAt: 1, trackCount: 3, albumCount: 1 }], total: 1 } }) },
+    { method: 'GET', path: '/music/api/v1/favorite-track/list', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: { list: [TRACK], total: 1 } }) },
+    { method: 'GET', path: '/music/api/v1/play-history/list', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: { list: [TRACK], total: 1 } }) },
+    { method: 'GET', path: '/music/api/v1/search/track', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: { list: [TRACK], total: 1 } }) },
     { method: 'GET', path: '/music/api/v1/static/cover', handler: (_r, res) => {
       res.writeHead(200, { 'content-type': 'image/jpeg' })
       res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))
@@ -872,6 +878,37 @@ describe('列表与封面的查询参数（R6）', () => {
     // 封面请求只有这一条，没有多余参数混进来
     const covers = capture.requests.filter((q) => q.url.startsWith('/music/api/v1/static/cover'))
     expect(covers).toHaveLength(1)
+  })
+
+  it('收藏 / 历史 / 搜索的 page、size 原样到达，搜索用 q 而不是 keyword', async () => {
+    const { app, origin, capture } = await makeApp()
+    await loginOnFetchableRelay(app, origin)
+
+    const favorites = await app.listFavorites(2, 30)
+    expect(favorites.ok).toBe(true)
+    const history = await app.listHistory(3, 40)
+    expect(history.ok).toBe(true)
+    // 参数名是 q：写 keyword 会得到 code 100002（HTTP 仍是 200，极易漏）。
+    const search = await app.searchTracks('love', 1, 25)
+    expect(search.ok).toBe(true)
+
+    const urls = capture.requests.map((q) => q.url)
+    expect(urls).toContain('/music/api/v1/favorite-track/list?page=2&size=30')
+    expect(urls).toContain('/music/api/v1/play-history/list?page=3&size=40')
+    expect(urls).toContain('/music/api/v1/search/track?q=love&page=1&size=25')
+    // 搜索请求绝不允许出现 keyword（那是写反参数的信号）
+    expect(urls.some((u) => u.includes('keyword'))).toBe(false)
+  })
+})
+
+describe('收藏 / 历史 / 搜索：未登录一律 unauthorized', () => {
+  it('三个新端点未登录时都返回 kind=unauthorized', async () => {
+    const { app } = await makeApp()
+    for (const call of [() => app.listFavorites(1, 10), () => app.listHistory(1, 10), () => app.searchTracks('x', 1, 10)]) {
+      const r = await call()
+      expect(r.ok).toBe(false)
+      if (!r.ok) expect(r.error.kind).toBe('unauthorized')
+    }
   })
 })
 
