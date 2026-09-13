@@ -21,6 +21,10 @@
  *   SHORT_PAGE=2 SHORT_SIZE=40          第 2 页少返 40 行 → R2
  *   MISSING_COVER=1                     部分封面 coverId 在上游 404 → R4
  *   SHELL_NAV=1                         侧边栏 / 内容区路由 / 专辑·艺术家视图 / 登出（Task 11）
+ *                                       + 三资源错误分槽（R1/R2/R3/R4）、aria-current（R5）、
+ *                                         滚动归零（R7）——错误分槽的现场靠脚本内部的
+ *                                         failTrackList / failAlbumList / slowFailNextTrackList
+ *                                         三个开关来造，见第 6 步之后的注释。
  */
 
 import { spawn } from 'node:child_process'
@@ -92,6 +96,26 @@ const IMG_ALBUMS = TOTAL_ALBUMS - NO_COVER_ALBUMS
  */
 let failTrackList = false
 
+/**
+ * SHELL_NAV 专用：让 /album/list 返回业务错误（R4 的整屏错误 + 重试）。
+ */
+let failAlbumList = false
+
+/**
+ * SHELL_NAV 专用：让 /album/list 返回空列表。
+ * 用来区分「还没加载」（加载中…）与「加载完了但是空的」（暂无专辑，R2）。
+ */
+let emptyAlbums = false
+
+/**
+ * SHELL_NAV 专用：让下一个 /track/list 请求先挂住 N 毫秒，再返回业务错误。
+ *
+ * 这是 R1(b) 的要害：曲目的失败必须**等用户已经切到专辑页、网格渲染出来之后**
+ * 才落地。共用一个 error 槽位时，这次落地会把已经渲染好的 12 张卡片
+ * 替换成错误屏——而 /album/list 明明正常。
+ */
+let slowFailNextTrackList = 0
+
 /** 一首曲目的封面形态：none = 没有 coverId；missing = 有 coverId 但上游 404；ok = 正常 */
 function coverKind(n) {
   if (n % 7 === 0) return 'none'
@@ -143,6 +167,8 @@ const seen = {
   /** Task 11：专辑 / 艺术家端点各被调了几次、带的什么分页参数 */
   albumList: 0, artistList: 0,
   albumPages: [], albumSizes: [], artistPages: [], artistSizes: [],
+  /** R1(b)：慢失败的那次曲目请求「发出去了」几次、「失败响应落地了」几次 */
+  trackSlowRequested: 0, trackSlowFailed: 0,
 }
 
 /** 造一首假曲目。字段形状对齐 @shared/types 的 Track。 */
@@ -255,6 +281,19 @@ async function startMockNas() {
       // 漏记会让「重试打的是哪一页」无从判断。
       seen.trackPages.push(page)
       seen.trackSizes.push(size)
+      // R1(b)：这一次请求先挂住，稍后再失败——让「失败落地」发生在
+      // 用户已经切到专辑页、网格渲染出来之后。
+      // 只对下一个请求生效，用完即清。
+      if (slowFailNextTrackList > 0) {
+        const wait = slowFailNextTrackList
+        slowFailNextTrackList = 0
+        seen.trackSlowRequested += 1
+        setTimeout(() => {
+          seen.trackSlowFailed += 1
+          json(res, 200, { code: 100002, msg: 'mock 曲目延迟失败', data: null })
+        }, wait)
+        return
+      }
       // FAIL_TRACKS：永远失败（开机时 NAS 不可达就是这个形状）。
       // FAIL_TRACKS_ONCE：只失败第一次，用来验证「重试真的能救回来」，
       // 而不只是「重试按钮存在」。
@@ -284,6 +323,16 @@ async function startMockNas() {
       const size = Number(url.searchParams.get('size') ?? '0')
       seen.albumPages.push(page)
       seen.albumSizes.push(size)
+      // R4：专辑失败（视图必须给整屏错误 + 重试）
+      if (failAlbumList) {
+        json(res, 200, { code: 100002, msg: 'mock 相册炸了', data: null })
+        return
+      }
+      // R2：加载成功但库是空的（视图必须显示「暂无专辑」而不是「加载中…」）
+      if (emptyAlbums) {
+        json(res, 200, { code: 0, msg: '', data: { list: [], total: 0 } })
+        return
+      }
       const start = (page - 1) * size
       const list = []
       for (let n = start + 1; n <= Math.min(start + size, TOTAL_ALBUMS); n++) list.push(fakeAlbum(n))
@@ -364,6 +413,75 @@ function waitFor(wsUrl, expr, ms = 15_000) {
   })()`, { awaitPromise: true, timeoutMs: ms + 5000 })
 }
 
+/**
+ * 等在 mock 那一侧观察到某件事（比如「慢失败的响应已经发出去」）。
+ * 断言必须等它成立：R1(b) 的全部意义就是「失败落地之后网格还在」，
+ * 落地前断言等于什么都没证明。
+ */
+async function waitForMock(pred, ms = 10_000) {
+  const d = Date.now() + ms
+  while (Date.now() < d) {
+    if (pred()) return true
+    await sleep(50)
+  }
+  return false
+}
+
+/** 侧边栏三项的当前态：视觉的 active 类与无障碍的 aria-current 必须同步 */
+const SIDEBAR_ITEMS = `[...document.querySelectorAll('.sidebar-item')].map(e => ({
+  label: e.textContent.trim(),
+  active: e.classList.contains('sidebar-item--active'),
+  ariaCurrent: e.getAttribute('aria-current'),
+}))`
+
+/**
+ * 专辑 / 艺术家页（同一个卡片网格结构）的纯数据快照。
+ * `firstCardMarker` 用来证明网格是**同一个 DOM 节点**（React 没有把它换掉），
+ * 比「卡片数还是 12」更硬。
+ */
+const CARD_VIEW_SNAPSHOT = `(() => {
+  const text = (el) => el ? el.textContent.trim() : null
+  const err = document.querySelector('.view-error')
+  const retry = document.querySelector('.retry')
+  const first = document.querySelector('.album-card')
+  return {
+    heading: text(document.querySelector('.view-header h2')),
+    count: text(document.querySelector('.view-count')),
+    cardCount: document.querySelectorAll('.album-card').length,
+    firstCardName: text(document.querySelector('.album-card .album-name')),
+    errorBox: text(err),
+    /* 只有文案、不含「重试」按钮：errorBox 是 textContent，会把按钮文字一起带上 */
+    errorText: text(document.querySelector('.view-error .view-error-text')),
+    errorRole: err ? err.getAttribute('role') : null,
+    banner: text(document.querySelector('.view-error-banner')),
+    retryPresent: !!retry,
+    retryText: text(retry),
+    retryDisabled: retry ? retry.disabled : null,
+    loading: text(document.querySelector('.view-loading')),
+    empty: text(document.querySelector('.view-empty')),
+    trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+    firstCardMarker: first ? (first.dataset.probe ?? null) : null,
+    scrolled: (() => { const a = document.querySelector('.content-area'); return a ? Math.round(a.scrollTop) : null })(),
+    sidebarItems: ${SIDEBAR_ITEMS},
+    storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+  }
+})()`
+
+/** 曲目表的错误态快照：用来证明「专辑的错误没有跑到曲目表上」（R3） */
+const TRACKS_ERROR_SNAPSHOT = `(() => {
+  const text = (el) => el ? el.textContent.trim() : null
+  return {
+    heading: text(document.querySelector('.view-header h2')),
+    errorBox: text(document.querySelector('.view-error')),
+    errorText: text(document.querySelector('.view-error .view-error-text')),
+    banner: text(document.querySelector('.view-error-banner')),
+    retryPresent: !!document.querySelector('.retry'),
+    rowCount: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+    sidebarItems: ${SIDEBAR_ITEMS},
+    storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+  }
+})()`
+
 /** 把曲目表读成一个纯数据快照 */
 const SNAPSHOT = `(() => {
   const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
@@ -407,6 +525,11 @@ const SNAPSHOT = `(() => {
     sessionStorage: Object.keys(sessionStorage).length,
   }
 })()`
+
+/** 点侧边栏的某一项（按可见文案找）。 */
+function clickNav(ws, label) {
+  return evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === ${JSON.stringify(label)}).click(); true`)
+}
 
 /** 填登录表单并提交（用 React 的原生 setter 触发 onChange）。 */
 async function fillAndSubmitLogin(ws) {
@@ -521,6 +644,7 @@ try {
         barBorderRight: bar ? getComputedStyle(bar).borderRightWidth : null,
         bodyDisplay: getComputedStyle(document.querySelector('.app-body')).display,
         contentOverflowY: document.querySelector('.content-area') ? getComputedStyle(document.querySelector('.content-area')).overflowY : null,
+        sidebarItems: ${SIDEBAR_ITEMS},
         viewportWidth: window.innerWidth,
         horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
         storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
@@ -532,6 +656,18 @@ try {
     assert('侧边栏品牌为 fnMusic', shell.brand === 'fnMusic', shell.brand)
     assert('侧边栏条目为「全部曲目 / 专辑 / 艺术家」', JSON.stringify(shell.items) === JSON.stringify(['全部曲目', '专辑', '艺术家']), shell.items)
     assert('默认激活项是「全部曲目」且只有一个', JSON.stringify(shell.activeItems) === JSON.stringify(['全部曲目']), shell.activeItems)
+    // R5：`sidebar-item--active` 只是视觉的，屏幕阅读器读不出来——
+    // 当前项必须同时带 aria-current="page"，未选中项不带这个属性。
+    console.log(`\n[R5] 侧边栏三项的 active 类与 aria-current:\n${JSON.stringify(shell.sidebarItems, null, 2)}`)
+    assert('R5：当前项带 aria-current="page"（且只有它带）',
+      JSON.stringify(shell.sidebarItems.filter((i) => i.ariaCurrent === 'page').map((i) => i.label)) === JSON.stringify(['全部曲目']),
+      shell.sidebarItems)
+    assert('R5：未选中项不写 aria-current（不是 "false"）',
+      shell.sidebarItems.filter((i) => i.ariaCurrent === null).length === 2,
+      shell.sidebarItems.map((i) => i.ariaCurrent))
+    assert('R5：aria-current 与视觉的 active 类同步',
+      shell.sidebarItems.every((i) => i.active === (i.ariaCurrent === 'page')),
+      shell.sidebarItems)
     assert('侧边栏宽 200px', shell.barBox?.w === 200, shell.barBox)
     assert('侧边栏底部显示「testuser @ mock-nas」', shell.server === `${FAKE_USER} @ ${SERVER_NAME}`, shell.server)
     assert('服务器文案的 title 为服务器名（截断时仍可读）', shell.serverTitle === SERVER_NAME, shell.serverTitle)
@@ -541,6 +677,16 @@ try {
     assert('渲染进程 localStorage / sessionStorage 为空', shell.storageKeys === 0, shell.storageKeys)
 
     // ---- 2. 点「专辑」 ----
+    // R7：先把内容区滚下去。`.content-area` 从不重挂载，scrollTop 会跨分区带过去，
+    // 所以切分区时必须归零。这里滚到一个非零值，切到专辑页后断言它回到 0。
+    const scrolledBefore = await evaluate(ws, `(() => {
+      const a = document.querySelector('.content-area')
+      a.scrollTop = 400
+      return Math.round(a.scrollTop)
+    })()`)
+    console.log(`\n[R7] 切分区前把 .content-area 滚到 ${scrolledBefore}px`)
+    assert('R7 前置：曲目表确实可以滚动（scrollTop 真的到了 400）', scrolledBefore === 400, scrolledBefore)
+
     const albumCovers = IMG_ALBUMS
     await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '专辑').click(); true`)
     const albumsSettled = await waitFor(
@@ -562,6 +708,7 @@ try {
         cardCount: cards.length,
         firstCard: cards.length ? {
           name: text(cards[0].querySelector('.album-name')),
+          marker: cards[0].dataset.probe ?? null,
           nameTitle: cards[0].querySelector('.album-name')?.getAttribute('title') ?? null,
           meta: text(cards[0].querySelector('.album-meta')),
           imgSrc: cards[0].querySelector('img.cover')?.getAttribute('src') ?? null,
@@ -575,7 +722,10 @@ try {
         trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
         loadMorePresent: !!document.querySelector('.load-more'),
         errorBox: text(document.querySelector('.view-error')),
-        scrolled: area.scrollTop,
+        loading: text(document.querySelector('.view-loading')),
+        empty: text(document.querySelector('.view-empty')),
+        scrolled: Math.round(area.scrollTop),
+        sidebarItems: ${SIDEBAR_ITEMS},
         storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
       }
     })()`)
@@ -599,6 +749,12 @@ try {
     assert('网格是多列布局（不是单列堆叠）', (albums.gridColumns ?? '').trim().split(/\s+/).length > 1, albums.gridColumns)
     assert('切走后曲目表已卸载（没有残留行 / 没有「加载更多」）', albums.trackRows === 0 && albums.loadMorePresent === false, `${albums.trackRows}/${albums.loadMorePresent}`)
     assert('专辑页无错误', albums.errorBox === null, albums.errorBox)
+    // R7：换分区必须把滚动位置归零，否则从曲目表第 800px 处切过来会从半截开始显示
+    assert('R7：切到专辑页后 .content-area 的 scrollTop 归零', albums.scrolled === 0, albums.scrolled)
+    // R5：aria-current 跟着走
+    assert('R5：aria-current 跟着切到「专辑」',
+      JSON.stringify(albums.sidebarItems.filter((i) => i.ariaCurrent === 'page').map((i) => i.label)) === JSON.stringify(['专辑']),
+      albums.sidebarItems)
     assert('album/list 只被调用 1 次，page=1 size=200', seen.albumList === 1 && seen.albumPages[0] === 1 && seen.albumSizes[0] === 200, `${seen.albumList} ${seen.albumPages} ${seen.albumSizes}`)
     assert('切到专辑页不影响 track/list（没有被重新拉取）', seen.trackList === 1, seen.trackList)
     assert('渲染进程 localStorage / sessionStorage 为空', albums.storageKeys === 0, albums.storageKeys)
@@ -609,6 +765,15 @@ try {
     console.log('\n截图: probe-output/shell-albums.png')
 
     // ---- 3. 点「艺术家」 ----
+    // R7：再滚一次试试——专辑页只有 12 张卡片，可能压根不可滚动（那样断言就是空的），
+    // 所以这里只打印实际值，不断言；真正的 R7 断言在上面专辑页那一条。
+    const scrollOnAlbums = await evaluate(ws, `(() => {
+      const a = document.querySelector('.content-area')
+      a.scrollTop = 400
+      return Math.round(a.scrollTop)
+    })()`)
+    console.log(`[R7] 专辑页可滚动到的 scrollTop: ${scrollOnAlbums}px（0 = 内容没超过视口，这一跳没有可搬运的状态）`)
+
     await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '艺术家').click(); true`)
     const artistsSettled = await waitFor(
       ws,
@@ -621,6 +786,7 @@ try {
       const text = (el) => el ? el.textContent.trim() : null
       const cards = [...document.querySelectorAll('.album-card')]
       const items = [...document.querySelectorAll('.sidebar-item')]
+      const area = document.querySelector('.content-area')
       return {
         heading: text(document.querySelector('.view-header h2')),
         count: text(document.querySelector('.view-count')),
@@ -633,6 +799,8 @@ try {
         gridColumns: getComputedStyle(document.querySelector('.album-grid')).gridTemplateColumns,
         trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
         errorBox: text(document.querySelector('.view-error')),
+        scrolled: Math.round(area.scrollTop),
+        sidebarItems: ${SIDEBAR_ITEMS},
         storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
       }
     })()`)
@@ -652,6 +820,10 @@ try {
     assert('专辑卡片已被替换（没有残留专辑名）', !artists.names.includes('测试专辑 01'), artists.names)
     assert('艺术家页无曲目行残留', artists.trackRows === 0, artists.trackRows)
     assert('艺术家页无错误', artists.errorBox === null, artists.errorBox)
+    assert('R5：aria-current 跟着切到「艺术家」',
+      JSON.stringify(artists.sidebarItems.filter((i) => i.ariaCurrent === 'page').map((i) => i.label)) === JSON.stringify(['艺术家']),
+      artists.sidebarItems)
+    assert('R7：换分区后 scrollTop 仍是 0（没有把上一页的位置带过来）', artists.scrolled === 0, artists.scrolled)
     assert('artist/list 只被调用 1 次，page=1 size=200', seen.artistList === 1 && seen.artistPages[0] === 1 && seen.artistSizes[0] === 200, `${seen.artistList} ${seen.artistPages} ${seen.artistSizes}`)
     assert('切到艺术家页不影响 track/list', seen.trackList === 1, seen.trackList)
     assert('渲染进程 localStorage / sessionStorage 为空', artists.storageKeys === 0, artists.storageKeys)
@@ -682,6 +854,7 @@ try {
         errorBox: text(document.querySelector('.view-error')),
         banner: text(document.querySelector('.view-error-banner')),
         loadMorePresent: !!document.querySelector('.load-more'),
+        sidebarItems: ${SIDEBAR_ITEMS},
         storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
       }
     })()`)
@@ -699,6 +872,9 @@ try {
     assert('总数显示不变', tracks.count === `${TOTAL_TRACKS} 首`, tracks.count)
     assert('返回曲目表无错误', tracks.errorBox === null && tracks.banner === null, `${tracks.errorBox} | ${tracks.banner}`)
     assert('「加载更多」回来了（1066 > 100）', tracks.loadMorePresent === true)
+    assert('R5：aria-current 跟着切回「全部曲目」',
+      JSON.stringify(tracks.sidebarItems.filter((i) => i.ariaCurrent === 'page').map((i) => i.label)) === JSON.stringify(['全部曲目']),
+      tracks.sidebarItems)
     assert('渲染进程 localStorage / sessionStorage 为空', tracks.storageKeys === 0, tracks.storageKeys)
 
     const shotBack = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
@@ -795,33 +971,151 @@ try {
     writeFileSync('probe-output/shell-relogin-reset.png', Buffer.from(shotRelogin.data, 'base64'))
     console.log('\n截图: probe-output/shell-relogin-reset.png')
 
-    // ---- 已知缺陷的现场取证（只打印、不断言） ----
-    // error 是三个加载器共用的一个槽位，而 loadAlbums / loadArtists 与 loadTracks
-    // 不同：它们【不清空】error。AlbumsView 又是无条件 `if (error) return ...`，
-    // 于是「error 已被置位」+「专辑加载成功」同时成立时，专辑页会渲染成一个
-    // 没有重试入口的整屏错误——即使 albums 已经在 store 里。
-    // 此刻恰好是这个条件（曲目失败把 error 置位，而 album/list 正常），
-    // 所以顺手把现象记下来：修好之后这里会变成「12 张卡片」。
-    await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '专辑').click(); true`)
-    await waitFor(ws, `document.querySelector('.view-error') !== null || document.querySelectorAll('.album-card').length > 0`, 12_000)
-    const staleErrorProbe = await evaluate(ws, `(() => {
-      const text = (el) => el ? el.textContent.trim() : null
-      return {
-        fullScreenError: text(document.querySelector('.view-error')),
-        retryPresent: !!document.querySelector('.retry'),
-        albumCards: document.querySelectorAll('.album-card').length,
-        heading: text(document.querySelector('.view-header h2')),
-        count: text(document.querySelector('.view-count')),
-      }
-    })()`)
-    console.log(`\n[T11] ⚠️ 已知缺陷现场取证（error 已被置位 + 专辑加载成功）:\n${JSON.stringify(staleErrorProbe, null, 2)}`)
-    console.log('  （专辑页无重试入口：loadAlbums 成功但不清 error，AlbumsView 无条件按 error 短路——见报告「自审发现」）')
+    // ==========================================================================
+    // R1 / R3 / R4：三个资源各有一格错误。
+    //
+    // 起点是这一轮最有价值的现场：刚重新登录（libraryStore 已被 reset 清空），
+    // `failTrackList` 一直开着（/track/list 全失败），而 /album/list 是好的。
+    // 分槽之前，这个组合就是「专辑与艺术家两页永远进不去」那个缺陷。
+    // ==========================================================================
 
-    // 回到曲目表：loadTracks 会在开头清 error，这样下面第 7 步的「重试」才对得上
-    await evaluate(ws, `[...document.querySelectorAll('.sidebar-item')].find(e => e.textContent.trim() === '全部曲目').click(); true`)
+    // ---- R4：专辑【失败】时必须整屏错误 + 重试（R17 先例），且重试真的能恢复 ----
+    failAlbumList = true
+    await clickNav(ws, '专辑')
+    const albumErrorShown = await waitFor(ws, `document.querySelector('.view-error') !== null`, 12_000)
+    const r4Fail = await evaluate(ws, CARD_VIEW_SNAPSHOT)
+    console.log(`\n[R4] 捕获的 DOM（专辑页 /album/list 失败、库里一张卡片都没有）:\n${JSON.stringify(r4Fail, null, 2)}`)
+    console.log(`mock 收到的 album/list: ${seen.albumList} 次`)
+
+    console.log('\n[R4] 断言（专辑失败 = 整屏错误 + 重试）:')
+    assert('R4：专辑加载失败渲染整屏错误', albumErrorShown === true && r4Fail.errorBox?.startsWith('加载失败：') === true, r4Fail.errorBox)
+    assert('R4：错误文案是【专辑自己】那一格（不是曲目的错误）', r4Fail.errorText === '加载失败：mock 相册炸了', r4Fail.errorText)
+    assert('R4：错误框是 role=alert', r4Fail.errorRole === 'alert', r4Fail.errorRole)
+    assert('R4：整屏错误里有「重试」且可点', r4Fail.retryPresent === true && r4Fail.retryText === '重试' && r4Fail.retryDisabled === false, `${r4Fail.retryText}/${r4Fail.retryDisabled}`)
+    assert('R4：一张卡片都没有时才整屏报错（没有残留网格）', r4Fail.cardCount === 0, r4Fail.cardCount)
+    assert('R4：标题仍是「专辑」（不是白屏）', r4Fail.heading === '专辑', r4Fail.heading)
+    assert('R4：失败时没有「暂无专辑」冒充空库（那是加载成功但为空才有的文案）', r4Fail.empty === null, r4Fail.empty)
+    assert('R4：失败时没有卡在「加载中…」', r4Fail.loading === null, r4Fail.loading)
+
+    mkdirSync('probe-output', { recursive: true })
+    const shotAlbumErr = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/shell-album-error.png', Buffer.from(shotAlbumErr.data, 'base64'))
+    console.log('\n截图: probe-output/shell-album-error.png')
+
+    // ---- R3：专辑的失败不许跑到曲目表上 ----
+    await clickNav(ws, '全部曲目')
+    await waitFor(ws, `document.querySelector('.view-error') !== null || document.querySelector('.view-error-banner') !== null`, 12_000)
+    const r3 = await evaluate(ws, TRACKS_ERROR_SNAPSHOT)
+    console.log(`\n[R3] 捕获的 DOM（专辑刚失败过，切到曲目表）:\n${JSON.stringify(r3, null, 2)}`)
+
+    console.log('\n[R3] 断言（专辑的错误只在专辑页）:')
+    assert('R3：曲目表上的错误是【曲目自己】那一格（不是专辑的）',
+      r3.errorText === '加载失败：mock 参数错误' && r3.banner === null, `${r3.errorText} | ${r3.banner}`)
+    // 分槽之前：loadAlbums 失败置位的 error 会让曲目表弹出「加载失败：mock 相册炸了」，
+    // 而它的「重试」打的是 loadTracks——清了专辑的错误，却没有重试专辑。
+
+    // ---- R1(c)：专辑页的「重试」真的恢复（且不依赖曲目那一格被清） ----
+    await clickNav(ws, '专辑')
+    await waitFor(ws, `document.querySelector('.view-error') !== null`, 12_000)
+    const albumCallsBeforeRetry = seen.albumList
+    failAlbumList = false
+    await evaluate(ws, `document.querySelector('.retry').click(); true`)
+    const albumRecovered = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS}`, 15_000)
+    const r1c = await evaluate(ws, CARD_VIEW_SNAPSHOT)
+    console.log(`\n[R1(c)] 捕获的 DOM（点专辑页的「重试」之后）:\n${JSON.stringify(r1c, null, 2)}`)
+    console.log(`mock 收到的 album/list: ${seen.albumList} 次（点重试前是 ${albumCallsBeforeRetry} 次）`)
+
+    console.log('\n[R1(c)] 断言（专辑页的重试是活的）:')
+    assert('R1(c)：点「重试」确实又发了一次 /album/list（按钮不是摆设）',
+      seen.albumList > albumCallsBeforeRetry, `${albumCallsBeforeRetry} → ${seen.albumList}`)
+    assert(`R1(c)：重试后真的恢复了 ${TOTAL_ALBUMS} 张专辑卡片`, albumRecovered === true && r1c.cardCount === TOTAL_ALBUMS, r1c.cardCount)
+    assert('R1(c)：恢复后专辑页无错误、无提示条', r1c.errorBox === null && r1c.banner === null, `${r1c.errorBox} | ${r1c.banner}`)
+    assert('R1(c)：恢复后首张卡片是「测试专辑 01」', r1c.firstCardName === '测试专辑 01', r1c.firstCardName)
+    assert('R1(c)：曲目那一格没有被顺手清掉（它没被重试过，切回去还得看得见）',
+      (await evaluate(ws, `document.querySelector('.view-error') === null && document.querySelector('.album-card') !== null`)) === true)
+
+    // ---- R1(b)：曲目的失败在「用户已经看着专辑网格」时落地，网格必须还在 ----
+    // 这是共用一个 error 槽位时最刺眼的一幕：用户正看着 12 张卡片，
+    // 一次曲目失败（这里刻意让响应晚 2.5 秒落地）就把网格替换成了一行红字。
+    slowFailNextTrackList = 2500
+    await clickNav(ws, '全部曲目')   // 重挂载 → loadTracks(1)：「发出去了，但还没落地」
+    await sleep(400)                 // 等这个请求真的发出去（它此刻在飞）
+    await clickNav(ws, '专辑')       // /album/list 是好的，网格很快渲染出来
+    const gridReady = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS}`, 12_000)
+
+    // 网格渲染出来之后、失败落地之前，在首卡上打个标记：
+    // 「还是同一个 DOM 节点」比「卡片数还是 12」更硬——重新挂载出来的网格
+    // 卡片数也是 12，但拿不到这个标记。标记必须打在这里：
+    // 一旦切走视图，网格整个被卸载，标记跟着 DOM 一起没了。
+    const marked = await evaluate(ws, `(() => {
+      const c = document.querySelector('.album-card')
+      if (c) c.dataset.probe = 'r1b-marker'
+      return !!c
+    })()`)
+    assert('R1(b) 前置：网格首卡已打上标记（此刻失败还没落地）', marked === true)
+
+    const r1bBefore = await evaluate(ws, CARD_VIEW_SNAPSHOT)
+    const failureLanded = await waitForMock(() => seen.trackSlowFailed > 0, 12_000)
+    await sleep(200)   // 让渲染进程把这次失败响应处理完
+    const r1bAfter = await evaluate(ws, CARD_VIEW_SNAPSHOT)
+    console.log(`\n[R1(b)] 曲目的失败响应落地【前】:\n${JSON.stringify(r1bBefore, null, 2)}`)
+    console.log(`\n[R1(b)] 曲目的失败响应落地【后】:\n${JSON.stringify(r1bAfter, null, 2)}`)
+    console.log(`mock 侧: 慢失败的曲目请求 ${seen.trackSlowRequested} 次、失败响应已发出 ${seen.trackSlowFailed} 次`)
+
+    console.log('\n[R1(b)] 断言（曲目失败落地，专辑网格必须纹丝不动）:')
+    assert('R1(b)：慢失败的曲目请求确实发出去了', seen.trackSlowRequested === 1, seen.trackSlowRequested)
+    assert('R1(b)：网格在失败落地【之前】已经渲染完成（否则这个交错什么都没证明）',
+      gridReady === true && r1bBefore.cardCount === TOTAL_ALBUMS && r1bBefore.firstCardMarker === 'r1b-marker',
+      `${r1bBefore.cardCount} / ${r1bBefore.firstCardMarker}`)
+    assert('R1(b)：曲目的失败响应确实已经落地（落地后才做下面的断言）', failureLanded === true, seen.trackSlowFailed)
+    assert('R1(b)：失败落地后专辑网格仍是 12 张卡片', r1bAfter.cardCount === TOTAL_ALBUMS, r1bAfter.cardCount)
+    assert('R1(b)：专辑页没有出现整屏错误 / 提示条', r1bAfter.errorBox === null && r1bAfter.banner === null, `${r1bAfter.errorBox} | ${r1bAfter.banner}`)
+    assert('R1(b)：首卡是同一个 DOM 节点（网格没有被换掉再重建）', r1bAfter.firstCardMarker === 'r1b-marker', r1bAfter.firstCardMarker)
+    assert('R1(b)：专辑页此时也没有在 loading（不是「刚好还没渲染」）', r1bAfter.loading === null, r1bAfter.loading)
+    assert('R1(b)：卡片数、首卡名都在（网格内容完好）',
+      r1bAfter.firstCardName === '测试专辑 01' && r1bAfter.count === `${TOTAL_ALBUMS} 张`, `${r1bAfter.firstCardName} / ${r1bAfter.count}`)
+
+    // ---- R1(a)：/track/list 一直坏着，点「专辑」必须渲染网格（而不是错误） ----
+    // 先把「曲目那一格确实坏着」变成看得见的事实，再切过去。
+    await clickNav(ws, '全部曲目')
+    const tracksStillBroken = await waitFor(ws, `document.querySelector('.view-error') !== null`, 12_000)
+    const r1aTracks = await evaluate(ws, TRACKS_ERROR_SNAPSHOT)
+    await clickNav(ws, '专辑')
+    const r1aGrid = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS}`, 12_000)
+    const r1a = await evaluate(ws, CARD_VIEW_SNAPSHOT)
+    console.log(`\n[R1(a)] 切到专辑页【之前】的曲目页:\n${JSON.stringify(r1aTracks, null, 2)}`)
+    console.log(`\n[R1(a)] 切到专辑页【之后】:\n${JSON.stringify(r1a, null, 2)}`)
+
+    console.log('\n[R1(a)] 断言（/track/list 坏着，专辑页照样能进）:')
+    assert('R1(a)：此时曲目页确实处于失败态（前置条件成立）',
+      tracksStillBroken === true && r1aTracks.errorText === '加载失败：mock 参数错误', r1aTracks.errorText)
+    assert('R1(a)：点「专辑」渲染出的是网格而不是错误屏', r1aGrid === true && r1a.errorBox === null, `${r1aGrid} | ${r1a.errorBox}`)
+    assert(`R1(a)：网格内容完整（${TOTAL_ALBUMS} 张、首卡正确）`,
+      r1a.cardCount === TOTAL_ALBUMS && r1a.firstCardName === '测试专辑 01', `${r1a.cardCount} / ${r1a.firstCardName}`)
+    assert('R1(a)：专辑页不显示曲目的错误（两格错误互不干扰）',
+      r1a.errorBox === null && r1a.banner === null, `${r1a.errorBox} | ${r1a.banner}`)
+
+    // ---- R2：加载成功但库是空的 → 暂无专辑（不是永远的「加载中…」） ----
+    emptyAlbums = true
+    await clickNav(ws, '艺术家')   // 顺带证明：曲目坏着的时候艺术家页也进得去（R1 的第三条后果）
+    const artistPageReachable = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ARTISTS}`, 12_000)
+    await clickNav(ws, '专辑')
+    const emptyShown = await waitFor(ws, `document.querySelector('.view-empty') !== null`, 12_000)
+    const r2 = await evaluate(ws, CARD_VIEW_SNAPSHOT)
+    console.log(`\n[R2] 捕获的 DOM（/album/list 成功但返回空列表）:\n${JSON.stringify(r2, null, 2)}`)
+    emptyAlbums = false
+
+    console.log('\n[R2] 断言（空库与「还没加载」必须分开）:')
+    assert('R1：/track/list 坏着的时候艺术家页照样进得去', artistPageReachable === true)
+    assert('R2：加载成功且为空 → 显示「暂无专辑」', emptyShown === true && r2.empty === '暂无专辑', r2.empty)
+    assert('R2：不再永远显示「加载中…」', r2.loading === null, r2.loading)
+    assert('R2：空库不是错误态', r2.errorBox === null && r2.banner === null, `${r2.errorBox} | ${r2.banner}`)
+    assert('R2：空库确实没有卡片', r2.cardCount === 0, r2.cardCount)
+
+    // ---- 7. 回到曲目表，关掉失败开关，点「重试」应能恢复 ----
+    await clickNav(ws, '全部曲目')
     await waitFor(ws, `document.querySelector('.view-error') !== null && document.querySelector('.sidebar') !== null`, 12_000)
 
-    // ---- 7. 关掉失败开关，点「重试」应能恢复 ----
     failTrackList = false
     await evaluate(ws, `document.querySelector('.retry').click(); true`)
     const recovered = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
@@ -832,7 +1126,7 @@ try {
     assert('恢复后总数正确', finalSnapshot.count === `${TOTAL_TRACKS} 首`, finalSnapshot.count)
     assert('恢复后渲染进程 localStorage / sessionStorage 仍为空', finalSnapshot.localStorage === 0 && finalSnapshot.sessionStorage === 0, `${finalSnapshot.localStorage}/${finalSnapshot.sessionStorage}`)
 
-    await finishMode('侧边栏可切换内容区（曲目/专辑/艺术家），登出走 authStore.logout()→libraryStore.reset()')
+    await finishMode('侧边栏可切换内容区（曲目/专辑/艺术家），三资源错误分槽，登出走 authStore.logout()→libraryStore.reset()')
   }
 
   // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，

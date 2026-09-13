@@ -20,6 +20,10 @@ export function Sidebar() {
           <button
             key={it.key}
             className={`sidebar-item${section === it.key ? ' sidebar-item--active' : ''}`}
+            // `sidebar-item--active` 只是视觉的：屏幕阅读器从这一串 <button> 里
+            // 听不出哪个是「当前所在」。aria-current="page" 是这个语义的标准表达，
+            // 未选中的项不写这个属性（而不是写 "false"）。
+            aria-current={section === it.key ? 'page' : undefined}
             onClick={() => setSection(it.key)}
           >
             {it.label}

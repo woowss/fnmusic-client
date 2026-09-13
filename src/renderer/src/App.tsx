@@ -18,9 +18,9 @@ export default function App() {
     <div className="app-shell">
       <div className="app-body">
         <Sidebar />
-        <main className="content-area">
-          <ContentArea />
-        </main>
+        {/* 滚动容器 `.content-area` 在 ContentArea 内部：分区切换时要归零 scrollTop，
+            只有拿到那个节点的地方做得到（见 ContentArea 的注释）。 */}
+        <ContentArea />
       </div>
     </div>
   )

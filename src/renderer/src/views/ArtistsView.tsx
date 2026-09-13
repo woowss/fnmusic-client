@@ -1,16 +1,43 @@
 import { useEffect } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
 import { CoverImage } from '../components/CoverImage'
+import { LoadError } from '../components/LoadError'
 
 export function ArtistsView() {
-  const { artists, loadArtists, error } = useLibraryStore()
+  // 同 AlbumsView：只读艺术家自己那一格 error / loading。
+  const { artists, artistsLoading, artistsError, loadArtists } = useLibraryStore()
 
   useEffect(() => {
     void loadArtists()
   }, [loadArtists])
 
-  if (error) return <div className="view-error">加载失败：{error}</div>
-  if (artists.length === 0) return <div className="view-loading">加载中…</div>
+  const retry = () => void loadArtists()
+
+  // R4：一位都没有时才是整屏错误 + 重试；已有卡片时错误降级为行内提示条。
+  if (artistsError && artists.length === 0) {
+    return (
+      <div>
+        <header className="view-header">
+          <h2>艺术家</h2>
+        </header>
+        <LoadError className="view-error" message={artistsError} disabled={artistsLoading} onRetry={retry} />
+      </div>
+    )
+  }
+
+  // R2：「还没加载」与「加载完了但是空的」必须分开。
+  if (artists.length === 0) {
+    return (
+      <div>
+        <header className="view-header">
+          <h2>艺术家</h2>
+        </header>
+        {artistsLoading
+          ? <div className="view-loading">加载中…</div>
+          : <div className="view-empty">暂无艺术家</div>}
+      </div>
+    )
+  }
 
   return (
     <div>
@@ -18,6 +45,14 @@ export function ArtistsView() {
         <h2>艺术家</h2>
         <span className="view-count">{artists.length} 位</span>
       </header>
+      {artistsError && (
+        <LoadError
+          className="view-error-banner"
+          message={artistsError}
+          disabled={artistsLoading}
+          onRetry={retry}
+        />
+      )}
       <div className="album-grid">
         {artists.map((a) => (
           <div className="album-card" key={a.guid}>

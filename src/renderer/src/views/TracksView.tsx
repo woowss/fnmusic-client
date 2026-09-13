@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
 import { CoverImage } from '../components/CoverImage'
+import { LoadError } from '../components/LoadError'
 
 function formatDuration(ms: number): string {
   const total = Math.round(ms / 1000)
@@ -9,34 +10,8 @@ function formatDuration(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-/**
- * 加载失败提示。
- *
- * 两种形态共用一套：一行都没加载出来时是整屏错误（className="view-error"），
- * 已有行时是表格上方的行内提示条（className="view-error-banner"）。
- *
- * 两种形态都**必须**带「重试」按钮：error 只会在新的 loadTracks 调用里被清掉，
- * 没有按钮用户就只能重启应用。开机时 NAS 不可达（第 1 页就失败）是最常见的失败，
- * 恰恰是最需要重试的那种。
- */
-function LoadError({ className, message, disabled, onRetry }: {
-  className: string
-  message: string
-  disabled: boolean
-  onRetry: () => void
-}) {
-  return (
-    <div className={className} role="alert">
-      <span className="view-error-text">加载失败：{message}</span>
-      <button className="retry" onClick={onRetry} disabled={disabled}>
-        重试
-      </button>
-    </div>
-  )
-}
-
 export function TracksView() {
-  const { tracks, tracksTotal, tracksLoading, lastPage, error, loadTracks } = useLibraryStore()
+  const { tracks, tracksTotal, tracksLoading, lastPage, tracksError, loadTracks } = useLibraryStore()
 
   useEffect(() => {
     void loadTracks(1)
@@ -57,13 +32,17 @@ export function TracksView() {
   // 于是页头会显示「全部曲目 0 首」，紧挨着下面那句「加载失败」——
   // 读起来像「你的曲库是空的」，而不是「这次请求没成功」。
   // 0 是「还没加载到」，不是「库里没有」。
-  if (error && !hasRows) {
+  //
+  // 读的是 `tracksError` 而不是三资源共用的那个槽位：专辑/艺术家失败
+  // 不该在这个表上弹提示条——它的「重试」打的是 loadTracks，
+  // 只会清掉别人的错误却重试不了别人（R3）。
+  if (tracksError && !hasRows) {
     return (
       <div className="tracks-view">
         <header className="view-header">
           <h2>全部曲目</h2>
         </header>
-        <LoadError className="view-error" message={error} disabled={tracksLoading} onRetry={retry} />
+        <LoadError className="view-error" message={tracksError} disabled={tracksLoading} onRetry={retry} />
         {tracksLoading && <div className="view-loading">加载中…</div>}
       </div>
     )
@@ -76,10 +55,10 @@ export function TracksView() {
         <span className="view-count">{tracksTotal} 首</span>
       </header>
 
-      {error && (
+      {tracksError && (
         <LoadError
           className="view-error-banner"
-          message={error}
+          message={tracksError}
           disabled={tracksLoading}
           onRetry={retry}
         />

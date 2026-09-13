@@ -148,7 +148,10 @@ input {
 }
 
 .view-count,
-.view-loading {
+.view-loading,
+/* 「加载完了但是空的」也走这一条：它和「加载中」是并列的两种空列表形态，
+   样式相同（次要的灰字），只有文案不同。 */
+.view-empty {
   color: var(--text-dim);
   font-size: 13px;
 }

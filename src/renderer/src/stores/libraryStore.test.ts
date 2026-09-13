@@ -174,7 +174,7 @@ describe('libraryStore.loadTracks', () => {
     expect(s.lastPage).toBe(1)
     expect(s.tracksTotal).toBe(1066)
     expect(s.tracksLoading).toBe(false)
-    expect(s.error).toBeNull()
+    expect(s.tracksError).toBeNull()
 
     // lastPage 必须仍是 1：下一次翻页要打第 2 页。若被污染成 2，
     // 这里会跳过 B 的第 101–200 首直接去取第 3 页。
@@ -241,13 +241,13 @@ describe('libraryStore.loadTracks', () => {
     // error 变成「A 服务器的 ipc 通道挂了」，同时 tracksLoading 被清成 false。
     // 后者更隐蔽：它是新会话那次请求的 loading，清掉等于把在途守卫解除、
     // 把「加载更多」重新放出来，用户会在 B 还没加载完时看到 A 的错误。
-    expect(useLibraryStore.getState().error).toBeNull()
+    expect(useLibraryStore.getState().tracksError).toBeNull()
     expect(useLibraryStore.getState().tracksLoading).toBe(true)
 
     bPage1.resolve(page('B', 1))
     await inFlightB
     const s = useLibraryStore.getState()
-    expect(s.error).toBeNull()
+    expect(s.tracksError).toBeNull()
     expect(s.tracksLoading).toBe(false)
     expect(s.tracks[0]?.title).toBe('B 曲目 0001')
   })
@@ -263,7 +263,7 @@ describe('libraryStore.loadTracks', () => {
 
     const failed = useLibraryStore.getState()
     expect(failed.tracksLoading).toBe(false)
-    expect(failed.error).toBe('ipc 通道挂了')
+    expect(failed.tracksError).toBe('ipc 通道挂了')
     expect(failed.tracks).toHaveLength(0)
 
     // 修复前 loading 停在 true：在途守卫会把之后每一次加载都挡回去，
@@ -271,7 +271,7 @@ describe('libraryStore.loadTracks', () => {
     mode = 'ok'
     await useLibraryStore.getState().loadTracks(1)
     const recovered = useLibraryStore.getState()
-    expect(recovered.error).toBeNull()
+    expect(recovered.tracksError).toBeNull()
     expect(recovered.tracksLoading).toBe(false)
     expect(recovered.tracks).toHaveLength(PAGE_SIZE)
     expect(recovered.lastPage).toBe(1)
@@ -281,7 +281,7 @@ describe('libraryStore.loadTracks', () => {
     installTracks(async () => { throw '通道没了' })
     await useLibraryStore.getState().loadTracks(1)
     expect(useLibraryStore.getState().tracksLoading).toBe(false)
-    expect(useLibraryStore.getState().error).toBe('通道没了')
+    expect(useLibraryStore.getState().tracksError).toBe('通道没了')
   })
 
   it('R1/R2：失败响应本身不改页码，重试仍打同一页', async () => {
@@ -295,7 +295,7 @@ describe('libraryStore.loadTracks', () => {
 
     await useLibraryStore.getState().loadTracks(1)
     await useLibraryStore.getState().loadTracks(2)
-    expect(useLibraryStore.getState().error).toBe('mock 第 2 页瞬断')
+    expect(useLibraryStore.getState().tracksError).toBe('mock 第 2 页瞬断')
     expect(useLibraryStore.getState().lastPage).toBe(1)
     expect(useLibraryStore.getState().tracksLoading).toBe(false)
 
@@ -342,7 +342,7 @@ describe('libraryStore.reset', () => {
     expect(s.tracks).toEqual([])
     expect(s.tracksTotal).toBe(0)
     expect(s.lastPage).toBe(0)
-    expect(s.error).toBeNull()
+    expect(s.tracksError).toBeNull()
     expect(s.tracksLoading).toBe(false)
   })
 })
@@ -390,7 +390,7 @@ describe('libraryStore.loadAlbums / loadArtists', () => {
     aAlbums.resolve({ ok: false, error: { kind: 'server', code: 100002, status: null, message: 'A 服务器炸了' } })
     await inFlight
 
-    expect(useLibraryStore.getState().error).toBeNull()
+    expect(useLibraryStore.getState().albumsError).toBeNull()
   })
 
   it('R15：invoke 被拒时留下可见的错误，而不是一声不响地空着', async () => {
@@ -400,10 +400,173 @@ describe('libraryStore.loadAlbums / loadArtists', () => {
     })
 
     await useLibraryStore.getState().loadAlbums()
-    expect(useLibraryStore.getState().error).toBe('相册通道挂了')
+    expect(useLibraryStore.getState().albumsError).toBe('相册通道挂了')
 
     useLibraryStore.getState().reset()
     await useLibraryStore.getState().loadArtists()
-    expect(useLibraryStore.getState().error).toBe('艺术家通道没了')
+    expect(useLibraryStore.getState().artistsError).toBe('艺术家通道没了')
+  })
+})
+
+/** 让已经排上队的微任务（补发请求那种「不 await 的调用」）跑完 */
+async function settle(ticks = 30): Promise<void> {
+  for (let i = 0; i < ticks; i++) await new Promise((r) => setTimeout(r, 0))
+}
+
+/**
+ * 错误槽位按资源分开（R1）与 loading 标志（R2）。
+ *
+ * 共用一个 `error` 的三种后果，这里钉住最致命的那条：
+ * **只要 `/track/list` 坏掉，专辑与艺术家两页就永远进不去**——
+ * 两个视图读的是同一个槽位，而只有 `loadTracks` 会清它。
+ */
+describe('libraryStore 的错误分槽（R1）与 loading（R2）', () => {
+  it('R1：三个加载器各写各的槽位，同时失败互不覆盖', async () => {
+    installLibrary({
+      tracks: async () => failure('曲目炸了'),
+      albums: async () => ({ ok: false, error: { kind: 'server', code: 100002, status: null, message: '专辑炸了' } }),
+      artists: async () => { throw new Error('艺术家通道挂了') },
+    })
+
+    await useLibraryStore.getState().loadTracks(1)
+    await useLibraryStore.getState().loadAlbums()
+    await useLibraryStore.getState().loadArtists()
+
+    const s = useLibraryStore.getState()
+    expect(s.tracksError).toBe('曲目炸了')
+    expect(s.albumsError).toBe('专辑炸了')
+    expect(s.artistsError).toBe('艺术家通道挂了')
+  })
+
+  it('R1：曲目坏掉时专辑照样加载成功（分槽前这一页永远显示曲目的错误）', async () => {
+    installLibrary({
+      tracks: async () => failure('曲目炸了'),
+      albums: async () => paged([album('A', 1), album('A', 2)]),
+    })
+
+    await useLibraryStore.getState().loadTracks(1)
+    expect(useLibraryStore.getState().tracksError).toBe('曲目炸了')
+
+    // NAS 恢复后用户点「专辑」：请求成功，页面上就不能再有错误。
+    await useLibraryStore.getState().loadAlbums()
+    const s = useLibraryStore.getState()
+    expect(s.albums).toHaveLength(2)
+    expect(s.albumsError).toBeNull()
+    // 曲目自己那一格不受影响：切回曲目页时那个错误还在（它没被重试过）。
+    expect(s.tracksError).toBe('曲目炸了')
+  })
+
+  it('R1：专辑重试成功只清自己那一格，曲目的错误原样保留', async () => {
+    let albumOk = false
+    installLibrary({
+      tracks: async () => failure('曲目炸了'),
+      albums: async () => (albumOk
+        ? paged([album('A', 1)])
+        : { ok: false, error: { kind: 'server', code: 100002, status: null, message: '专辑炸了' } }),
+    })
+
+    await useLibraryStore.getState().loadTracks(1)
+    await useLibraryStore.getState().loadAlbums()
+    expect(useLibraryStore.getState().albumsError).toBe('专辑炸了')
+
+    // 视图上的「重试」就是再调一次 loadAlbums
+    albumOk = true
+    await useLibraryStore.getState().loadAlbums()
+
+    const s = useLibraryStore.getState()
+    expect(s.albumsError).toBeNull()
+    expect(s.albums).toHaveLength(1)
+    // 分槽前这里是 null：专辑的重试顺手把曲目的错误擦掉了，
+    // 而曲目页的「重试」又会把专辑的错误擦掉——两边互相清对方的错误。
+    expect(s.tracksError).toBe('曲目炸了')
+  })
+
+  it('R2：albumsLoading / artistsLoading 出发时置位、落地后复位（成功与失败两条路）', async () => {
+    const albums = deferred<Result<Paged<Album>>>()
+    installLibrary({
+      albums: () => albums.promise,
+      artists: async () => { throw new Error('艺术家通道挂了') },
+    })
+
+    const inFlight = useLibraryStore.getState().loadAlbums()
+    expect(useLibraryStore.getState().albumsLoading).toBe(true)
+
+    albums.resolve({ ok: false, error: { kind: 'server', code: 100002, status: null, message: '专辑炸了' } })
+    await inFlight
+    // 失败也要复位：停在 true 的话视图会永远显示「加载中…」，
+    // 而不是「加载失败 + 重试」。
+    expect(useLibraryStore.getState().albumsLoading).toBe(false)
+
+    await useLibraryStore.getState().loadArtists()
+    expect(useLibraryStore.getState().artistsLoading).toBe(false)
+    expect(useLibraryStore.getState().artistsError).toBe('艺术家通道挂了')
+
+    useLibraryStore.getState().reset()
+    expect(useLibraryStore.getState().albumsLoading).toBe(false)
+    expect(useLibraryStore.getState().artistsLoading).toBe(false)
+  })
+})
+
+/**
+ * R6：切回「全部曲目」必须回到第 1 页。
+ *
+ * `TracksView` 重挂载时发的是 `loadTracks(1)`，而它会被在途守卫丢掉
+ * （用户刚点过「加载更多」，第 2 页还在飞）——列表就停在第 N 页。
+ */
+describe('libraryStore 的待补发「重新开始」（R6）', () => {
+  it('R6：被在途守卫丢掉的 loadTracks(1) 会在在飞的那次落地后补发，列表回到第 1 页', async () => {
+    const page2 = deferred<Result<Paged<Track>>>()
+    const seen: number[] = []
+    installTracks(async (pageNo) => {
+      seen.push(pageNo)
+      return pageNo === 2 ? page2.promise : page('A', pageNo)
+    })
+
+    await useLibraryStore.getState().loadTracks(1)
+    const inFlight = useLibraryStore.getState().loadTracks(2) // 「加载更多」，在飞
+    // 用户立刻切到「专辑」再切回来：重挂载 → loadTracks(1)
+    await useLibraryStore.getState().loadTracks(1)
+
+    // 守卫仍然拦得住：没有为此多发一个请求（R3 的不变量不能破）
+    expect(seen).toEqual([1, 2])
+    expect(useLibraryStore.getState().tracksLoading).toBe(true)
+
+    page2.resolve(page('A', 2))
+    await inFlight
+    // 补发的那次现在才发出去（此刻 loading 已复位，不会再被守卫挡下）
+    await settle()
+
+    expect(seen).toEqual([1, 2, 1])
+    const s = useLibraryStore.getState()
+    expect(s.lastPage).toBe(1)
+    expect(s.tracks).toHaveLength(PAGE_SIZE)
+    expect(s.tracks[0]?.title).toBe('A 曲目 0001')
+    expect(s.tracks.at(-1)?.title).toBe('A 曲目 0100')
+    expect(s.tracksLoading).toBe(false)
+  })
+
+  it('R6：reset() 作废待补发的「重新开始」，旧响应落地也不补发', async () => {
+    const page2 = deferred<Result<Paged<Track>>>()
+    const seen: number[] = []
+    installTracks(async (pageNo) => {
+      seen.push(pageNo)
+      return pageNo === 2 ? page2.promise : page('A', pageNo)
+    })
+
+    await useLibraryStore.getState().loadTracks(1)
+    const inFlight = useLibraryStore.getState().loadTracks(2)
+    await useLibraryStore.getState().loadTracks(1) // 记下待补发
+
+    useLibraryStore.getState().reset() // 登出
+    page2.resolve(page('A', 2))
+    await inFlight
+    await settle()
+
+    // 补发的是上一个会话的意图，必须被 reset() 一并作废
+    expect(seen).toEqual([1, 2])
+
+    await useLibraryStore.getState().loadTracks(1)
+    expect(seen).toEqual([1, 2, 1])
+    expect(useLibraryStore.getState().lastPage).toBe(1)
   })
 })
