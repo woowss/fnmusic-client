@@ -4,10 +4,12 @@ import type { LoginInput } from '../src/shared/types'
 import { IPC } from '../src/shared/ipc'
 
 // 必须在导入被测模块之前 mock（vitest 会把 vi.mock 提到 import 之上）。
-// electron 只被用到 ipcMain.handle，把注册下来的 handler 原样收进 Map 就能
-// 在主进程之外把「通道 ↔ 方法」的映射逐条走一遍。
+// electron 只被用到 ipcMain.handle / ipcMain.on，把注册下来的回调原样收进
+// Map 就能在主进程之外把「通道 ↔ 方法」的映射逐条走一遍。
 const mocked = vi.hoisted(() => ({
   handlers: new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
+  /** ipcMain.on 注册的下行监听器（system:nowPlaying 这类只上报不回值的通道） */
+  listeners: new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
 }))
 
 vi.mock('electron', () => ({
@@ -15,12 +17,16 @@ vi.mock('electron', () => ({
     handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
       mocked.handlers.set(channel, fn)
     },
+    on: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => {
+      mocked.listeners.set(channel, fn)
+    },
   },
 }))
 
 import { registerIpc } from '../src/main/ipc'
+import type { NowPlayingInfo } from '../src/main/ipc'
 
-/** 被测的 8 条通道。IPC 里另有 playerCommand / systemNowPlaying，本任务（Task 12）无 handler。 */
+/** 被测的 8 条 handle 通道。 */
 const HANDLED_CHANNELS = [
   IPC.authStatus,
   IPC.authLogin,
@@ -76,8 +82,19 @@ const CASES: Array<{ channel: string; method: string; args: unknown[]; passesRes
   { channel: IPC.playerStream, method: 'streamUrl', args: ['t1'], passesResult: true },
 ]
 
+/** 渲染进程上报的一份「正在播放」信息（全是假数据） */
+const NOW_PLAYING: NowPlayingInfo = {
+  title: '测试曲目 0001',
+  artist: '歌手丙',
+  album: '测试专辑 1',
+  playing: true,
+}
+
 describe('registerIpc', () => {
-  beforeEach(() => { mocked.handlers.clear() })
+  beforeEach(() => {
+    mocked.handlers.clear()
+    mocked.listeners.clear()
+  })
 
   it('注册的通道集合恰好是这 8 条', () => {
     registerIpc(stubApp().app)
@@ -102,6 +119,38 @@ describe('registerIpc', () => {
     const { app, calls } = stubApp()
     registerIpc(app)
     for (const name of Object.keys(calls)) expect(calls[name]).toHaveLength(0)
+  })
+
+  // ---- system:nowPlaying（单向下行） ----
+  // 这条通道没有 handle，只有 on：渲染进程 send 出来之后没人接的话，
+  // preload 里的 setNowPlaying 就是一个静默空操作——托盘提示永远不更新，
+  // 而任何一侧都不会报错。
+  it('system:nowPlaying 是 on（只上报不回值），且只订阅这一条', () => {
+    registerIpc(stubApp().app)
+    expect([...mocked.listeners.keys()]).toEqual([IPC.systemNowPlaying])
+    // 不能顺手把它注册成 handle：那会让 preload 的 send 落进一个没人 await 的 Promise
+    expect(mocked.handlers.has(IPC.systemNowPlaying)).toBe(false)
+  })
+
+  it('收到 nowPlaying 时把 info 原样交给 hooks.onNowPlaying', () => {
+    const received: NowPlayingInfo[] = []
+    registerIpc(stubApp().app, { onNowPlaying: (info) => received.push(info) })
+
+    mocked.listeners.get(IPC.systemNowPlaying)?.({}, NOW_PLAYING)
+
+    expect(received).toEqual([NOW_PLAYING])
+  })
+
+  it('没接 hook 时收到 nowPlaying 也不抛（可选回调，主进程可以只关心播放）', () => {
+    const { app } = stubApp()
+    registerIpc(app)
+    expect(() => mocked.listeners.get(IPC.systemNowPlaying)?.({}, NOW_PLAYING)).not.toThrow()
+  })
+
+  it('注册本身不推送任何 nowPlaying（不接 hook 时也不会凭空造一条）', () => {
+    const received: NowPlayingInfo[] = []
+    registerIpc(stubApp().app, { onNowPlaying: (info) => received.push(info) })
+    expect(received).toHaveLength(0)
   })
 
   it('通道名字面量没被改（主进程与 preload 共用同一份常量，改坏了是静默 pending）', () => {

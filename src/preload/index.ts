@@ -26,6 +26,15 @@ const bridge = {
   },
   player: {
     streamUrl: (guid: string): Promise<Result<string>> => ipcRenderer.invoke(IPC.playerStream, guid),
+    // 主进程 → 渲染进程的下行指令（托盘菜单、全局媒体键）。
+    // 返回取消订阅函数而不是 void：React 的 effect 在开发模式下会跑两遍
+    // （StrictMode），不退订就会挂上两个监听器，按一次媒体键 toggle 两次
+    // ——听感上就是「按了没反应」。
+    onCommand: (cb: (cmd: 'toggle' | 'next' | 'prev') => void): (() => void) => {
+      const listener = (_e: unknown, cmd: 'toggle' | 'next' | 'prev'): void => cb(cmd)
+      ipcRenderer.on(IPC.playerCommand, listener)
+      return () => { ipcRenderer.off(IPC.playerCommand, listener) }
+    },
   },
   system: {
     setNowPlaying: (info: { title: string; artist: string; album: string; playing: boolean }): void => {

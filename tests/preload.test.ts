@@ -10,6 +10,8 @@ const mocked = vi.hoisted(() => {
   const exposed = new Map<string, unknown>()
   const invokes: Array<{ channel: string; args: unknown[] }> = []
   const sends: Array<{ channel: string; args: unknown[] }> = []
+  /** 挂在某条通道上的监听器（ipcRenderer.on 的实参，原样存下来） */
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
   const ipcRenderer = {
     invoke: (channel: string, ...args: unknown[]) => {
       invokes.push({ channel, args })
@@ -18,9 +20,22 @@ const mocked = vi.hoisted(() => {
     send: (channel: string, ...args: unknown[]) => {
       sends.push({ channel, args })
     },
+    on: (channel: string, fn: (...args: unknown[]) => void) => {
+      const set = listeners.get(channel) ?? new Set()
+      set.add(fn)
+      listeners.set(channel, set)
+    },
+    off: (channel: string, fn: (...args: unknown[]) => void) => {
+      listeners.get(channel)?.delete(fn)
+    },
   }
-  return { exposed, invokes, sends, ipcRenderer }
+  return { exposed, invokes, sends, listeners, ipcRenderer }
 })
+
+/** 模拟主进程往某条通道推一条消息 */
+function emit(channel: string, ...args: unknown[]): void {
+  for (const fn of mocked.listeners.get(channel) ?? []) fn({}, ...args)
+}
 
 vi.mock('electron', () => ({
   contextBridge: {
@@ -70,10 +85,10 @@ describe('preload 桥面', () => {
   })
 
   it('桥面上每一个叶子都是我们包装出来的函数', () => {
-    // 只数叶子（非对象值）：4 组共 9 个方法。
+    // 只数叶子（非对象值）：4 组共 10 个方法。
     // 数量写死是为了挡住「把某个内部对象/模块整块挂上来」这类改动。
     const leaves = valuesDeep(bridge).filter((v) => typeof v !== 'object' || v === null)
-    expect(leaves).toHaveLength(9)
+    expect(leaves).toHaveLength(10)
     for (const leaf of leaves) expect(typeof leaf).toBe('function')
   })
 
@@ -104,5 +119,48 @@ describe('preload 桥面', () => {
 
     expect(mocked.sends).toEqual([{ channel: IPC.systemNowPlaying, args: [info] }])
     expect(mocked.invokes).toHaveLength(0)
+  })
+
+  // ---- player.onCommand（主进程 → 渲染进程的下行指令） ----
+  describe('player.onCommand', () => {
+    it('只订阅 player:command 这一条通道，且回调能收到主进程推来的指令', () => {
+      mocked.listeners.clear()
+      const got: string[] = []
+
+      bridge.player.onCommand((cmd) => got.push(cmd))
+
+      expect([...mocked.listeners.keys()]).toEqual([IPC.playerCommand])
+      emit(IPC.playerCommand, 'toggle')
+      emit(IPC.playerCommand, 'next')
+      emit(IPC.playerCommand, 'prev')
+      expect(got).toEqual(['toggle', 'next', 'prev'])
+    })
+
+    it('返回的取消订阅函数真的摘掉了监听器（否则同一指令会被处理两次）', () => {
+      mocked.listeners.clear()
+      const got: string[] = []
+
+      const off = bridge.player.onCommand((cmd) => got.push(cmd))
+      emit(IPC.playerCommand, 'toggle')
+      off()
+      emit(IPC.playerCommand, 'toggle')
+
+      expect(got).toEqual(['toggle'])
+      expect(mocked.listeners.get(IPC.playerCommand)?.size ?? 0).toBe(0)
+    })
+
+    // React 的 effect 在开发模式下跑两遍：不退订就是两个监听器，
+    // 按一次「下一首」= 连跳两首、按一次「播放/暂停」= 播放再暂停（听感上是没反应）。
+    it('退订之后再订阅能重新收到（StrictMode 的挂载 → 卸载 → 再挂载）', () => {
+      mocked.listeners.clear()
+      const got: string[] = []
+
+      const off1 = bridge.player.onCommand((cmd) => got.push(`1:${cmd}`))
+      off1()
+      bridge.player.onCommand((cmd) => got.push(`2:${cmd}`))
+      emit(IPC.playerCommand, 'next')
+
+      expect(got).toEqual(['2:next'])
+    })
   })
 })

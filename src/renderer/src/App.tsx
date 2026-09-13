@@ -1,5 +1,7 @@
 import { useEffect } from 'react'
 import { useAuthStore } from './stores/authStore'
+import { usePlayerStore } from './stores/playerStore'
+import { useNowPlayingReporter } from './hooks/useNowPlayingReporter'
 import { LoginView } from './views/LoginView'
 import { Sidebar } from './components/Sidebar'
 import { ContentArea } from './components/ContentArea'
@@ -12,6 +14,20 @@ export default function App() {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  // 主进程发来的播放指令（托盘菜单 / 全局媒体键）。
+  // 一律经 playerStore 走与界面按钮同一条路径——指令只描述「做什么」，
+  // 不做任何状态推断，免得两处各自维护一套播放状态。
+  useEffect(() => {
+    return window.fnmusic.player.onCommand((cmd) => {
+      const p = usePlayerStore.getState()
+      if (cmd === 'toggle') p.toggle()
+      else if (cmd === 'next') void p.next()
+      else void p.prev()
+    })
+  }, [])
+
+  useNowPlayingReporter()
 
   if (!status.loggedIn) return <LoginView />
 

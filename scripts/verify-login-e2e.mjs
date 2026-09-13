@@ -26,6 +26,7 @@
  *                                         failTrackList / failAlbumList / slowFailNextTrackList
  *                                         三个开关来造，见第 6 步之后的注释。
  *   PLAYER=1                            播放引擎 / 进度条 / 底部播放栏（Task 12）
+ *   SYSTEM=1                            全局媒体键 / 系统托盘 / playerCommand 往返（Task 13）
  *
  * PLAYER 模式的要害是**拖动进度条必须另发一次 Range 请求**——那正是 Task 6 本地代理
  * 存在的理由。mock 的 /music/api/v1/track/stream 会按 §4.1 的契约回 206 + Accept-Ranges
@@ -42,14 +43,38 @@
  *   - R5 / R7：进度条的键盘可达性与「拖动被取消」。
  *   - R8：队首按 ⏮ 必须重播当前曲目。
  *   - R9：seek 窗口内不许出现 bytes=0-（旧写法会把它忽略掉），并附判别力自检。
+ *
+ * SYSTEM 模式（Task 13）与上面几条都不同：托盘与全局媒体键长在**主进程和操作系统**里，
+ * 渲染进程的 CDP 一眼都看不到。所以这里额外给主进程开 `--inspect`，并用 CDP 的
+ * 兄弟协议（V8 inspector）在主进程里求值：
+ *
+ *   1. 托盘实例没法枚举，也就没法「读它的状态」。改从**真对象**上取证：
+ *      在主进程里给 Tray.prototype.setToolTip / setContextMenu / destroy 打一层
+ *      记录用的补丁——托盘模块之后每次 setNowPlaying 都会经过它们。于是
+ *      「systemNowPlaying 有没有真的走到托盘」变成 tools 上可读的事实，
+ *      而不必相信某个模块自报的字段。
+ *   2. 托盘菜单项无法用鼠标点（菜单属于 OS），但 MenuItem.click() 是它自己的
+ *      处理函数：程序化调用走的是**同一条** click 回调。这不是「模拟点击」，
+ *      它就是那个回调本身；真正的鼠标点击做不到，报告里如实说明。
+ *   3. 媒体键同理：globalShortcut 收不到合成按键，但注册结果
+ *      （globalShortcut.isRegistered）是真的 OS 注册状态。另外**故意**先起一个
+ *      进程把「播放/暂停」占住，验证「有加速器拿不到时应用照常启动」。
+ *   4. playerCommand 的往返是真的端到端：主进程 webContents.send → preload
+ *      监听器 → playerStore → <audio> 元素，全程用渲染进程的 CDP 断言。
  */
 
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
 
 const CDP_PORT = 9223
+/** SYSTEM 模式：主进程的 V8 inspector 端口（托盘 / 媒体键都在主进程里） */
+const INSPECT_PORT = 9224
+const ELECTRON = process.platform === 'win32'
+  ? 'node_modules/electron/dist/electron.exe'
+  : 'node_modules/.bin/electron'
 const FAKE_CODE = 'test-access-code'
 const FAKE_USER = 'testuser'
 const FAKE_PASS = 'test-password'
@@ -100,6 +125,28 @@ const SHELL_NAV = process.env.SHELL_NAV === '1'
  * 设 PLAYER=1 时跑 Task 12 的播放验证。
  */
 const PLAYER = process.env.PLAYER === '1'
+
+/**
+ * 设 SYSTEM=1 时跑 Task 13 的全局媒体键 / 系统托盘验证。
+ * 除渲染进程的 CDP 外，还会连主进程的 V8 inspector（--inspect），
+ * 以及先起一个「占着媒体键」的辅助进程。
+ */
+const SYSTEM = process.env.SYSTEM === '1'
+
+const PROBE_DIR = join(process.cwd(), 'probe-output')
+/** 主进程探针把自己观察到的东西落在这里（进程退出后由脚本读回来） */
+const SYSTEM_PROBE_FILE = join(PROBE_DIR, 'system-probe.json')
+/** 辅助进程：先它一步把「播放/暂停」媒体键占住，并把自己的结果写在这里 */
+const HOLDER_SCRIPT = join(PROBE_DIR, 'media-key-holder.cjs')
+const HOLDER_RESULT = join(PROBE_DIR, 'media-key-holder.json')
+
+const MEDIA_KEY_ACCELERATORS = ['MediaPlayPause', 'MediaPlay', 'MediaNextTrack', 'MediaPreviousTrack']
+
+/**
+ * 托盘菜单里固定不变的那几项（顺序即菜单顺序），分隔线也算一项。
+ * 菜单第一项是当前曲目，由 systemNowPlaying 上报后填进托盘，所以单独断言。
+ */
+const TRAY_MENU_TAIL = ['播放 / 暂停', '上一首', '下一首', 'separator', '显示主窗口', '退出']
 
 // ---------- 假音频（Task 12） ----------
 //
@@ -739,6 +786,115 @@ async function findPage() {
   return null
 }
 
+// ---------- 主进程 inspector（SYSTEM 模式） ----------
+
+/** 主进程的调试目标。它跟渲染进程的页面目标在**不同的端口**上。 */
+async function findMainTarget() {
+  for (let i = 0; i < 60; i++) {
+    await sleep(200)
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${INSPECT_PORT}/json`)).json()
+      if (list.length) return list[0]
+    } catch { /* 还没起来 */ }
+  }
+  return null
+}
+
+/**
+ * 在主进程里求值。
+ *
+ * `includeCommandLineAPI` 不能省：主进程的 V8 上下文里 `require` 是靠它注入的，
+ * 少了这个参数就只有 `ReferenceError: require is not defined`——
+ * 而报错信息完全不会提示你「参数忘了」，很容易以为是「主进程没法求值」。
+ */
+async function evalMain(mws, expression, timeoutMs = 20_000) {
+  const r = await cdp(mws, 'Runtime.evaluate', {
+    expression, returnByValue: true, awaitPromise: true, includeCommandLineAPI: true,
+  }, timeoutMs)
+  if (r?.exceptionDetails) {
+    throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)
+  }
+  return r?.result?.value
+}
+
+/** 等主进程里的条件成立（主进程侧的 waitFor） */
+async function waitForMain(mws, expression, ms = 10_000) {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    try {
+      if (await evalMain(mws, expression)) return true
+    } catch { /* 连接抖动 / 进程正在退出 */ }
+    await sleep(150)
+  }
+  return false
+}
+
+/**
+ * 装进主进程的探针。
+ *
+ * 托盘实例无法枚举，「读模块自报的状态」又等于让被测者自己作证。这里改从
+ * **真对象**上取证：托盘模块之后的每一次 setToolTip / setContextMenu / destroy
+ * 都会经过这几个原型方法，记下来就是不可抵赖的事实。globalShortcut.unregister
+ * 同理（退出时到底注销了什么）。will-quit 时把记录落盘——此刻进程还没死，
+ * 而 before-quit 已经跑完了。
+ */
+const PROBE_INSTALL = `(() => {
+  const { Tray, globalShortcut, app } = require('electron')
+  const fs = require('fs')
+  const p = globalThis.__fnmusicProbe = {
+    tooltips: [], menus: [], trayDestroyed: 0, unregistered: [], quit: null,
+  }
+  const origTip = Tray.prototype.setToolTip
+  Tray.prototype.setToolTip = function (text) {
+    p.tooltips.push(text)
+    return origTip.call(this, text)
+  }
+  const origMenu = Tray.prototype.setContextMenu
+  Tray.prototype.setContextMenu = function (menu) {
+    p.menus.push(menu.items.map((i) => i.label || i.type))
+    globalThis.__fnmusicTrayMenu = menu
+    return origMenu.call(this, menu)
+  }
+  const origDestroy = Tray.prototype.destroy
+  Tray.prototype.destroy = function () {
+    p.trayDestroyed += 1
+    return origDestroy.call(this)
+  }
+  const origUnregister = globalShortcut.unregister
+  globalShortcut.unregister = function (acc) {
+    p.unregistered.push(acc)
+    return origUnregister.call(globalShortcut, acc)
+  }
+  app.on('will-quit', () => {
+    p.quit = { isRegistered: {} }
+    for (const acc of ${JSON.stringify(MEDIA_KEY_ACCELERATORS)}) {
+      // 平台不认识的写法（本机实测 'MediaPlay' 就是）在这里会抛，按「没注册上」记
+      try { p.quit.isRegistered[acc] = globalShortcut.isRegistered(acc) } catch { p.quit.isRegistered[acc] = false }
+    }
+    fs.writeFileSync(${JSON.stringify(SYSTEM_PROBE_FILE)}, JSON.stringify(p, null, 2))
+  })
+  return 'installed'
+})()`
+
+/** 等被测应用进程退出 */
+async function waitForExit(ms = 15_000) {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (app.exitCode !== null) return true
+    await sleep(200)
+  }
+  return false
+}
+
+/** 读回主进程在 will-quit 时落盘的探针记录 */
+function readProbeDump() {
+  try {
+    return JSON.parse(readFileSync(SYSTEM_PROBE_FILE, 'utf8'))
+  } catch (err) {
+    return { 读不到探针记录: err.message }
+  }
+}
+
 // ---------- 主流程 ----------
 
 const { server, port } = await startMockNas()
@@ -748,9 +904,53 @@ console.log(`mock NAS: ${mockOrigin}`)
 
 const env = { ...process.env }
 delete env.ELECTRON_RUN_AS_NODE
-const app = spawn('node_modules/electron/dist/electron.exe', ['.', `--remote-debugging-port=${CDP_PORT}`], {
-  env, stdio: ['ignore', 'pipe', 'pipe'],
+
+/**
+ * 先起一个只做一件事的辅助进程：把「播放/暂停」媒体键占住。
+ * 于是被测应用启动时**必定**有加速器拿不到——「某些媒体键不可用不影响启动」
+ * 这句话才有现场。它必须在被测应用之前起来，所以在这里 await 等它到位。
+ */
+let keyHolder = null
+async function startMediaKeyHolder() {
+  mkdirSync(PROBE_DIR, { recursive: true })
+  try { rmSync(HOLDER_RESULT) } catch { /* 本来就没有 */ }
+  writeFileSync(HOLDER_SCRIPT, `// 由 scripts/verify-login-e2e.mjs 现场生成：占住媒体键的辅助进程
+const { app, globalShortcut } = require('electron')
+const fs = require('fs')
+app.whenReady().then(() => {
+  const got = {}
+  for (const acc of ['MediaPlayPause', 'MediaPlay']) {
+    try { got[acc] = globalShortcut.register(acc, () => {}) } catch { got[acc] = false }
+  }
+  fs.writeFileSync(${JSON.stringify(HOLDER_RESULT)}, JSON.stringify(got))
 })
+`)
+  keyHolder = spawn(ELECTRON, [HOLDER_SCRIPT], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  for (let i = 0; i < 80; i++) {
+    await sleep(250)
+    if (existsSync(HOLDER_RESULT)) {
+      try { return JSON.parse(readFileSync(HOLDER_RESULT, 'utf8')) } catch { /* 还没写完 */ }
+    }
+  }
+  return null
+}
+
+function killKeyHolder() {
+  try { keyHolder?.kill() } catch { /* 已经退了 */ }
+  keyHolder = null
+}
+
+const holderResult = SYSTEM ? await startMediaKeyHolder() : null
+if (SYSTEM) console.log(`媒体键占用进程: ${JSON.stringify(holderResult)}（${HOLDER_SCRIPT}）`)
+
+const appArgs = ['.', `--remote-debugging-port=${CDP_PORT}`]
+// 托盘与媒体键在主进程里，渲染进程的 CDP 照不到——SYSTEM 模式额外开主进程 inspector
+if (SYSTEM) appArgs.push(`--inspect=${INSPECT_PORT}`)
+const app = spawn(ELECTRON, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+
+/** 主进程的 stdout：应用会在这里报告媒体键的注册结果 */
+let appStdout = ''
+app.stdout.on('data', (d) => { appStdout += String(d) })
 
 const failures = []
 function assert(label, cond, detail) {
@@ -781,6 +981,7 @@ async function finishMode(verdict) {
     })
   }
   try { app.kill() } catch { /* 已退出 */ }
+  killKeyHolder()
   await new Promise((r) => server.close(r))
   process.exit(modeOk ? 0 : 1)
 }
@@ -1960,6 +2161,231 @@ try {
     await finishMode('播放引擎可用：双击起播、进度条前进、拖进度条另发 Range（且不是重新下载）、音量生效、播完自动下一首、坏流报错；失败必停引擎、队尾 ⏭ 必暂停、登出必重置、进度条键盘可达')
   }
 
+  // ======================================================================
+  // Task 13：全局媒体键 / 系统托盘 / playerCommand 往返
+  //
+  // 这一节验证的东西长在主进程和 OS 里，渲染进程的 CDP 照不到，所以额外用
+  // 主进程的 V8 inspector 求值（见脚本头部）。三条承重证据：
+  //   - 媒体键：globalShortcut.isRegistered 是真 OS 注册状态；并且**故意**先起
+  //     一个进程把「播放/暂停」占住，验证「有加速器拿不到时应用照常启动」。
+  //   - 托盘：给 Tray.prototype 打记录补丁，看 systemNowPlaying 有没有真的
+  //     改到托盘（工具提示 + 菜单），而不是相信某个模块自报的字段。
+  //   - playerCommand：主进程 webContents.send → 渲染进程 <audio> 元素真的变了。
+  // ======================================================================
+  if (SYSTEM) {
+    const rowsReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`系统集成前置：曲目表渲染 ${PAGE_SIZE} 行`, rowsReady === true)
+
+    // 引擎的 <audio> 元素不在 DOM 里（new Audio() 不挂载），包一层才看得见
+    // 「元素到底停没停」——只改 store 不改元素是这一路反复修过的缺陷形态。
+    const audioPatched = await evaluate(ws, `(() => {
+      window.__audioEls = []
+      const Orig = window.Audio
+      function Wrapped(...args) {
+        const el = new Orig(...args)
+        window.__audioEls.push(el)
+        return el
+      }
+      Wrapped.prototype = Orig.prototype
+      window.Audio = Wrapped
+      return true
+    })()`)
+    assert('能把渲染进程的 window.Audio 包一层（否则「真的暂停了」无从判断）', audioPatched === true, audioPatched)
+
+    /** 播放栏 + 音频元素的状态快照 */
+    const PLAY = `(() => {
+      const el = window.__audioEls && window.__audioEls[0]
+      return {
+        title: document.querySelector('.player-title')?.textContent.trim() ?? null,
+        playLabel: document.querySelector('.player-play')?.getAttribute('aria-label') ?? null,
+        barPresent: !!document.querySelector('.player-bar'),
+        paused: el ? el.paused : null,
+        currentTime: el ? Math.round(el.currentTime * 1000) / 1000 : null,
+      }
+    })()`
+
+    /** 主进程 → 渲染进程的下行指令（通道名取自 src/shared/ipc.ts，单测里钉死了字面量） */
+    const sendCommand = (cmd) => evalMain(mws, `(() => {
+      const win = require('electron').BrowserWindow.getAllWindows()[0]
+      if (!win) return '没有窗口'
+      win.webContents.send('player:command', ${JSON.stringify(cmd)})
+      return 'sent'
+    })()`)
+
+    // ---- 1. 主进程 inspector + 探针 ----
+    const mainTarget = await findMainTarget()
+    assert('主进程 inspector 可达（--inspect）', mainTarget !== null, mainTarget?.url)
+    const mws = mainTarget?.webSocketDebuggerUrl
+
+    // 注意：探针是在应用起来之后才装的，所以**初始**那条工具提示与初始菜单
+    // 抓不到。要断言的是「现在播放的这一首有没有报到托盘」，那是 setNowPlaying
+    // 之后的每一次改写，全都会被记下来。
+    const installed = await evalMain(mws, PROBE_INSTALL)
+    assert('探针已装进主进程（Tray / globalShortcut 的调用被记录）', installed === 'installed', installed)
+
+    // ---- 2. 媒体键的注册结果 ----
+    const keyState = await evalMain(mws, `(() => {
+      const { globalShortcut } = require('electron')
+      const out = {}
+      for (const acc of ${JSON.stringify(MEDIA_KEY_ACCELERATORS)}) {
+        // 平台不认识的写法（本机实测 'MediaPlay' 就是）在这里会抛，按「没注册上」记
+        try { out[acc] = globalShortcut.isRegistered(acc) } catch { out[acc] = false }
+      }
+      return out
+    })()`)
+    const selfReport = (appStdout.split('\n').find((l) => l.includes('媒体键已注册')) ?? '（应用没有报告）').trim()
+    console.log(`\n[T13] 媒体键的 OS 注册状态: ${JSON.stringify(keyState, null, 2)}`)
+    console.log(`[T13] 应用自己在 stdout 报告的注册结果: ${selfReport}`)
+    console.log(`[T13] 辅助占用进程拿到的键: ${JSON.stringify(holderResult)}`)
+
+    console.log('\n[T13] 断言（媒体键）:')
+    assert('前置：辅助进程确实占住了「MediaPlayPause」这个媒体键',
+      holderResult?.MediaPlayPause === true, holderResult)
+    assert('被别处占住的「播放/暂停」没注册上；同组的另一个候选平台压根不认识（register 抛异常）——两种「拿不到」应用都活着',
+      keyState?.MediaPlayPause === false && keyState?.MediaPlay === false, keyState)
+    assert('「下一首 / 上一首」照常注册上（失败不牵连其他键）',
+      keyState?.MediaNextTrack === true && keyState?.MediaPreviousTrack === true, keyState)
+    assert('应用把注册结果报了出来（未注册的键也在里面）',
+      /媒体键已注册/.test(appStdout) && /未注册: (MediaPlayPause, MediaPlay|MediaPlay, MediaPlayPause)/.test(appStdout),
+      selfReport)
+    assert('有加速器拿不到，应用照常启动且界面正常（不崩、不半启动）',
+      (await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)) === PAGE_SIZE)
+
+    // ---- 3. system:nowPlaying → 托盘 ----
+    await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[0].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const playing = await waitFor(ws, `window.__audioEls[0] && window.__audioEls[0].currentTime > 0.3`, 20_000)
+    assert('双击第 1 行后真的在放（后面的指令往返才有可观察的状态变化）', playing === true,
+      (await evaluate(ws, PLAY)).currentTime)
+
+    const tipArrived = await waitForMain(mws, `globalThis.__fnmusicProbe.tooltips.length > 0`, 15_000)
+    const trayState = await evalMain(mws, `({
+      tooltips: globalThis.__fnmusicProbe.tooltips,
+      menus: globalThis.__fnmusicProbe.menus,
+    })`)
+    const lastTip = trayState?.tooltips?.[trayState.tooltips.length - 1] ?? null
+    const lastMenu = trayState?.menus?.[trayState.menus.length - 1] ?? null
+    console.log(`\n[T13] 托盘探针记录:\n${JSON.stringify(trayState, null, 2)}`)
+
+    console.log('\n[T13] 断言（system:nowPlaying → 托盘）:')
+    assert('system:nowPlaying 真的走到了托盘（工具提示被改写）', tipArrived === true && typeof lastTip === 'string', lastTip)
+    assert('工具提示是「fnMusic — 曲名 — 歌手」',
+      lastTip === 'fnMusic — 测试曲目 0001 — 歌手丙', lastTip)
+    assert('托盘菜单第一项就是当前曲目，且菜单结构与顺序正确',
+      JSON.stringify(lastMenu) === JSON.stringify(['测试曲目 0001 — 歌手丙', 'separator', ...TRAY_MENU_TAIL]), lastMenu)
+
+    // ---- 4. playerCommand 往返（主进程 → preload → playerStore → 引擎） ----
+    const beforeCmd = await evaluate(ws, PLAY)
+    assert('前置：指令之前音轨确实在放（后面「被按停」才有可观察的落差）',
+      beforeCmd.paused === false, { paused: beforeCmd.paused, currentTime: beforeCmd.currentTime })
+
+    await sendCommand('toggle')
+    const pausedByCommand = await waitFor(ws, `window.__audioEls[0] && window.__audioEls[0].paused === true`, 10_000)
+    const afterOff = await evaluate(ws, PLAY)
+    const titleAfterOff = afterOff.title
+
+    await sendCommand('toggle')
+    const resumedByCommand = await waitFor(ws, `window.__audioEls[0] && window.__audioEls[0].paused === false`, 10_000)
+    await sleep(400)
+    const afterOn = await evaluate(ws, PLAY)
+
+    await sendCommand('next')
+    const nextByCommand = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0002'`, 15_000)
+    const afterNext = await evaluate(ws, PLAY)
+
+    await sendCommand('prev')
+    const prevByCommand = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0001'`, 15_000)
+
+    console.log(`\n[T13] playerCommand 往返:`)
+    console.log(`  toggle → ${JSON.stringify({ paused: afterOff.paused, 按钮: afterOff.playLabel, 标题: titleAfterOff })}`)
+    console.log(`  toggle → ${JSON.stringify({ paused: afterOn.paused, 按钮: afterOn.playLabel, currentTime: afterOn.currentTime })}`)
+    console.log(`  next   → ${JSON.stringify({ 标题: afterNext.title, paused: afterNext.paused })}`)
+    console.log(`  prev   → ${JSON.stringify({ 标题: (await evaluate(ws, PLAY)).title })}`)
+
+    console.log('\n[T13] 断言（playerCommand 往返）:')
+    assert('主进程 send toggle → 渲染进程的音频元素**真的暂停了**（不是只把 store 置为暂停）',
+      pausedByCommand === true && afterOff.paused === true && afterOff.playLabel === '播放',
+      `paused=${afterOff.paused} 按钮=${afterOff.playLabel}`)
+    assert('再 send 一次 toggle → 元素恢复播放，且按钮与元素一致',
+      resumedByCommand === true && afterOn.paused === false && afterOn.playLabel === '暂停'
+      && afterOn.currentTime > (afterOff.currentTime ?? 0),
+      `paused=${afterOn.paused} t=${afterOff.currentTime}→${afterOn.currentTime}`)
+    assert('send next → 播放栏切到第 2 首（走的是 playerStore.next，不是另建一套）',
+      nextByCommand === true && afterNext.title === '测试曲目 0002', afterNext.title)
+    assert('send prev → 回到第 1 首', prevByCommand === true)
+
+    // ---- 5. 托盘菜单项点击（Menu.Item.click() 就是那个 click 回调本身） ----
+    const clickTrayItem = (label) => evalMain(mws, `(() => {
+      const menu = globalThis.__fnmusicTrayMenu
+      const item = menu.items.find((i) => i.label === ${JSON.stringify(label)})
+      if (!item) return '没有这一项'
+      item.click()
+      return 'clicked'
+    })()`)
+
+    const clickedNext = await clickTrayItem('下一首')
+    const trayNext = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0002'`, 15_000)
+    const clickedToggle = await clickTrayItem('播放 / 暂停')
+    const trayToggled = await waitFor(ws, `window.__audioEls[0] && window.__audioEls[0].paused === true`, 10_000)
+    const afterTray = await evaluate(ws, PLAY)
+
+    console.log(`\n[T13] 托盘菜单项: 下一首=${clickedNext}（切到 ${afterTray.title}），播放/暂停=${clickedToggle}（paused=${afterTray.paused}，按钮=${afterTray.playLabel}）`)
+
+    console.log('\n[T13] 断言（托盘菜单项）:')
+    assert('托盘菜单的「下一首」驱动渲染进程切到下一首',
+      clickedNext === 'clicked' && trayNext === true, afterTray.title)
+    assert('托盘菜单的「播放 / 暂停」把正在放的那一首真的按停了',
+      clickedToggle === 'clicked' && trayToggled === true && afterTray.paused === true && afterTray.playLabel === '播放',
+      `paused=${afterTray.paused} 按钮=${afterTray.playLabel}`)
+
+    // ---- 6. 退订契约：onCommand 返回的取消订阅函数必须真的摘掉监听器 ----
+    // React 开发模式（StrictMode）下 effect 会挂载两次：退不掉就是两个监听器，
+    // 按一次媒体键 toggle 两次——听感上正好是「按了没反应」。
+    const offIsFunction = await evaluate(ws, `(() => {
+      window.__cmdLog = []
+      window.__offCommand = window.fnmusic.player.onCommand((c) => window.__cmdLog.push(c))
+      return typeof window.__offCommand === 'function'
+    })()`)
+    await sendCommand('toggle')
+    const loggedBeforeOff = await waitFor(ws, `window.__cmdLog.length === 1`, 10_000)
+    await evaluate(ws, `(() => { window.__offCommand(); return true })()`)
+    await sendCommand('toggle')
+    await sleep(800)
+    const logAfterOff = await evaluate(ws, `window.__cmdLog.length`)
+
+    console.log('\n[T13] 断言（退订契约）:')
+    assert('player.onCommand 返回可调用的取消订阅函数', offIsFunction === true, offIsFunction)
+    assert('退订之前能收到主进程的指令', loggedBeforeOff === true)
+    assert('退订之后不再收到（否则开发模式下一条指令会被处理两次）', logAfterOff === 1, logAfterOff)
+
+    // ---- 7. before-quit：注销全局媒体键 + 销毁托盘 ----
+    try { rmSync(SYSTEM_PROBE_FILE) } catch { /* 本来就没有 */ }
+    const beforeQuit = await evaluate(ws, PLAY)
+    console.log(`\n[T13] 退出前现场: ${JSON.stringify({ 标题: beforeQuit.title, paused: beforeQuit.paused })}`)
+
+    await evalMain(mws, `(() => { require('electron').app.quit(); return 'quitting' })()`).catch(() => { /* 进程退出会掐断连接 */ })
+    const exited = await waitForExit(15_000)
+    assert('收到退出请求后进程真的退出了（窗口关了，托盘图标也该跟着消失）', exited === true, app.exitCode)
+
+    const dump = readProbeDump()
+    console.log(`\n[T13] 主进程探针在 will-quit 落下的记录:\n${JSON.stringify(dump, null, 2)}`)
+
+    console.log('\n[T13] 断言（before-quit 清理）:')
+    assert('before-quit 注销了本进程注册过的媒体键（且只注销拿到的那些）',
+      JSON.stringify([...(dump?.unregistered ?? [])].sort()) === JSON.stringify(['MediaNextTrack', 'MediaPreviousTrack']),
+      dump?.unregistered)
+    assert('before-quit 销毁了托盘', dump?.trayDestroyed === 1, dump?.trayDestroyed)
+    assert('退出时四个候选媒体键都已是未注册状态（没有把快捷键漏给下一个进程）',
+      JSON.stringify(dump?.quit?.isRegistered) === JSON.stringify(
+        Object.fromEntries(MEDIA_KEY_ACCELERATORS.map((a) => [a, false]))),
+      dump?.quit?.isRegistered)
+
+    await finishMode('媒体键注册结果可查（拿不到的键不影响启动）、system:nowPlaying 更新托盘工具提示与菜单、playerCommand 往返真的改变了音频元素、退出时注销快捷键并销毁托盘')
+  }
+
   // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，
   // **且必须带「重试」**——开机时 NAS 不可达（第 1 页就失败）是最常见的失败，
   // 而 error 只会在新的 loadTracks 调用里被清掉：没有按钮用户只能重启应用。
@@ -2464,5 +2890,6 @@ try {
   process.exitCode = 1
 } finally {
   try { app.kill() } catch { /* 已退出 */ }
+  killKeyHolder()
   await new Promise((r) => server.close(r))
 }

@@ -4,9 +4,14 @@ import { createApp } from './app'
 import { createElectronCredentialStore } from './credentials.electron'
 import { registerIpc } from './ipc'
 import { installCertificatePolicy } from './net'
+import { IPC } from '@shared/ipc'
+import { createTray, type TrayHandle } from './system/tray'
+import { registerMediaKeys, type MediaKeyRegistration } from './system/mediaKeys'
 
 let mainWindow: BrowserWindow | null = null
 let appState: ReturnType<typeof createApp> | null = null
+let tray: TrayHandle | null = null
+let mediaKeys: MediaKeyRegistration | null = null
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -72,8 +77,39 @@ app.whenReady().then(async () => {
     },
   })
 
-  registerIpc(appState)
-  mainWindow = createWindow()
+  const win = createWindow()
+  mainWindow = win
+
+  // 托盘与媒体键都只发指令，不碰业务：播放状态一律由渲染进程的 playerStore
+  // 决定。主进程若自己去改播放，就会造出「界面说暂停、引擎还在放」这类
+  // 两边状态不符的情况——这一路（Task 12）刚清理过。
+  const sendCommand = (cmd: 'toggle' | 'next' | 'prev'): void => {
+    mainWindow?.webContents.send(IPC.playerCommand, cmd)
+  }
+
+  tray = createTray(win, {
+    togglePlay: () => sendCommand('toggle'),
+    next: () => sendCommand('next'),
+    prev: () => sendCommand('prev'),
+  })
+
+  registerIpc(appState, {
+    onNowPlaying: (info) => {
+      tray?.setNowPlaying(`${info.title} — ${info.artist}`)
+    },
+  })
+
+  // 不同键盘的媒体键写法不同，注册不到的（被占用 / 平台不支持）不影响启动，
+  // 也不影响其他键：结果记在 registered / failed 里，便于排查「按了没反应」。
+  mediaKeys = registerMediaKeys({
+    playPause: () => sendCommand('toggle'),
+    next: () => sendCommand('next'),
+    prev: () => sendCommand('prev'),
+  })
+  console.log(
+    `媒体键已注册: ${mediaKeys.registered.join(', ') || '（无）'}` +
+    `；未注册: ${mediaKeys.failed.join(', ') || '（无）'}`
+  )
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow()
@@ -90,5 +126,9 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  // 全局快捷键必须显式注销：进程退出后 OS 里的注册未必自动释放，
+  // 残留会让其他程序的媒体键失灵，直到本机重启。
+  mediaKeys?.unregister()
+  tray?.destroy()
   void appState?.close()
 })
