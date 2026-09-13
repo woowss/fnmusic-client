@@ -51,11 +51,15 @@ describe('credential store', () => {
     expect(store.load()).toBeNull()
   })
 
-  it('加密不可用时 save() 抛错，不降级为明文', () => {
+  it('加密不可用时 save() 抛错，且【什么都没落盘】', () => {
     const deps = memDeps()
     deps.isEncryptionAvailable = () => false
     const store = createCredentialStore(deps)
     expect(() => store.save({ origin: 'o', username: 'u', password: 'p' })).toThrowError(/加密/)
+    // 只断言「抛了」是不够的：先写明文再抛的实现同样满足，
+    // 那样明文已经躺在磁盘上了。必须同时断言没有产生任何写入——
+    // 这才是「不降级为明文」的真正含义。
+    expect(deps.files.size).toBe(0)
   })
 
   it('损坏的文件不会导致抛错，只返回 null', () => {
@@ -110,6 +114,10 @@ describe('credential store', () => {
     ['缺 username', '{"origin":"o"}'],
     ['缺 origin', '{"username":"u"}'],
     ['字段类型不对', '{"origin":1,"username":"u"}'],
+    // 可选字段存在时必须是 string。否则 password: 123 这种 blob 会穿过守卫，
+    // 被当成 StoredCredentials 返回，而声明类型是 string。
+    ['password 类型不对', '{"origin":"o","username":"u","password":123}'],
+    ['accessCode 类型不对', '{"origin":"o","username":"u","accessCode":{"nested":1}}'],
     ['JSON null', 'null'],
     ['JSON 字符串', '"just-a-string"'],
     ['JSON 数组', '[1,2,3]'],
@@ -135,6 +143,17 @@ describe('credential store', () => {
     const deps = memDeps()
     deps.files.set('creds.json', Buffer.from('whatever', 'utf8'))
     deps.decrypt = () => { throw new Error('DPAPI unavailable') }
+    expect(createCredentialStore(deps).load()).toBeNull()
+  })
+
+  // read 本身抛错也要被吞掉。生产实现是
+  // `existsSync(p) ? readFileSync(p) : null`：
+  // EACCES（文件被占用/权限不足）、EISDIR（credentials.bin 被替换成目录，
+  // 此时 existsSync 仍为 true）都会在 readFileSync 上抛。
+  // 契约是「坏文件不能让主进程崩」，所以 try 必须覆盖读取，而不只是解析。
+  it('read 抛错（EACCES/EISDIR 等）时 load() 返回 null 而不是崩主进程', () => {
+    const deps = memDeps()
+    deps.read = () => { throw new Error('EACCES: permission denied') }
     expect(createCredentialStore(deps).load()).toBeNull()
   })
 })

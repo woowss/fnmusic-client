@@ -24,7 +24,13 @@ export interface CredentialStore {
 function isStoredCredentials(v: unknown): v is StoredCredentials {
   if (!v || typeof v !== 'object') return false
   const o = v as Record<string, unknown>
-  return typeof o.origin === 'string' && typeof o.username === 'string'
+  if (typeof o.origin !== 'string' || typeof o.username !== 'string') return false
+  // 可选字段【存在时】必须是字符串。
+  // 否则 password 为数字/对象的 blob 会通过守卫，被当成 StoredCredentials 返回，
+  // 而它的声明类型是 string —— 守卫存在就是为了防这个，不能在类型边界上撒谎。
+  if (o.password !== undefined && typeof o.password !== 'string') return false
+  if (o.accessCode !== undefined && typeof o.accessCode !== 'string') return false
+  return true
 }
 
 /**
@@ -36,9 +42,13 @@ function isStoredCredentials(v: unknown): v is StoredCredentials {
 export function createCredentialStore(deps: CredentialStoreDeps): CredentialStore {
   return {
     load(): StoredCredentials | null {
-      const buf = deps.read(deps.filePath)
-      if (!buf) return null
       try {
+        // deps.read 必须【在 try 内】。生产实现用 readFileSync：
+        // 文件被占用（EACCES）、被替换成目录（EISDIR，existsSync 仍为 true）
+        // 等都会抛。本方法的契约是「坏文件不能让主进程崩」，
+        // 那个 try 必须覆盖读取本身，而不只是解析。
+        const buf = deps.read(deps.filePath)
+        if (!buf) return null
         const parsed: unknown = JSON.parse(deps.decrypt(buf))
         return isStoredCredentials(parsed) ? parsed : null
       } catch {
