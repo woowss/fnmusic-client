@@ -444,7 +444,11 @@ try {
     assert('渲染出错误框而非白屏', errShown === true)
     assert('错误文案形如「加载失败：…」', typeof dom.errorBox === 'string' && dom.errorBox.startsWith('加载失败：'), dom.errorBox)
     assert('错误框是 role=alert 的可访问节点', dom.errorRole === 'alert', dom.errorRole)
-    assert('标题与总数仍在（不是白屏）', dom.heading === '全部曲目', dom.heading)
+    assert('标题仍在（不是白屏）', dom.heading === '全部曲目', dom.heading)
+    // R17：这个分支不渲染计数。第 1 页就失败时 tracksTotal 还是 0，
+    // 渲染出来就是「全部曲目 0 首」紧挨着下面那句「加载失败」——
+    // 读起来像「你的曲库是空的」，而不是「这次请求没成功」。
+    assert('R17：整屏错误分支不渲染总数（没有「0 首」）', dom.count === null, dom.count)
     assert('R8：整屏错误分支里有「重试」控件', dom.retryPresent === true && dom.retryText === '重试', dom.retryText)
     assert('R8：重试可点（loading 已复位，没有卡死）', dom.retryDisabled === false, dom.retryDisabled)
     assert('loading 态已复位', dom.loading === null)
@@ -498,6 +502,8 @@ try {
       assert('一直失败时错误框仍在、且重试可再次点击（重试没有把错误吞掉、也没有卡在 loading）',
         cycleDone === true)
       assert('重试失败后仍没有曲目行', afterRetry.rowCount === 0, afterRetry.rowCount)
+      // R17：失败一直没解除时也不能渲染「全部曲目 0 首」——那读起来像「曲库是空的」
+      assert('R17：仍失败时页头不渲染总数（没有「0 首」）', afterRetry.count === null, afterRetry.count)
 
       await finishMode('第 1 页失败时渲染错误框且可重试（重试重发第 1 页，不跳页）')
     }

@@ -98,16 +98,41 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
   },
 
+  /**
+   * 相册 / 艺术家与曲目共用同一个代次。
+   *
+   * 今天全仓没有调用点，但 Task 11 的侧边栏就是第一个：它一挂载就会开始拉数据，
+   * 而它同样跑在「登出 → reset() → 登入下一个服务器」这条路上。
+   * 少了下面这处代次比对，上一个服务器的响应落地时照样会覆盖新会话的 albums/artists
+   * ——R9 为 tracks 修好的「陈旧响应污染」会原封不动地在这两个字段上重演。
+   *
+   * try/catch 的理由同 loadTracks：invoke 被拒时不处理会留下一个既不显示数据、
+   * 也不显示错误的空洞（且这里没有 loading 开关来自证）。
+   */
   async loadAlbums() {
-    const r = await window.fnmusic.library.albums(1, 200)
-    if (r.ok) set({ albums: r.value.list })
-    else set({ error: r.error.message })
+    const gen = generation
+    try {
+      const r = await window.fnmusic.library.albums(1, 200)
+      if (gen !== generation) return
+      if (r.ok) set({ albums: r.value.list })
+      else set({ error: r.error.message })
+    } catch (err) {
+      if (gen !== generation) return
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
   },
 
   async loadArtists() {
-    const r = await window.fnmusic.library.artists(1, 200)
-    if (r.ok) set({ artists: r.value.list })
-    else set({ error: r.error.message })
+    const gen = generation
+    try {
+      const r = await window.fnmusic.library.artists(1, 200)
+      if (gen !== generation) return
+      if (r.ok) set({ artists: r.value.list })
+      else set({ error: r.error.message })
+    } catch (err) {
+      if (gen !== generation) return
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
   },
 
   /**

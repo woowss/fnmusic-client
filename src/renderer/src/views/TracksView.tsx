@@ -52,12 +52,16 @@ export function TracksView() {
   // 只有「一行都还没有」时才整屏报错。
   // 已经加载出行时，一次翻页失败（第 2 页瞬断）不能把屏幕上的 100 行换成一行红字：
   // 错误降级为表格上方的行内提示条。
+  //
+  // 这个分支**不渲染计数**：第 1 页就失败时 tracksTotal 还是 0，
+  // 于是页头会显示「全部曲目 0 首」，紧挨着下面那句「加载失败」——
+  // 读起来像「你的曲库是空的」，而不是「这次请求没成功」。
+  // 0 是「还没加载到」，不是「库里没有」。
   if (error && !hasRows) {
     return (
       <div className="tracks-view">
         <header className="view-header">
           <h2>全部曲目</h2>
-          <span className="view-count">{tracksTotal} 首</span>
         </header>
         <LoadError className="view-error" message={error} disabled={tracksLoading} onRetry={retry} />
         {tracksLoading && <div className="view-loading">加载中…</div>}

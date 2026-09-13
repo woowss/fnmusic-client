@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest'
-import type { Paged, Result, Track } from '@shared/types'
+import type { Album, Artist, Paged, Result, Track } from '@shared/types'
 import { PAGE_SIZE, useLibraryStore } from './libraryStore'
 
 /**
@@ -55,9 +55,55 @@ function deferred<T>() {
 
 const realWindow = (globalThis as { window?: unknown }).window
 
-/** 装一个假的桥面。只实现 library.tracks——store 的其余方法这个文件用不到。 */
+type Library = Window['fnmusic']['library']
+
+/**
+ * 装一个假的桥面。没显式覆盖的通道一律抛错——静默返回 undefined 会让
+ * 「测试其实没 mock 到那个通道」变成一条难以定位的失败。
+ */
+function installLibrary(over: Partial<Library>): void {
+  const missing = (name: string) => (): never => { throw new Error(`测试没有 mock library.${name}`) }
+  ;(globalThis as unknown as { window: unknown }).window = {
+    fnmusic: {
+      library: {
+        tracks: missing('tracks'),
+        albums: missing('albums'),
+        artists: missing('artists'),
+        coverUrl: missing('coverUrl'),
+        ...over,
+      },
+    },
+  }
+}
+
+/** 只关心 tracks 的用例的简写。 */
 function installTracks(fn: TracksFn): void {
-  ;(globalThis as unknown as { window: unknown }).window = { fnmusic: { library: { tracks: fn } } }
+  installLibrary({ tracks: fn })
+}
+
+function album(server: string, n: number): Album {
+  return {
+    guid: `${server}-album-${n}`,
+    name: `${server} 专辑 ${String(n).padStart(4, '0')}`,
+    coverId: null, releaseDate: null, barcode: null,
+    createdAt: 1, updatedAt: 2, artists: [], trackCount: n,
+  }
+}
+
+function artist(server: string, n: number): Artist {
+  return {
+    guid: `${server}-artist-${n}`,
+    name: `${server} 艺术家 ${String(n).padStart(4, '0')}`,
+    coverId: null, createdAt: 1, updatedAt: 2, trackCount: n, albumCount: n,
+  }
+}
+
+/**
+ * 相册 / 艺术家的 `Result<Paged<T>>`。
+ * 取的是「已加载数据」而不是精确的 Paged 类型：这两个加载器今天只读 `list`。
+ */
+function paged<T>(list: T[]): Result<Paged<T>> {
+  return { ok: true, value: { list, total: list.length } }
 }
 
 afterEach(() => {
@@ -168,6 +214,44 @@ describe('libraryStore.loadTracks', () => {
     expect(useLibraryStore.getState().tracks[0]?.title).toBe('B 曲目 0001')
   })
 
+  it('R14：reset() 之后被【拒绝】的旧请求不得写进新会话的 error 与 loading', async () => {
+    const aPage2 = deferred<Result<Paged<Track>>>()
+    const bPage1 = deferred<Result<Paged<Track>>>()
+    let server = 'A'
+    installTracks(async (pageNo) => {
+      if (server === 'A' && pageNo === 2) return aPage2.promise
+      if (server === 'B' && pageNo === 1) return bPage1.promise
+      return page(server, pageNo)
+    })
+
+    // --- 服务器 A：第 1 页已渲染，第 2 页在飞 ---
+    await useLibraryStore.getState().loadTracks(1)
+    const inFlightA = useLibraryStore.getState().loadTracks(2)
+
+    // --- 登出（reset）→ 登入 B，B 的第 1 页也在飞 ---
+    server = 'B'
+    useLibraryStore.getState().reset()
+    const inFlightB = useLibraryStore.getState().loadTracks(1)
+
+    // --- A 的第 2 页**被拒绝**（invoke 通道没了），不是返回业务错误 ---
+    aPage2.reject(new Error('A 服务器的 ipc 通道挂了'))
+    await inFlightA
+
+    // 少了 catch 路径的代次比对，这里会把上个服务器的错误糊到新会话上：
+    // error 变成「A 服务器的 ipc 通道挂了」，同时 tracksLoading 被清成 false。
+    // 后者更隐蔽：它是新会话那次请求的 loading，清掉等于把在途守卫解除、
+    // 把「加载更多」重新放出来，用户会在 B 还没加载完时看到 A 的错误。
+    expect(useLibraryStore.getState().error).toBeNull()
+    expect(useLibraryStore.getState().tracksLoading).toBe(true)
+
+    bPage1.resolve(page('B', 1))
+    await inFlightB
+    const s = useLibraryStore.getState()
+    expect(s.error).toBeNull()
+    expect(s.tracksLoading).toBe(false)
+    expect(s.tracks[0]?.title).toBe('B 曲目 0001')
+  })
+
   it('R11：invoke 被拒时 loading 必须复位、错误必须可见，且后续加载不被永久挡住', async () => {
     let mode: 'reject' | 'ok' = 'reject'
     installTracks(async (pageNo) => {
@@ -200,7 +284,7 @@ describe('libraryStore.loadTracks', () => {
     expect(useLibraryStore.getState().error).toBe('通道没了')
   })
 
-  it('R9/R11：失败响应本身不改页码，重试仍打同一页', async () => {
+  it('R1/R2：失败响应本身不改页码，重试仍打同一页', async () => {
     const pages: number[] = []
     let fail = true
     installTracks(async (pageNo) => {
@@ -243,8 +327,8 @@ describe('libraryStore.reset', () => {
     expect(second).toHaveLength(0)
     expect(second).toEqual([])
 
-    // 三个数组各是各的实例，不互相共享、也不跨 reset 共享
-    expect(useLibraryStore.getState().albums).not.toBe(useLibraryStore.getState().artists)
+    // albums / artists 同样各是各的实例（`not.toBe` 只对【跨 reset】有意义的那两条
+    // 在断言里；同一个状态对象上的两个数组本来就互不相等，那种断言永远不会红）。
     expect(useLibraryStore.getState().albums).toHaveLength(0)
   })
 
@@ -260,5 +344,66 @@ describe('libraryStore.reset', () => {
     expect(s.lastPage).toBe(0)
     expect(s.error).toBeNull()
     expect(s.tracksLoading).toBe(false)
+  })
+})
+
+/**
+ * 相册 / 艺术家加载器。
+ *
+ * 今天全仓没有调用点（侧边栏是 Task 11 才有的），但代次与 try/catch 必须和
+ * tracks 一起补上：这两个加载器同样跑在「登出 → reset() → 登入下一个服务器」的路上，
+ * 少了代次比对，上一个服务器的响应落地时会照样覆盖新会话。
+ */
+describe('libraryStore.loadAlbums / loadArtists', () => {
+  it('R15：reset() 之后，上一个服务器的相册/艺术家响应必须被丢弃', async () => {
+    const aAlbums = deferred<Result<Paged<Album>>>()
+    const aArtists = deferred<Result<Paged<Artist>>>()
+    let server = 'A'
+    installLibrary({
+      albums: () => (server === 'A' ? aAlbums.promise : Promise.resolve(paged([album('B', 1)]))),
+      artists: () => (server === 'A' ? aArtists.promise : Promise.resolve(paged([artist('B', 1)]))),
+    })
+
+    // --- 服务器 A：两个请求都还在飞 ---
+    const inFlightAlbums = useLibraryStore.getState().loadAlbums()
+    const inFlightArtists = useLibraryStore.getState().loadArtists()
+
+    // --- 登出（reset）→ 登入 B ---
+    server = 'B'
+    useLibraryStore.getState().reset()
+
+    aAlbums.resolve(paged([album('A', 1)]))
+    aArtists.resolve(paged([artist('A', 1)]))
+    await Promise.all([inFlightAlbums, inFlightArtists])
+
+    const s = useLibraryStore.getState()
+    expect(s.albums).toEqual([])
+    expect(s.artists).toEqual([])
+  })
+
+  it('R15：reset() 之后到达的失败响应不得把上个服务器的错误写进新会话', async () => {
+    const aAlbums = deferred<Result<Paged<Album>>>()
+    installLibrary({ albums: () => aAlbums.promise })
+
+    const inFlight = useLibraryStore.getState().loadAlbums()
+    useLibraryStore.getState().reset()
+    aAlbums.resolve({ ok: false, error: { kind: 'server', code: 100002, status: null, message: 'A 服务器炸了' } })
+    await inFlight
+
+    expect(useLibraryStore.getState().error).toBeNull()
+  })
+
+  it('R15：invoke 被拒时留下可见的错误，而不是一声不响地空着', async () => {
+    installLibrary({
+      albums: () => Promise.reject(new Error('相册通道挂了')),
+      artists: () => { throw '艺术家通道没了' },
+    })
+
+    await useLibraryStore.getState().loadAlbums()
+    expect(useLibraryStore.getState().error).toBe('相册通道挂了')
+
+    useLibraryStore.getState().reset()
+    await useLibraryStore.getState().loadArtists()
+    expect(useLibraryStore.getState().error).toBe('艺术家通道没了')
   })
 })
