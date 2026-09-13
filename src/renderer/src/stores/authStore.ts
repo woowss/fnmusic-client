@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { AuthStatus, LoginInput } from '@shared/types'
+import { useLibraryStore } from './libraryStore'
 
 interface AuthState {
   status: AuthStatus
@@ -47,6 +48,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   async logout() {
     await window.fnmusic.auth.logout()
+    // 音乐库是模块级单例，登出时必须一并清空：否则登出再登录后，
+    // 上一个服务器的曲目会先渲染出来，直到新的 loadTracks(1) 返回才被替换。
+    useLibraryStore.getState().reset()
     set({ status: INITIAL })
     void get().refresh()
   },

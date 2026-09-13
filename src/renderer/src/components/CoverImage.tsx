@@ -16,10 +16,11 @@ export function CoverImage({ coverId, size, alt = '' }: Props) {
 
   useEffect(() => {
     let cancelled = false
-    if (!coverId) {
-      setSrc(null)
-      return
-    }
+    // 先清空再取新地址：coverId 从 A 变成 B 时（列表重排、换库），
+    // 只在「没有 coverId」分支重置会让 A 的封面一直挂在屏幕上，
+    // 直到（甚至超过）B 的 IPC 返回。
+    setSrc(null)
+    if (!coverId) return
     void window.fnmusic.library.coverUrl(coverId).then((r) => {
       if (cancelled) return
       setSrc(r.ok ? r.value : null)
@@ -32,5 +33,17 @@ export function CoverImage({ coverId, size, alt = '' }: Props) {
   if (!src) {
     return <div className="cover-placeholder" style={style} aria-label={alt} />
   }
-  return <img className="cover" style={style} src={src} alt={alt} loading="lazy" />
+  return (
+    <img
+      className="cover"
+      style={style}
+      src={src}
+      alt={alt}
+      loading="lazy"
+      // 地址拿到了但图本身取不回来（relay 403、上游 502、封面被删）时
+      // 浏览器只会画一个破图图标。回退到占位块即可，不重试——
+      // 重试循环会让一个坏 coverId 反复打满本地代理。
+      onError={() => setSrc(null)}
+    />
+  )
 }

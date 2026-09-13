@@ -13,6 +13,12 @@
  * 不接触真实 NAS，不使用任何真实凭据。曲目数据全部是脚本现场编的假数据。
  *
  * 用法： node scripts/verify-login-e2e.mjs
+ *
+ * 默认跑完整流程（含一直点到最后一页）。另有三条探针模式，各跑各的、自行收尾：
+ *   FAIL_TRACKS=1                       第 1 页就失败 → 整屏错误框
+ *   FAIL_PAGE=2                         第 2 页第一次失败（重试即成功）→ R1
+ *   SHORT_PAGE=2 SHORT_SIZE=40          第 2 页少返 40 行 → R2
+ *   MISSING_COVER=1                     部分封面 coverId 在上游 404 → R4
  */
 
 import { spawn } from 'node:child_process'
@@ -37,8 +43,43 @@ const PAGE_SIZE = 100
  */
 const FAIL_TRACKS = process.env.FAIL_TRACKS === '1'
 
-/** 前 100 首里 coverId 为 null 的（n % 7 === 0）有 14 首，其余 86 首有封面 */
-const NULL_COVERS = 14
+/**
+ * 设 FAIL_PAGE=2 时，第 2 页的【第一次】请求返回业务错误码，重试即成功。
+ * 用来验证 R1：翻页失败不得抹掉已加载的行，且页面上必须有能重试的入口。
+ */
+const FAIL_PAGE = Number(process.env.FAIL_PAGE ?? '0')
+
+/**
+ * 设 SHORT_PAGE=2 SHORT_SIZE=40 时，第 2 页只返回 40 行。
+ * 用来验证 R2：页码必须来自 store 记的 lastPage，不能从已加载行数推算。
+ */
+const SHORT_PAGE = Number(process.env.SHORT_PAGE ?? '0')
+const SHORT_SIZE = Number(process.env.SHORT_SIZE ?? '40')
+
+/**
+ * 设 MISSING_COVER=1 时，一部分 coverId 换成 mock 会 404 的值。
+ * 用来验证 R4：地址解析成功但图取不回来时，要退回占位块而不是破图。
+ */
+const MISSING_COVER = process.env.MISSING_COVER === '1'
+const MISSING_COVER_ID = 'cover-missing'
+
+/** 一首曲目的封面形态：none = 没有 coverId；missing = 有 coverId 但上游 404；ok = 正常 */
+function coverKind(n) {
+  if (n % 7 === 0) return 'none'
+  if (MISSING_COVER && n % 11 === 0) return 'missing'
+  return 'ok'
+}
+
+/**
+ * 前 100 首的封面形态分布：
+ * - noCoverId：coverId 为 null（n % 7 === 0），本来就走占位块分支，共 14 首
+ * - missing：有 coverId 但上游 404（只有 MISSING_COVER=1 才有），R4 要它们也落到占位块
+ * - 其余渲染成 <img class="cover">
+ */
+const coverKinds = Array.from({ length: PAGE_SIZE }, (_, i) => coverKind(i + 1))
+const NO_COVER_ID = coverKinds.filter((k) => k === 'none').length
+const MISSING_COVERS = coverKinds.filter((k) => k === 'missing').length
+const NULL_COVERS = NO_COVER_ID + MISSING_COVERS
 const IMG_COVERS = PAGE_SIZE - NULL_COVERS
 
 // ---------- mock 服务端 ----------
@@ -63,7 +104,13 @@ const FAKE_PNG = Buffer.from(
 
 const seen = {
   accessCode: 0, login: 0, sysConfig: 0, trackList: 0, cover: 0,
-  cookie: null, trackPages: [], trackSizes: [],
+  cookie: null,
+  /** 每次 /track/list 实际收到的 page / size，以及成功时返回的行数 */
+  trackPages: [], trackSizes: [], trackReturned: [],
+  /** 上游按 coverId 回 404 的次数：证明 R4 的地址确实「解析成功但取不回来」 */
+  cover404: 0,
+  /** FAIL_PAGE 只拒绝第一次，重试必须能拿到那一页 */
+  trackFailed: [],
 }
 
 /** 造一首假曲目。字段形状对齐 @shared/types 的 Track。 */
@@ -71,8 +118,9 @@ function fakeTrack(n) {
   return {
     guid: `track-guid-${n}`,
     title: `测试曲目 ${String(n).padStart(4, '0')}`,
-    // 每 7 首里放一首无封面，用来验证占位块这条分支
-    coverId: n % 7 === 0 ? null : 'cover-alpha',
+    // 每 7 首里放一首无封面，用来验证占位块这条分支；
+    // MISSING_COVER 模式下再让每 11 首里有一首的封面在上游 404（R4）
+    coverId: coverKind(n) === 'none' ? null : (coverKind(n) === 'missing' ? MISSING_COVER_ID : 'cover-alpha'),
     year: 2020,
     discNo: 1,
     trackNo: n,
@@ -146,17 +194,30 @@ async function startMockNas() {
       }
       const page = Number(url.searchParams.get('page') ?? '1')
       const size = Number(url.searchParams.get('size') ?? '0')
+      // 先记录再决定成败：失败的那一页也是「客户端请求过的页码」，
+      // 漏记会让「重试打的是哪一页」无从判断。
       seen.trackPages.push(page)
       seen.trackSizes.push(size)
+      // 第 FAIL_PAGE 页只拒绝第一次：重试若打到同一页就会成功，
+      // 打到别处则数量对不上——这正是 R1 的「重试」要证明的东西。
+      if (FAIL_PAGE && page === FAIL_PAGE && !seen.trackFailed.includes(page)) {
+        seen.trackFailed.push(page)
+        json(res, 200, { code: 100002, msg: 'mock 第 2 页瞬断', data: null })
+        return
+      }
+      // SHORT_PAGE 页宁可少返：权限过滤 / 曲目被删就是这个形状
+      const returned = SHORT_PAGE && page === SHORT_PAGE ? Math.min(size, SHORT_SIZE) : size
       const start = (page - 1) * size
       const list = []
-      for (let n = start + 1; n <= Math.min(start + size, TOTAL_TRACKS); n++) list.push(fakeTrack(n))
+      for (let n = start + 1; n <= Math.min(start + returned, TOTAL_TRACKS); n++) list.push(fakeTrack(n))
+      seen.trackReturned.push(list.length)
       json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_TRACKS } })
       return
     }
     if (url.pathname === '/music/api/v1/static/cover') {
       seen.cover += 1
       if (url.searchParams.get('coverId') !== 'cover-alpha') {
+        seen.cover404 += 1
         res.writeHead(404).end()
         return
       }
@@ -274,8 +335,9 @@ async function findPage() {
 // ---------- 主流程 ----------
 
 const { server, port } = await startMockNas()
-const origin = `http://127.0.0.1:${port}`
-console.log(`mock NAS: ${origin}`)
+/** mock 服务端自己的 origin。封面断言必须拿它做反例：mock 也在 127.0.0.1 上。 */
+const mockOrigin = `http://127.0.0.1:${port}`
+console.log(`mock NAS: ${mockOrigin}`)
 
 const env = { ...process.env }
 delete env.ELECTRON_RUN_AS_NODE
@@ -287,6 +349,17 @@ const failures = []
 function assert(label, cond, detail) {
   console.log(`  ${cond ? '✅' : '❌'} ${label}${detail === undefined ? '' : ` — ${JSON.stringify(detail)}`}`)
   if (!cond) failures.push(label)
+}
+
+/** 探针模式（FAIL_TRACKS / FAIL_PAGE / SHORT_PAGE / MISSING_COVER）跑完自行收尾 */
+async function finishMode(verdict) {
+  const modeOk = failures.length === 0
+  console.log(`\n结论: ${modeOk ? `✅ ${verdict}` : `❌ 有 ${failures.length} 条断言未通过: ${failures.join('; ')}`}`)
+  console.log(`\nmock NAS 收到的请求: ${JSON.stringify({ track_list: seen.trackList, static_cover: seen.cover, cover_404: seen.cover404 })}`)
+  console.log(`track/list 的 page 参数: ${JSON.stringify(seen.trackPages)}`)
+  try { app.kill() } catch { /* 已退出 */ }
+  await new Promise((r) => server.close(r))
+  process.exit(modeOk ? 0 : 1)
 }
 
 let ok = false
@@ -312,7 +385,7 @@ try {
     }
     const inputs = [...document.querySelectorAll('.login-card input')]
     if (inputs.length < 4) return 'input 数量不对: ' + inputs.length
-    set(inputs[0], ${JSON.stringify(origin)})
+    set(inputs[0], ${JSON.stringify(mockOrigin)})
     set(inputs[1], ${JSON.stringify(FAKE_CODE)})
     set(inputs[2], ${JSON.stringify(FAKE_USER)})
     set(inputs[3], ${JSON.stringify(FAKE_PASS)})
@@ -347,13 +420,188 @@ try {
     const shot = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
     writeFileSync('probe-output/library-error.png', Buffer.from(shot.data, 'base64'))
     console.log('\n截图: probe-output/library-error.png')
-    console.log(`\nmock NAS 收到的请求: ${JSON.stringify({ track_list: seen.trackList })}`)
 
-    const failOk = failures.length === 0
-    console.log(`\n结论: ${failOk ? '✅ 曲目加载失败时渲染出错误框，未白屏' : `❌ 有 ${failures.length} 条断言未通过: ${failures.join('; ')}`}`)
-    try { app.kill() } catch { /* 已退出 */ }
-    await new Promise((r) => server.close(r))
-    process.exit(failOk ? 0 : 1)
+    await finishMode('曲目加载失败时渲染出错误框，未白屏')
+  }
+
+  // ---- R1：第 2 页失败（第 1 页已成功）不能抹掉已加载的 100 行，且必须能重试 ----
+  if (FAIL_PAGE) {
+    const firstPage = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`第 1 页正常渲染 ${PAGE_SIZE} 行`, firstPage === true)
+
+    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    const bannerShown = await waitFor(ws, `document.querySelector('.view-error-banner') !== null`, 12_000)
+    assert(`第 ${FAIL_PAGE} 页失败后渲染出行内提示条`, bannerShown === true)
+
+    const r1 = await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const text = (el) => el ? el.textContent.trim() : null
+      const banner = document.querySelector('.view-error-banner')
+      const retry = document.querySelector('.retry')
+      const more = document.querySelector('.load-more')
+      return {
+        rowCount: rows.length,
+        firstTitle: text(rows[0]?.querySelector('.track-title-text')),
+        lastTitle: text(rows[rows.length - 1]?.querySelector('.track-title-text')),
+        heading: text(document.querySelector('.view-header h2')),
+        count: text(document.querySelector('.view-count')),
+        bannerPresent: !!banner,
+        bannerRole: banner ? banner.getAttribute('role') : null,
+        bannerText: text(banner),
+        fullScreenError: text(document.querySelector('.view-error')),
+        retryPresent: !!retry,
+        retryText: text(retry),
+        retryDisabled: retry ? retry.disabled : null,
+        loadMorePresent: !!more,
+      }
+    })()`)
+    console.log(`\nR1 捕获的 DOM 状态（第 ${FAIL_PAGE} 页失败后）:\n${JSON.stringify(r1, null, 2)}`)
+
+    console.log('\nR1 断言:')
+    assert(`已加载的 ${PAGE_SIZE} 行仍在屏幕上（没有被错误框替换）`, r1.rowCount === PAGE_SIZE, r1.rowCount)
+    assert('首行仍是第 1 首（列表未被破坏）', r1.firstTitle === '测试曲目 0001', r1.firstTitle)
+    assert(`末行仍是第 ${PAGE_SIZE} 首`, r1.lastTitle === `测试曲目 ${String(PAGE_SIZE).padStart(4, '0')}`, r1.lastTitle)
+    assert('表头与总数仍在', r1.heading === '全部曲目' && r1.count === `${TOTAL_TRACKS} 首`, `${r1.heading} / ${r1.count}`)
+    assert('错误渲染为行内提示条（不是整屏 view-error）', r1.fullScreenError === null && r1.bannerText?.startsWith('加载失败：') === true, `${r1.fullScreenError} | ${r1.bannerText}`)
+    assert('提示条是 role=alert 的可访问节点', r1.bannerRole === 'alert', r1.bannerRole)
+    assert('提示条里有「重试」控件', r1.retryPresent === true && r1.retryText === '重试', r1.retryText)
+    assert('重试可点（loading 已复位）', r1.retryDisabled === false, r1.retryDisabled)
+
+    mkdirSync('probe-output', { recursive: true })
+    const shotErr = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/library-page2-error.png', Buffer.from(shotErr.data, 'base64'))
+    console.log('\n截图: probe-output/library-page2-error.png')
+
+    // mock 只拒绝第一次，所以重试必须成功——且必须打在失败的那一页上
+    await evaluate(ws, `document.querySelector('.retry').click(); true`)
+    const retried = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE * 2}`, 15_000)
+    const afterRetry = await evaluate(ws, SNAPSHOT)
+    console.log(`\nR1 重试后的快照（节选）:\n${JSON.stringify({
+      rowCount: afterRetry.rowCount,
+      first: afterRetry.first?.title,
+      lastTitle: afterRetry.lastTitle,
+      count: afterRetry.count,
+      errorBox: afterRetry.errorBox,
+    }, null, 2)}`)
+
+    console.log('\nR1 重试断言:')
+    assert(`重试后补上第 ${FAIL_PAGE} 页，共 ${PAGE_SIZE * 2} 行`, retried === true && afterRetry.rowCount === PAGE_SIZE * 2, afterRetry.rowCount)
+    assert(`请求页码序列为 ${JSON.stringify([1, FAIL_PAGE, FAIL_PAGE])}（重试打的是失败的那一页，不是第 1 页也不是下一页）`,
+      JSON.stringify(seen.trackPages) === JSON.stringify([1, FAIL_PAGE, FAIL_PAGE]), seen.trackPages)
+    assert('第 1 首仍在原位', afterRetry.first?.title === '测试曲目 0001', afterRetry.first?.title)
+    assert(`末行是第 ${PAGE_SIZE * 2} 首（没有重复追加）`, afterRetry.lastTitle === `测试曲目 ${String(PAGE_SIZE * 2).padStart(4, '0')}`, afterRetry.lastTitle)
+    assert('重试成功后提示条消失', (await evaluate(ws, `document.querySelector('.view-error-banner') === null`)) === true)
+
+    await finishMode('第 2 页失败时保留已加载的列表、显示行内提示条、且能重试成功')
+  }
+
+  // ---- R2：某页少返时，下一页必须是 lastPage+1，不能从行数推算 ----
+  if (SHORT_PAGE) {
+    const firstPage = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`第 1 页正常渲染 ${PAGE_SIZE} 行`, firstPage === true)
+
+    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    const shortLoaded = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE + SHORT_SIZE}`, 15_000)
+    assert(`第 ${SHORT_PAGE} 页只返回 ${SHORT_SIZE} 行，共 ${PAGE_SIZE + SHORT_SIZE} 行`, shortLoaded === true)
+
+    // 关键一击：此时行数是 140，旧的 Math.floor(140/100)+1 会再拉一次第 2 页
+    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    const thirdLoaded = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE + SHORT_SIZE + PAGE_SIZE}`, 15_000)
+    assert(`再翻一次后共 ${PAGE_SIZE + SHORT_SIZE + PAGE_SIZE} 行`, thirdLoaded === true)
+
+    const r2 = await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const titles = rows.map(r => r.querySelector('.track-title-text').textContent.trim())
+      const dup = (xs) => [...new Set(xs.filter((x, i) => xs.indexOf(x) !== i))]
+      /* 第 141 行往后应当是第 3 页取回的 0201..0300（mock 的 page→区段映射，
+         短页留下的 141..200 空洞是 mock 刻意造的）：重复追加第 2 页的话，
+         这一段就会是 0101..0140。 */
+      const tail = titles.slice(${PAGE_SIZE + SHORT_SIZE})
+      return {
+        rowCount: rows.length,
+        firstTitle: titles[0],
+        lastTitle: titles[titles.length - 1],
+        count: document.querySelector('.view-count')?.textContent.trim() ?? null,
+        duplicateTitles: dup(titles),
+        uniqueTitles: new Set(titles).size,
+        tailFromPage3: tail.length === ${PAGE_SIZE} && tail[0] === '测试曲目 0201' && tail[tail.length - 1] === '测试曲目 0300',
+        tailSample: [tail[0], tail[tail.length - 1]],
+      }
+    })()`)
+    console.log(`\nR2 观察到的 page 序列: ${JSON.stringify(seen.trackPages)}（另：每次返回 ${JSON.stringify(seen.trackReturned)} 行）`)
+    console.log(`R2 DOM 快照:\n${JSON.stringify(r2, null, 2)}`)
+
+    console.log('\nR2 断言:')
+    assert('第 3 次请求的页码是 3（不是重复的第 2 页）', seen.trackPages[2] === 3, seen.trackPages)
+    assert('完整页码序列为 [1,2,3]', JSON.stringify(seen.trackPages) === '[1,2,3]', seen.trackPages)
+    assert('没有重复请求第 2 页（mock 只收到一次 page=2）', seen.trackPages.filter((p) => p === SHORT_PAGE).length === 1, seen.trackPages)
+    assert('没有任何标题出现两次（guid 一一对应，没有重复行）', r2.duplicateTitles.length === 0, r2.duplicateTitles)
+    assert('第 141 行起的 100 行来自第 3 页（0201..0300），不是第 2 页的第二次副本',
+      r2.tailFromPage3 === true, r2.tailSample)
+    // 第 3 页拿到的是第 201..300 首：末行是 0300 才说明第 3 次请求真的去取了【第 3 页】，
+    // 而不是把第 2 页（0101..0140）又追加了一遍。
+    assert('末行是第 3 页的最后一首（测试曲目 0300），证明确实取的第 3 页',
+      r2.lastTitle === `测试曲目 ${String(PAGE_SIZE * 3).padStart(4, '0')}`, r2.lastTitle)
+    assert(`行数 = 100 + 40 + 100 = ${PAGE_SIZE + SHORT_SIZE + PAGE_SIZE}（追加，条目数与请求一致）`,
+      r2.rowCount === PAGE_SIZE + SHORT_SIZE + PAGE_SIZE, r2.rowCount)
+    assert('总数显示不变', r2.count === `${TOTAL_TRACKS} 首`, r2.count)
+
+    mkdirSync('probe-output', { recursive: true })
+    const shotShort = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/library-short-page.png', Buffer.from(shotShort.data, 'base64'))
+    console.log('\n截图: probe-output/library-short-page.png')
+
+    await finishMode('某页少返时页码仍严格递增，没有重复追加')
+  }
+
+  // ---- R4：封面地址解析成功但上游 404，必须退回占位块而不是破图 ----
+  if (MISSING_COVER) {
+    const coversSettled = await waitFor(
+      ws,
+      `document.querySelectorAll('img.cover').length === ${IMG_COVERS}
+       && document.querySelectorAll('.cover-placeholder').length === ${NULL_COVERS}
+       && [...document.querySelectorAll('img.cover')].every(i => i.complete && i.naturalWidth > 0)`,
+      15_000
+    )
+    assert(`封面稳定：${IMG_COVERS} 张缩略图全部加载成功、${NULL_COVERS} 行占位块`, coversSettled === true)
+
+    const r4 = await evaluate(ws, `(() => {
+      const imgs = [...document.querySelectorAll('img.cover')]
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      /* 第 11 首（n=11）的 coverId 是 mock 会 404 的值 */
+      const row11 = rows[10]
+      return {
+        rowCount: rows.length,
+        coverImgs: imgs.length,
+        coverPlaceholders: document.querySelectorAll('.cover-placeholder').length,
+        /* 破图 = complete 且 naturalWidth 为 0 —— R4 修好前这里非 0 */
+        brokenImgs: imgs.filter(i => i.complete && i.naturalWidth === 0).length,
+        imgsWithSrc: imgs.filter(i => i.getAttribute('src')).length,
+        pendingImgs: imgs.filter(i => !i.getAttribute('src')).length,
+        row11HasImg: !!row11.querySelector('img.cover'),
+        row11HasPlaceholder: !!row11.querySelector('.cover-placeholder'),
+        row11Title: row11.querySelector('.track-title-text').textContent.trim(),
+        row11PlaceholderLabel: row11.querySelector('.cover-placeholder')?.getAttribute('aria-label') ?? null,
+      }
+    })()`)
+    console.log(`\nR4 捕获的 DOM 状态:\n${JSON.stringify(r4, null, 2)}`)
+    console.log(`mock 按 coverId 回 404 的次数: ${seen.cover404}`)
+
+    console.log('\nR4 断言:')
+    assert('mock 确实对坏 coverId 回了 404（地址是「解析成功但取不回来」）', seen.cover404 > 0, seen.cover404)
+    assert('没有破图（complete 且 naturalWidth=0 的 <img> 为 0）', r4.brokenImgs === 0, r4.brokenImgs)
+    assert('没有 src 为空 / 未捕获错误的 <img>', r4.pendingImgs === 0, r4.pendingImgs)
+    assert('404 的那一行渲染为 .cover-placeholder 而不是 <img>', r4.row11HasPlaceholder === true && r4.row11HasImg === false, `placeholder=${r4.row11HasPlaceholder} img=${r4.row11HasImg}`)
+    assert('占位块带 alt（aria-label 为曲名）', r4.row11PlaceholderLabel === r4.row11Title, r4.row11PlaceholderLabel)
+    assert(`占位块 ${NULL_COVERS} = 无 coverId 的 ${NO_COVER_ID} + 404 回退的 ${MISSING_COVERS}；缩略图 ${IMG_COVERS}`,
+      r4.coverPlaceholders === NULL_COVERS && r4.coverImgs === IMG_COVERS, `${r4.coverPlaceholders}/${r4.coverImgs}`)
+
+    mkdirSync('probe-output', { recursive: true })
+    const shotCover = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/library-cover-404.png', Buffer.from(shotCover.data, 'base64'))
+    console.log('\n截图: probe-output/library-cover-404.png')
+
+    await finishMode('封面取不回来时回退为占位块，没有破图')
   }
 
   const tableReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > 0`, 15000)
@@ -393,7 +641,17 @@ try {
   assert(`无封面的 ${NULL_COVERS} 首渲染为占位块`, p1.coverPlaceholders === NULL_COVERS, p1.coverPlaceholders)
   assert(`有封面的 ${IMG_COVERS} 首渲染为缩略图`, p1.coverImgs === IMG_COVERS, p1.coverImgs)
   assert('封面经本地代理真的加载成功（naturalWidth > 0）', p1.coverLoaded === IMG_COVERS, `${p1.coverLoaded}/${p1.coverImgs}`)
-  assert('封面地址指向 127.0.0.1 本地代理', typeof p1.coverSrcSample === 'string' && p1.coverSrcSample.startsWith('http://127.0.0.1:') && p1.coverSrcSample.includes('?t='), p1.coverSrcSample)
+  // R6：mock 服务端也在 127.0.0.1 上，只比 startsWith('http://127.0.0.1:') 区分不出
+  // 「走了本地 relay」和「直连了 mock」。必须比到端口为止。
+  // 用 URL.origin 精确比对而不是字符串前缀：relay 端口 12345 会误撞 mock 端口 1234 的前缀。
+  const coverSrc = typeof p1.coverSrcSample === 'string' ? new URL(p1.coverSrcSample) : null
+  assert('封面地址是 127.0.0.1 上的本地代理，且确实不是 mock 服务端（走了 relay 而非直连）',
+    coverSrc !== null
+      && coverSrc.hostname === '127.0.0.1'
+      && coverSrc.origin !== mockOrigin
+      && coverSrc.pathname.startsWith('/cover/')
+      && coverSrc.searchParams.get('t') !== null,
+    p1.coverSrcSample)
   assert('缩略图为 36×36 圆角', p1.thumbBox?.w === 36 && p1.thumbBox?.h === 36, p1.thumbBox)
   assert('无错误框 / 无 loading 残留', p1.errorBox === null && p1.loading === null)
   assert('首页底部有「加载更多」（1066 > 100）', p1.loadMorePresent === true && p1.loadMoreText === '加载更多', p1.loadMoreText)
@@ -462,6 +720,65 @@ try {
   writeFileSync('probe-output/library-page2-bottom.png', Buffer.from(shot3.data, 'base64'))
   console.log('\n截图: probe-output/library-page2-bottom.png')
 
+  // ---- R6：一直点到「加载更多」消失，把最后一页（1066 = 10×100 + 66）走完 ----
+  // mock 故意用 1066 而不是 PAGE_SIZE 的整数倍，最后一页的边界以前从未被跑到。
+  const totalPages = Math.ceil(TOTAL_TRACKS / PAGE_SIZE)
+  console.log(`\n一直点到最后一页（共 ${totalPages} 页，末页应为 ${TOTAL_TRACKS % PAGE_SIZE} 行）:`)
+  for (let p = 3; p <= totalPages; p++) {
+    const before = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
+    await evaluate(ws, `document.querySelector('.load-more').click(); true`)
+    const grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
+    console.log(`  第 ${p} 页: ${before} → ${await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)} 行`)
+    assert(`第 ${p} 页加载后行数增加`, grew === true)
+    if (!grew) break
+  }
+
+  const atEnd = await waitFor(ws, `document.querySelector('.load-more') === null`, 20_000)
+  assert('点到底后「加载更多」按钮消失', atEnd === true)
+
+  const last = await evaluate(ws, `(() => {
+    const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+    const titles = rows.map(r => r.querySelector('.track-title-text').textContent.trim())
+    const indexes = rows.map(r => r.querySelector('.col-index').textContent.trim())
+    return {
+      rowCount: rows.length,
+      firstTitle: titles[0],
+      lastTitle: titles[titles.length - 1],
+      lastIndex: indexes[indexes.length - 1],
+      uniqueTitles: new Set(titles).size,
+      uniqueIndexes: new Set(indexes).size,
+      /* 序号由位置推出，天然连续；真正要钉的是「第 N 行就是第 N 首」，
+         重复追加 / 漏页都会让它在某个位置错开。 */
+      titleMatchesIndex: titles.every((t, i) => t === '测试曲目 ' + String(i + 1).padStart(4, '0')),
+      count: document.querySelector('.view-count')?.textContent.trim() ?? null,
+      loadMorePresent: document.querySelector('.load-more') !== null,
+      coverImgs: document.querySelectorAll('img.cover').length,
+      coverPlaceholders: document.querySelectorAll('.cover-placeholder').length,
+      errorBox: document.querySelector('.view-error')?.textContent.trim() ?? null,
+      banner: document.querySelector('.view-error-banner')?.textContent.trim() ?? null,
+    }
+  })()`)
+  console.log(`\n最后一页快照:\n${JSON.stringify(last, null, 2)}`)
+  console.log(`每页实际返回行数: ${JSON.stringify(seen.trackReturned)}`)
+
+  console.log('\n最后一页断言:')
+  assert(`行数等于总数 ${TOTAL_TRACKS}`, last.rowCount === TOTAL_TRACKS, last.rowCount)
+  assert('页码序列为 1..' + totalPages, JSON.stringify(seen.trackPages) === JSON.stringify(Array.from({ length: totalPages }, (_, i) => i + 1)), seen.trackPages)
+  assert('每次请求 size 都是 PAGE_SIZE', seen.trackSizes.every((s) => s === PAGE_SIZE) && seen.trackSizes.length === totalPages, seen.trackSizes)
+  assert(`最后一页只返回 ${TOTAL_TRACKS % PAGE_SIZE} 行`, seen.trackReturned[seen.trackReturned.length - 1] === TOTAL_TRACKS % PAGE_SIZE, seen.trackReturned.slice(-3))
+  assert('倒数第二页仍是满页（对照，证明末页是边界而不是提前截断）', seen.trackReturned[seen.trackReturned.length - 2] === PAGE_SIZE, seen.trackReturned.slice(-3))
+  assert('「加载更多」按钮已隐藏', last.loadMorePresent === false)
+  assert(`末行是第 ${TOTAL_TRACKS} 首`, last.lastTitle === `测试曲目 ${TOTAL_TRACKS}`, last.lastTitle)
+  assert(`末行序号为 ${TOTAL_TRACKS}`, last.lastIndex === String(TOTAL_TRACKS), last.lastIndex)
+  assert('没有重复标题（每首只出现一次）', last.uniqueTitles === last.rowCount, `${last.uniqueTitles}/${last.rowCount}`)
+  assert('序号连续 1..N 且与数据一一对应（第 N 行就是第 N 首）', last.uniqueIndexes === last.rowCount && last.titleMatchesIndex === true, `${last.uniqueIndexes}/${last.rowCount} match=${last.titleMatchesIndex}`)
+  assert('每行恰好一个封面元素（缩略图或占位块）', last.coverImgs + last.coverPlaceholders === last.rowCount, `${last.coverImgs}+${last.coverPlaceholders}`)
+  assert('全程无错误框 / 无提示条', last.errorBox === null && last.banner === null, `${last.errorBox} | ${last.banner}`)
+
+  const shot4 = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+  writeFileSync('probe-output/library-last-page.png', Buffer.from(shot4.data, 'base64'))
+  console.log('\n截图: probe-output/library-last-page.png')
+
   console.log(`\nmock NAS 收到的请求: ${JSON.stringify({
     access_code_verify: seen.accessCode, login: seen.login, sys_config: seen.sysConfig,
     track_list: seen.trackList, static_cover: seen.cover,
@@ -470,11 +787,11 @@ try {
   console.log(`登录请求携带的 cookie: ${seen.cookie ?? '（无）'}`)
 
   assert('登录成功（无错误框）', hasError === null, hasError)
-  assert('track/list 被真实调用', seen.trackList >= 2, seen.trackList)
+  assert(`track/list 被真实调用 ${totalPages} 次（每页一次）`, seen.trackList === totalPages, seen.trackList)
   assert('封面走的是 static/cover 路径', seen.cover > 0, seen.cover)
 
   ok = failures.length === 0
-  console.log(`\n结论: ${ok ? '✅ 登录后曲目表按页渲染、翻页为追加' : `❌ 有 ${failures.length} 条断言未通过: ${failures.join('; ')}`}`)
+  console.log(`\n结论: ${ok ? '✅ 登录后曲目表按页渲染、翻页为追加、最后一页（1066 = 10×100 + 66）边界正确' : `❌ 有 ${failures.length} 条断言未通过: ${failures.join('; ')}`}`)
   process.exitCode = ok ? 0 : 1
 } catch (err) {
   console.error('\n验证失败:', err.message)
