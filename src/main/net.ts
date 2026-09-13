@@ -10,7 +10,12 @@ export interface CertificatePolicyOptions {
 /** 调用方提供的取主机函数可能抛出；抛出按「未配置」处理（fail closed） */
 function safeAllowedHost(opts: CertificatePolicyOptions): string | null {
   try {
-    return opts.getAllowedHost()
+    const v: unknown = opts.getAllowedHost()
+    // 类型系统声明了 string | null，但 Task 8 接的是【用户可编辑的配置文件】。
+    // 手改成数字（如 host: 11026）会让 normalizeHost 抛 TypeError，
+    // 而那不在 try 内 —— 与「getAllowedHost 抛出」是同一个失败模式，
+    // 只是换了输入：callback 不会被调用，请求挂住，异常冒成未捕获异常。
+    return typeof v === 'string' ? v : null
   } catch {
     return null
   }
@@ -42,7 +47,13 @@ export function isAllowedHost(host: string | null, allowed: string | null): bool
   // 注意是 falsy 判断而非 null 判断：空串同样是「没配置」，
   // 而 '' === '' 会让它意外走进放行分支。
   if (!host || !allowed) return false
-  return normalizeHost(host) === normalizeHost(allowed)
+  const h = normalizeHost(host)
+  const a = normalizeHost(allowed)
+  // 归一化【之后】还要再判一次空：normalizeHost 可能把不同的非空输入
+  // 都塌缩成空串（'.' 会被 URL 解析出 hostname '.'，再去根点就成了 ''），
+  // 那会让两个无关的值相等。归一化后的空 host 一律拒绝。
+  if (h === '' || a === '') return false
+  return h === a
 }
 
 let installed = false

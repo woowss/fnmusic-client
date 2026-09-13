@@ -145,6 +145,30 @@ describe('installCertificatePolicy', () => {
     expect(f.prevented).toBe(false)
   })
 
+  // 与上一条【同一个失败模式，不同输入】：抛出已经被 safeAllowedHost 的 try 接住，
+  // 但返回一个真值非字符串（配置被手改成 host: 11026）会走到 try 之外的
+  // normalizeHost，抛 TypeError —— callback 同样不会被调用，请求挂住，
+  // 异常从监听器冒成未捕获异常。类型系统拦得住编译期，拦不住用户手改的配置文件。
+  const badHostValues: Array<[string, unknown]> = [
+    ['数字', 11026],
+    ['布尔', true],
+    ['对象', { host: 'nas.local' }],
+  ]
+
+  it.each(badHostValues)(
+    'getAllowedHost 返回非字符串（%s）时拒绝，而不是抛错让请求挂住',
+    async (_label, bad) => {
+      const net = await loadNet()
+      net.installCertificatePolicy({
+        getAllowedHost: () => bad as unknown as string,
+      })
+      const f = fire('https://nas.local/')
+      expect(() => f.run()).not.toThrow()
+      expect(f.allowed).toBe(false)
+      expect(f.prevented).toBe(false)
+    },
+  )
+
   it('配置里带协议与端口也能匹配', async () => {
     // 用户很可能把地址整段粘进来
     const net = await loadNet()
@@ -168,13 +192,10 @@ describe('installCertificatePolicy', () => {
     const f = fire('https://nas.local/')
     f.run()
     expect(f.allowed).toBe(false)
-    // 上面那条 URL 的 hostname 是 nas.local，压根走不到 '' === '' 那条分支；
-    // 真正要钉死的是「空主机名 + 空配置」不得放行。
-    // file: URL 的 hostname 就是空串，用它把那个分支真正走一遍。
-    const g = fire('file:///tmp/music')
-    g.run()
-    expect(g.allowed).toBe(false)
-    expect(g.prevented).toBe(false)
+    // 上一轮这里用 file:/// 的合成 URL（其 hostname 恰为空串）把 '' === '' 那条分支
+    // 走了一遍。现在「归一化成空串」这一类由下面 isAllowedHost 的直接表测试覆盖，
+    // 且覆盖得更准（'.' 与 '   ' 归一化后都成 ''，是本类里真正会被误判的形状），
+    // 因此删掉了那段合成 URL；本用例保留它对监听器的端到端断言。
   })
 
   it('重复调用会更新选项，而不是沿用旧闭包', async () => {
@@ -192,5 +213,33 @@ describe('installCertificatePolicy', () => {
     net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
     net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
     expect(listeners).toHaveLength(1)
+  })
+})
+
+// isAllowedHost 已导出，但此前只被 installCertificatePolicy 的监听器间接跑到。
+// 把这四条性质集中钉在一张表里，安全核心不再依赖「某个用例恰好路过它」：
+//   1) 两个伪装方向都拒绝 —— 只有精确相等，绝不放宽为前后缀匹配
+//   2) 等价形态：大小写 / 两侧空白 / FQDN 根点 / 协议+端口
+//   3) 归一化成空串类：'.' 与 '   ' 本是两个无关的非空值，归一化后都是 ''，
+//      不得因此相等（归一化【之后】必须再判一次空）
+//   4) 「没配」与「空主机名」都不放行
+describe('isAllowedHost（直接表测试）', () => {
+  const cases: Array<[string, string | null, string | null, boolean]> = [
+    ['后缀伪装 nas.local.attacker.net 被拒', 'nas.local.attacker.net', 'nas.local', false],
+    ['前缀伪装 evil-nas.local 被拒', 'evil-nas.local', 'nas.local', false],
+    ['大小写不同视为同一主机', 'NAS.LOCAL', 'nas.local', true],
+    ['两侧空白被忽略', '  nas.local  ', 'nas.local', true],
+    ['FQDN 根点被忽略', 'nas.local.', 'nas.local', true],
+    ['配置里的协议与端口被忽略', 'https://nas.local:11026', 'nas.local', true],
+    ['两侧都带协议与端口也视为等价', 'https://nas.local:11026', 'nas.local:11026', true],
+    ["归一化成空串：'.' vs '   ' 不得相等", '.', '   ', false],
+    ["归一化成空串：'' vs '' 不得相等", '', '', false],
+    ['未配置主机（null）不放行', 'nas.local', null, false],
+    ['空主机名不放行', null, 'nas.local', false],
+  ]
+
+  it.each(cases)('%s', async (_name, host, allowed, expected) => {
+    const { isAllowedHost } = await loadNet()
+    expect(isAllowedHost(host, allowed)).toBe(expected)
   })
 })
