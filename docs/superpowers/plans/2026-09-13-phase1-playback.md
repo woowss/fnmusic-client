@@ -5835,6 +5835,49 @@ export function createPagedList<T>(opts: {
 **已有语义一条都不能丢**：在途守卫、代次比对（成功与 catch 两条路径都要）、
 `lastPage` 只由成功响应推进、错误槽位独立、`reset()` 递增代次并清 `pendingRestart`。
 
+## Task B 评审修复要求
+
+**B1（Critical）`FAIL_TRACKS_ONCE=1` 模式被永久弄坏了。**
+`verify-login-e2e.mjs` 里 `assert('恢复后「加载更多」回来了', recovered2.loadMorePresent === true)`
+——而 `.load-more` 已被删除，这条断言**再也不可能通过**（实测该模式 exit 1）。
+它是 R8「首页失败 → 出现可用的重试」的回归网，正是本次重构动到的路径。
+改为 `recovered2.sentinelPresent === true`（哨兵现在是分页控件）。
+同时：`没有渲染「加载更多」` 那条断言现在恒真、已失去意义；
+`切走后曲目表已卸载` 那条标签写着「没有哨兵」但实际查的是 `loadMorePresent`——补上真实检查。
+**实现者的模式表漏列了 `FAIL_TRACKS` / `FAIL_TRACKS_ONCE` / `MISSING_COVER` 三个模式**，
+补全并跑通。
+
+**B2（Important）页底失败后用户够不着重试——被删掉的按钮本来就是那个"够得着的重试"。**
+`.content-area` 是滚动容器、`.view-error-banner` 没有 sticky、行高约 48px，
+所以第 N 页失败时提示条在用户上方约 4800px 处。旧代码的
+`<button className="load-more" onClick={retry}>` 正好在用户所在的位置，
+点一下就恢复；现在底部**什么都没有**——没有错误文字、没有「加载中…」、列表就是不再增长。
+修法（**不能影响空列表的全屏错误分支**，那是另一个元素、且不渲染哨兵）：
+给 `.view-error-banner` 加 `position: sticky; top: 0; z-index: 1;`。
+
+**B3（Important）搜索只实现了「回车」，缺「停止输入后」。**
+计划写的是「回车或停止输入后」。补上防抖（~300ms）即可，并确保
+防抖与回车不会并发发出两次同样的查询。
+
+**B4（Minor）列表"没有增长"时没有守卫。** `requestNext` 挡了在途、错误、到底三种情况，
+但没挡「请求成功返回 0 行而 total 仍大于 items.length」——那时哨兵不回移，
+每次 loading 翻转都重新布防，可能每个往返发一次请求、无限循环。
+加一句：`lastPage` 推进了但 `items.length` 没变就不再自动请求。
+（实测未复现，属加固。）
+
+**B5（Minor）`key={t.guid}` 假设了 guid 在列表内唯一——播放历史不满足。**
+同一首歌播两次就是两行、同一个 guid：React key 重复，且 `playQueue(items, i)` 的索引歧义。
+用户历史里有 1016 条，这是真实场景而非理论问题。
+改为 `key` 带上下标（或让历史行带上自己的条目 id）。
+**动之前先确认 `play-history/list` 的真实返回形状**（Phase 0 的记录显示它返回的是
+曲目形状的对象、带 `guid`），把结论写进报告。
+
+**B6（Minor）重复提交同一个查询不会重置滚动位置。**
+`listKey` 只在查询串变化时改变，所以「滚到下面 → 再搜同一个词」仍会命中 §3 修过的那个缺陷。
+让重复提交也算一次重置。
+
+---
+
 ## Task B — 无限滚动、侧边栏、搜索
 
 **Files:**
