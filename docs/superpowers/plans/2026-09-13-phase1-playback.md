@@ -1,5 +1,42 @@
 # Phase 1「能听歌」实现计划
 
+## 终审修复 —— 第二轮（换栈引入的回归）
+
+**C5（Critical）`redirect: 'manual'` 在 `net.fetch` 下会抛异常，C2 整段是死代码。**
+实测（Electron 33.4.11）：`net.fetch(url, { redirect: 'manual' })` **抛
+`"Redirect was cancelled"`**，而不是返回 3xx 响应。于是
+`first.status >= 300` 那条分支**永远走不到**，任何 302 的流或封面都变成 relay 502。
+这是 C1 换栈引入的**回归**：网盘曲目（302 跳 CDN）与封面重定向在 undici 下本来是好的。
+
+**修法：删掉手动的同源/跨源 cookie 判断，改用 `redirect: 'follow'`。**
+Chromium 的 cookie 会话本来就按主机隔离，而 `music-token` / `os-access-code`
+都是 host-only cookie——跨源重定向**自动**不会带上它们。
+这正是 C2 想防的泄漏，且不需要手工检查状态码。
+（若将来确实需要观察 3xx，`net.request` 才支持 manual，`net.fetch` 不支持。）
+
+**C6（Important）cookie 写入是 fire-and-forget，与注释承诺的顺序不符。**
+`index.ts` 里是 `void jar.set(...)`，而 `app.ts` 的注释写着
+「token 必须在渲染进程拉取之前就位」。promise 没被 await，所以没有顺序保证：
+真实的、会校验鉴权的 NAS 可能让第一次 `listTracks` 撞上 401。
+让 `onSessionToken` 返回该 promise，并在 `login()` 返回前 `await`。
+
+**C7（Minor）手动 `Cookie` 头现在是死代码。**
+`net.fetch` 会静默丢弃它（已实测）。留着会误导读者以为头在起作用，
+而实际是会话 cookie 在送货。删掉。
+
+**C8（Minor）失败的重新登录没有清掉旧 token。**
+`login()` 的 catch 分支应调 `onSessionToken(origin, null)`。
+今天无害（relay 已关、没有发往该源的流量），但「登出即移除」这个不变量要名副其实。
+
+**C9（Minor）IPv6 白名单不匹配。**
+`new URL('https://[::1]:x').hostname` 是**带方括号**的 `[::1]`，
+而 Chromium 传给 verifyProc 的是不带括号的 `::1` —— IPv6 的自签 NAS 会被拒。
+
+**C10（Minor）`setCertificateVerifyProc` 的结果会被网络服务缓存**，
+已放行的主机会保持放行直到缓存清除。本应用无登出后访问旧源的流量，故无害，但值得知情。
+
+---
+
 ## 终审（整分支评审）修复要求 —— 必须先做
 
 整分支评审发现一条 **Critical**，任何单任务评审都看不到：
