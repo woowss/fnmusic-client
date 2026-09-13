@@ -30,6 +30,18 @@
  * PLAYER 模式的要害是**拖动进度条必须另发一次 Range 请求**——那正是 Task 6 本地代理
  * 存在的理由。mock 的 /music/api/v1/track/stream 会按 §4.1 的契约回 206 + Accept-Ranges
  * + Content-Range，并把每一次收到的 Range 头原样记下来，跑完打印成请求序列。
+ *
+ * PLAYER 模式同时覆盖评审修复要求里的现场（R1 / R2 / R3 / R5 / R6 / R7 / R8 / R9）：
+ *   - R1：让 streamUrl 失败。**mock 做不到这件事**——streamUrl 只在主进程里拼一个
+ *         本地代理地址，全程不碰上游；渲染进程那一侧也替不掉（contextBridge 暴露
+ *         的对象是冻的）。所以这里直接调 IPC 的 auth.logout()：主进程会话被拆掉，
+ *         而渲染进程的 authStore 毫不知情，界面照旧停在主界面上、播放栏还在。
+ *         此刻双击任何一行，streamUrl 必然失败 —— 正是要修的那条分支。
+ *   - R2：连点 ⏭ 到队尾（第 100 行）再按一次，检查元素**真的**暂停了。
+ *   - R3：点侧边栏「退出登录」走 authStore.logout()，再重新登录，检查播放器是否干净。
+ *   - R5 / R7：进度条的键盘可达性与「拖动被取消」。
+ *   - R8：队首按 ⏮ 必须重播当前曲目。
+ *   - R9：seek 窗口内不许出现 bytes=0-（旧写法会把它忽略掉），并附判别力自检。
  */
 
 import { spawn } from 'node:child_process'
@@ -550,7 +562,17 @@ function cdp(wsUrl, method, params = {}, timeoutMs = 20_000) {
 
 async function evaluate(wsUrl, expression, { awaitPromise = false, timeoutMs = 20_000 } = {}) {
   const r = await cdp(wsUrl, 'Runtime.evaluate', { expression, returnByValue: true, awaitPromise }, timeoutMs)
-  if (r?.exceptionDetails) throw new Error(r.exceptionDetails.text)
+  if (r?.exceptionDetails) {
+    // 渲染进程里抛出的异常，CDP 只把 `text` 给成 "Uncaught"，真正的信息
+    // （异常描述与调用栈）在 exception / stackTrace 里。不带上它们，
+    // 一次失败就只剩「验证失败: Uncaught」这种没法查的消息。
+    const d = r.exceptionDetails
+    const frames = (d.stackTrace?.callFrames ?? [])
+      .slice(0, 5)
+      .map((f) => `\n      at ${f.functionName || '(匿名)'} ${f.url.replace(/^file:\/\/.*\/out\//, 'out/')}:${f.lineNumber + 1}:${f.columnNumber + 1}`)
+      .join('')
+    throw new Error(`${d.exception?.description ?? d.text}${frames}`)
+  }
   return r?.result?.value
 }
 
@@ -1319,9 +1341,18 @@ try {
       }
       Wrapped.prototype = Orig.prototype
       window.Audio = Wrapped
+      // 顺带把 load() 记下来：引擎每次「换源」都要经过它。mock 那一侧看不到
+      // 重复请求时（同一地址、响应可缓存），这是唯一能证明「又走了一遍
+      // 取地址 → load → play」的地方（R1 里错误态的 ▶ 重试就要靠它）。
+      window.__loadCalls = []
+      const origLoad = HTMLMediaElement.prototype.load
+      HTMLMediaElement.prototype.load = function (...args) {
+        window.__loadCalls.push(this.getAttribute('src'))
+        return origLoad.apply(this, args)
+      }
       return window.Audio === Wrapped
     })()`)
-    assert('能把渲染进程的 window.Audio 包一层（否则元素无从观察）', patched === true, patched)
+    assert('能把渲染进程的 window.Audio / HTMLMediaElement.load 包一层（否则元素与换源都无从观察）', patched === true, patched)
 
     // 播放中画面一直在重绘（进度条每 250ms 动一次），截图偶尔会超过 cdp() 默认的 20 秒。
     // 这是抓图超时，不是断言失败——给足时间，别让它把整轮验证带走。
@@ -1353,15 +1384,36 @@ try {
         barTop: bar ? Math.round(bar.getBoundingClientRect().top) : null,
         barBorderTop: bar ? getComputedStyle(bar).borderTopWidth : null,
         barGrid: bar ? getComputedStyle(bar).gridTemplateColumns : null,
-        contentOverflowY: getComputedStyle(document.querySelector('.content-area')).overflowY,
+        /* 登出之后内容区已经卸载，快照必须还能拍——不能对着 null 取样式 */
+        contentOverflowY: (() => {
+          const a = document.querySelector('.content-area')
+          return a ? getComputedStyle(a).overflowY : null
+        })(),
         horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
         audioCount: window.__audioEls ? window.__audioEls.length : -1,
+        /* 进度条的键盘可达性（R5）：role / tabIndex / aria-* 全在这里 */
+        rail: rail ? {
+          role: rail.getAttribute('role'),
+          tabIndex: rail.tabIndex,
+          ariaLabel: rail.getAttribute('aria-label'),
+          ariaValueNow: rail.getAttribute('aria-valuenow'),
+          ariaValueMax: rail.getAttribute('aria-valuemax'),
+          ariaValueText: rail.getAttribute('aria-valuetext'),
+          focused: document.activeElement === rail,
+          outline: getComputedStyle(rail).outlineStyle + ' ' + getComputedStyle(rail).outlineWidth,
+        } : null,
         audio: el ? {
           src: el.src,
+          /* 属性的读写分开：失败落地时引擎是 removeAttribute('src') 清源，
+             只看 el.src 会被解析成文档地址而看不出「源已经不在了」 */
+          srcAttr: el.getAttribute('src'),
           currentTime: Math.round(el.currentTime * 1000) / 1000,
           duration: Number.isFinite(el.duration) ? Math.round(el.duration * 1000) / 1000 : null,
           volume: el.volume,
           paused: el.paused,
+          ended: el.ended,
+          /* 已缓冲到哪一秒：判断「还在响」到底是靠缓冲还是靠新请求 */
+          bufferedEnd: el.buffered.length ? Math.round(el.buffered.end(el.buffered.length - 1) * 1000) / 1000 : null,
           readyState: el.readyState,
           errorCode: el.error ? el.error.code : null,
         } : null,
@@ -1466,23 +1518,64 @@ try {
     console.log(`[T12] 拖动落点约在总长的 60% ≈ 字节 ${expectedStart}（30 分钟 × 176400 B/s × 0.6）`)
     console.log(`[T12] 拖动后的播放状态: ${JSON.stringify({ fillPct: p3.fillPct, times: p3.times, currentTime: p3.audio?.currentTime, duration: p3.audio?.duration })}`)
 
-    // 只认「起点大于 0」的那条：重新从头拉一条 bytes=0- 不算数，
-    // 那正是「代理没透传 Range」时会发生的事。
-    const rangedSeek = seekRequests.find((r) => Number(/^bytes=(\d+)-/.exec(r.range ?? '')?.[1] ?? 0) > 0)
-    const seekStart = rangedSeek ? Number(/^bytes=(\d+)-/.exec(rangedSeek.range)[1]) : null
+    // R9：判定「不是重新下载」只有两条承重证据——mock 记下的 Range 头，
+    // 以及 <audio> 的 currentTime。**不能**去断言 mock 回了 206 还是 200：
+    // 那是 mock 自己按收到的请求决定的事，断言它等于同义反复。
+    //
+    // 而且查找器不能再「忽略 bytes=0-」：只挑一条起点 > 0 的请求，
+    // 会把「既重新下载、又照常 seek」的实现放过去——那个实现在
+    // 「拖进度条不重新下载」这件事上是错的，却照样能过。所以反过来断言
+    // seek 窗口里【不存在】bytes=0-。
+    const rangeStart = (r) => {
+      const m = /^bytes=(\d+)-/.exec((r.range ?? '').trim())
+      return m ? Number(m[1]) : null
+    }
+    const isReDownload = (r) => (r.range ?? '').trim().startsWith('bytes=0-')
+    const reDownloads = seekRequests.filter(isReDownload)
+    const rangedSeek = seekRequests.find((r) => (rangeStart(r) ?? 0) > 0)
+    const seekStart = rangedSeek ? rangeStart(rangedSeek) : null
+    // 播放头折算成字节（WAV 是 CBR：44 字节头 + 秒数 × 176400）
+    const playedByte = p3.audio ? 44 + p3.audio.currentTime * WAV_DATA_BYTES_PER_SEC : null
 
     console.log('\n[T12] 断言（拖进度条必须另发 Range 请求）:')
     assert('拖动后 mock 确实收到了【新的】/track/stream 请求', newRangeRequest === true && seekRequests.length > 0, seekRequests)
     assert('新请求带 Range 头（不是无 Range 的全量重下）', rangedSeek !== undefined, seekRequests.map((r) => r.range))
+    assert('R9：seek 窗口里没有 bytes=0-（拖动后的请求不是从头重新下载）',
+      reDownloads.length === 0, reDownloads.map((r) => r.range))
+    assert('R9：Range 起点与 <audio>.currentTime 指向同一处（两条承重证据互证）',
+      seekStart !== null && playedByte !== null && Math.abs(playedByte - seekStart) < 2 * WAV_DATA_BYTES_PER_SEC,
+      `Range 起点 ${seekStart} vs 播放头折算 ${Math.round(playedByte)}（差 ${Math.round(playedByte - seekStart)} 字节）`)
     assert('新 Range 的起点是拖动落点附近（不是又从头开始）',
       seekStart !== null && seekStart > 0.3 * expectedStart && seekStart < 1.5 * expectedStart,
       `Range 起点 ${seekStart} vs 期望 ≈ ${expectedStart}`)
-    assert('mock 对新请求回 206 而不是 200（Content-Range 起点即 Range 起点）',
-      seekServed.some((s) => s.status === 206 && s.start === seekStart), seekServed)
     assert('拖动后播放头真的跳到了目标处（不是慢慢播过去的）',
       (p3.audio?.currentTime ?? 0) > 0.3 * (p3.audio?.duration ?? 0), `${p3.audio?.currentTime} / ${p3.audio?.duration}`)
     assert('拖动后进度条填充过半（UI 与播放头一致）', pctOf(p3.fillPct) > 50, p3.fillPct)
     assert('拖动过程中没有报错', p3.error === null, p3.error)
+
+    // ---- R9 判别力自检 ----
+    // 用【真实跑出来的请求】拼出「既重新下载、又照常 seek」的实现，看两条
+    // 写法各自怎么判：旧写法（找一条起点 > 0 的、忽略 bytes=0-）会放过它，
+    // 新写法必须拒绝它。同时确认新写法不是一味拒绝——真实的拖动窗口它要接受。
+    const loadWindow = seen.streamRequests.slice(0, requestsBeforeSeek)
+    const oldAccepts = (w) => w.some((r) => (rangeStart(r) ?? 0) > 0)
+    const newAccepts = (w) => w.length > 0 && w.every((r) => !isReDownload(r))
+    const mutatedWindow = [loadWindow[0], ...seekRequests]
+    console.log('\n[R9] 判别力自检（三组窗口都用真实请求拼）:')
+    console.log(`  首次加载（真实）   : ${JSON.stringify(loadWindow.map((r) => r.range))}`)
+    console.log(`  拖动后（真实）     : ${JSON.stringify(seekRequests.map((r) => r.range))}`)
+    console.log(`  重新下载 + seek（坏实现，拼出来的）: ${JSON.stringify(mutatedWindow.map((r) => r.range))}`)
+    console.log(`  旧写法 接受? 首次加载=${oldAccepts(loadWindow)} 拖动后=${oldAccepts(seekRequests)} 坏实现=${oldAccepts(mutatedWindow)}`)
+    console.log(`  新写法 接受? 首次加载=${newAccepts(loadWindow)} 拖动后=${newAccepts(seekRequests)} 坏实现=${newAccepts(mutatedWindow)}`)
+
+    console.log('\n[R9] 断言（判别力）:')
+    assert('R9 自检前置：首次加载确实以 bytes=0- 开头（否则拼不出「重新下载」）',
+      loadWindow.length > 0 && isReDownload(loadWindow[0]) === true, loadWindow[0]?.range)
+    assert('R9 判别力：坏实现（重新下载 + seek）会被新断言拒绝，而旧写法会放过它',
+      newAccepts(mutatedWindow) === false && oldAccepts(mutatedWindow) === true,
+      `新=${newAccepts(mutatedWindow)} 旧=${oldAccepts(mutatedWindow)}`)
+    assert('R9 判别力：真实的拖动窗口被新断言接受（新断言不是一味拒绝）',
+      newAccepts(seekRequests) === true && oldAccepts(seekRequests) === true)
 
     await shot('player-seek')
 
@@ -1553,35 +1646,318 @@ try {
 
     console.log('\n[T12] 断言（错误路径）:')
     assert('坏流在界面上报错（不是静默什么都不发生）', errorShown === true && typeof p6.error === 'string' && p6.error.length > 0, p6.error)
-    assert('报错文案点名了失败（音频加载失败 / 媒体错误）',
-      p6.error.includes('音频加载失败') || /media|source|supported|load/i.test(p6.error), p6.error)
+    // R6：这句文案必须来自引擎（带 code），不能被随后落地的浏览器英文
+    // DOMException 覆盖——那就等于引擎里那句话是死代码。
+    assert('R6：文案是引擎那一句（含 code），没有被 play() 的英文 DOMException 覆盖',
+      p6.error.startsWith('音频加载失败') && /code \d+/.test(p6.error), p6.error)
     assert('错误时按钮回到「播放」（不能假装还在播）', p6.playLabel === '播放', p6.playLabel)
     assert('坏流确实打到 mock 上了（不是本地就被拦下）',
       seen.streamRequests.some((r) => r.guid === 'track-guid-4'), seen.streamRequests.map((r) => r.guid))
     assert('播放栏仍在（报错不等于把播放器整个拆掉）', p6.barPresent === true)
     assert('渲染进程 localStorage / sessionStorage 为空', p6.storageKeys === 0, p6.storageKeys)
 
+    // R1 的另一半：错误态里的 ▶ 不能是死的。它应当重新走一遍
+    // 「取地址 → load → play」，所以元素这里会**再被换一次源**。
+    // 看的是引擎有没有再调 load()，而不是 mock 有没有再收到请求——同一个
+    // 地址会命中浏览器的资源缓存，此时 mock 那边什么都看不到。
+    const beforeRetryPlay = await evaluate(ws, `window.__loadCalls.length`)
+    await evaluate(ws, `document.querySelector('.player-play').click(); true`)
+    const retriedAfterError = await waitFor(ws, `window.__loadCalls.length > ${beforeRetryPlay}`, 10_000)
+    await waitFor(ws, `document.querySelector('.player-error') !== null`, 10_000)
+    const retryLoad = await evaluate(ws, `window.__loadCalls[window.__loadCalls.length - 1]`)
+    const p6b = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 错误态里按 ▶: 又换了一次源=${retriedAfterError}，新源=${retryLoad}，error=${p6b.error}，按钮=${p6b.playLabel}`)
+    assert('R1：错误态里按 ▶ 会重新取地址并重试当前曲目（按钮不是死的）',
+      retriedAfterError === true && typeof retryLoad === 'string' && retryLoad.includes('track-guid-4')
+      && p6b.playLabel === '播放',
+      `${retriedAfterError}/${p6b.playLabel}`)
+
     await shot('player-error')
 
-    // ---- 7. 顺带观察（不断言）：登出之后播放器会怎样 ----
-    // Task 12 的范围里没有「登出要停播」，但这是唯一能顺手拍到的事实：
-    // playerStore 不随 authStore.logout() / libraryStore.reset() 复位。
-    // 只打印，不判失败——它属于「已知边界」，不属于本任务的验收。
-    await evaluate(ws, `document.querySelector('.sidebar-logout').click(); true`)
-    const backToLogin2 = await waitFor(ws, `document.querySelector('.login-card') !== null`, 12_000)
-    await sleep(1500)
-    const afterLogout = await evaluate(ws, `(() => {
-      const el = window.__audioEls && window.__audioEls[0]
+    // ---- 7. 回到一首能放的曲目：R8（队首 ⏮ 重播）与 R5（进度条键盘可达） ----
+    // 双击第 1 行本身也证明了一件事：坏流之后播放器还活着，新曲目照样能起播。
+    await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[0].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const recoveredFromGarbage = await waitFor(
+      ws, `window.__audioEls[0] && window.__audioEls[0].paused === false && window.__audioEls[0].currentTime > 1`, 20_000)
+    const p7 = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 坏流之后双击第 1 行: ${JSON.stringify({ title: p7.title, error: p7.error, currentTime: p7.audio?.currentTime, paused: p7.audio?.paused })}`)
+
+    console.log('\n[T12] 断言（坏流之后恢复正常）:')
+    assert('坏流之后双击新曲目能正常起播（错误态不是终态）',
+      recoveredFromGarbage === true && p7.error === null && p7.title === '测试曲目 0001',
+      `${p7.title} / ${p7.error}`)
+
+    // R8：此刻就在队首（index 0）。按 ⏮ 的通行约定是**重播当前曲目**，
+    // 而不是静默什么都不发生。
+    const beforePrev = p7.audio?.currentTime ?? 0
+    await evaluate(ws, `document.querySelector('.player-controls button[aria-label="上一首"]').click(); true`)
+    const restarted = await waitFor(ws, `window.__audioEls[0] && window.__audioEls[0].currentTime < 1`, 10_000)
+    await sleep(300)
+    const p8 = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 队首按 ⏮: currentTime ${beforePrev} → ${p8.audio?.currentTime}，标题=${p8.title}，播放中=${p8.audio?.paused === false}`)
+
+    console.log('\n[T12] 断言（R8：队首 ⏮ 重播当前曲目）:')
+    assert('R8：队首按 ⏮ 重新起播当前曲目（不是静默无操作）',
+      restarted === true && (p8.audio?.currentTime ?? 99) < beforePrev, `${beforePrev} → ${p8.audio?.currentTime}`)
+    assert('R8：重播的仍是第 1 首，而且真的在放',
+      p8.title === '测试曲目 0001' && p8.audio?.paused === false, `${p8.title}/${p8.audio?.paused}`)
+
+    // R5：进度条必须是键盘可达的。播放按钮、音量滑块都有 aria-label，
+    // 一条连 role / tabIndex 都没有的裸 div 就只能是疏漏。
+    console.log(`\n[T12] 进度条的无障碍属性: ${JSON.stringify(p8.rail)}`)
+    console.log('\n[T12] 断言（R5：键盘可达）:')
+    assert('R5：进度条是 role=slider 且可聚焦（tabIndex=0）',
+      p8.rail?.role === 'slider' && p8.rail?.tabIndex === 0, p8.rail)
+    assert('R5：带 aria-label / aria-valuenow / aria-valuemax / aria-valuetext',
+      p8.rail?.ariaLabel === '播放进度'
+      && Number(p8.rail?.ariaValueNow) > 0
+      && Number(p8.rail?.ariaValueMax) > 60_000
+      && /^\d+:\d{2} \/ \d+:\d{2}$/.test(p8.rail?.ariaValueText ?? ''),
+      p8.rail)
+
+    const railFocus = await evaluate(ws, `(() => {
+      const r = document.querySelector('.seekbar')
+      r.focus()
       return {
-        loginCard: !!document.querySelector('.login-card'),
-        playerBar: !!document.querySelector('.player-bar'),
-        sidebar: !!document.querySelector('.sidebar'),
-        audio: el ? { src: el.src, paused: el.paused, currentTime: Math.round(el.currentTime * 1000) / 1000, errorCode: el.error ? el.error.code : null } : null,
+        focused: document.activeElement === r,
+        outline: getComputedStyle(r).outlineStyle + ' ' + getComputedStyle(r).outlineWidth,
       }
     })()`)
-    console.log(`\n[T12] 观察（非断言）：登出回到登录页=${backToLogin2}，之后的播放器状态:\n${JSON.stringify(afterLogout, null, 2)}`)
+    const beforeKey = await evaluate(ws, `window.__audioEls[0].currentTime`)
+    await cdp(ws, 'Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39 })
+    await cdp(ws, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39 })
+    const keySeeked = await waitFor(ws, `window.__audioEls[0].currentTime > ${beforeKey + 4}`, 10_000)
+    await sleep(300)
+    const p9 = await evaluate(ws, PLAYER_SNAPSHOT)
+    const keyDelta = Math.round(((p9.audio?.currentTime ?? 0) - beforeKey) * 100) / 100
+    console.log(`\n[T12] 键盘右方向键: 可聚焦=${railFocus.focused} 焦点轮廓=${railFocus.outline}；currentTime ${Math.round(beforeKey * 1000) / 1000} → ${p9.audio?.currentTime}（+${keyDelta}s），aria-valuenow=${p9.rail?.ariaValueNow}`)
 
-    await finishMode('播放引擎可用：双击起播、进度条前进、拖进度条另发 Range、音量生效、播完自动下一首、坏流报错')
+    console.log('\n[T12] 断言（R5：方向键真的能 seek）:')
+    assert('R5：进度条能被 focus() 聚焦（裸 div 做不到）', railFocus.focused === true)
+    assert('R5：方向键把播放头推了约 5 秒（走的是与拖动同一条 onSeek 路径）',
+      keySeeked === true && Math.abs(keyDelta - 5) < 1.5, `+${keyDelta}s`)
+    assert('R5：seek 后 aria-valuenow 跟着播放头走（屏幕阅读器读得到进度）',
+      Math.abs(Number(p9.rail?.ariaValueNow) - (p9.audio?.currentTime ?? 0) * 1000) < 2000,
+      `aria-valuenow=${p9.rail?.ariaValueNow} vs ${Math.round((p9.audio?.currentTime ?? 0) * 1000)}`)
+
+    // ---- 8. R7：拖动被**取消**时不能把轨道卡在预览上 ----
+    // 指针被系统收走（触摸被手势接管、设备被拔掉）时不会有 pointerup。
+    // 没有 pointercancel 处理的话 dragging 会一直停在 true：轨道卡在过期的
+    // 预览上，直到用户再点一次。这里按下并拖到 15%，然后派发 pointercancel。
+    const railBox2 = await evaluate(ws, `(() => {
+      const r = document.querySelector('.seekbar').getBoundingClientRect()
+      return { left: r.left, y: r.top + r.height / 2, width: r.width }
+    })()`)
+    const beforeCancelRequests = seen.streamRequests.length
+    const beforeCancel = await evaluate(ws, PLAYER_SNAPSHOT)
+    const cFrom = railBox2.left + railBox2.width * 0.75
+    const cTo = railBox2.left + railBox2.width * 0.15
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: cFrom, y: railBox2.y, button: 'left', buttons: 1, clickCount: 1 })
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cTo, y: railBox2.y, button: 'left', buttons: 1 })
+    await sleep(250)
+    const duringDrag = await evaluate(ws, PLAYER_SNAPSHOT)
+    await evaluate(ws, `(() => { window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true })); return true })()`)
+    await sleep(300)
+    const afterCancel = await evaluate(ws, PLAYER_SNAPSHOT)
+    // 取消之后再松手：即使指针回来了，这次拖动也已经作废，不该补一次 seek。
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: cTo, y: railBox2.y, button: 'left', buttons: 0, clickCount: 1 })
+    await sleep(300)
+    const afterRelease = await evaluate(ws, PLAYER_SNAPSHOT)
+    const livePct = pctOf(afterCancel.fillPct)
+    console.log(`\n[T12] 拖动取消: 拖动中 fill=${duringDrag.fillPct}（预览）→ 取消后 fill=${afterCancel.fillPct}（应为实时位置）→ 松手后 fill=${afterRelease.fillPct}`)
+    console.log(`[T12] 播放头: 拖动前 ${beforeCancel.audio?.currentTime}s → 取消后 ${afterCancel.audio?.currentTime}s（15% 落点约 ${Math.round(0.15 * (afterCancel.audio?.duration ?? 0))}s）`)
+
+    console.log('\n[T12] 断言（R7：拖动被取消）:')
+    assert('R7：拖动过程中只改预览、不提交 seek（fill 走预览、元素没动）',
+      Math.abs((pctOf(duringDrag.fillPct) ?? 0) - 15) < 3
+      && Math.abs((duringDrag.audio?.currentTime ?? 0) - (beforeCancel.audio?.currentTime ?? 0)) < 1.5,
+      `fill=${duringDrag.fillPct} t=${duringDrag.audio?.currentTime}`)
+    assert('R7：pointercancel 之后轨道回到实时位置（dragging 没有卡在 true）',
+      livePct !== null && Math.abs(livePct - 15) > 3, `${duringDrag.fillPct} → ${afterCancel.fillPct}`)
+    assert('R7：取消不提交落点（播放头没有跳到 15% 处，也没有为此发新的 Range 请求）',
+      (afterCancel.audio?.currentTime ?? 0) < 0.05 * (afterCancel.audio?.duration ?? 0)
+      && seen.streamRequests.length === beforeCancelRequests,
+      `t=${afterCancel.audio?.currentTime} 请求数 ${beforeCancelRequests} → ${seen.streamRequests.length}`)
+    assert('R7：取消之后即使指针回来（松手），也不会补一次 seek',
+      seen.streamRequests.length === beforeCancelRequests
+      && Math.abs((afterRelease.audio?.currentTime ?? 0) - (afterCancel.audio?.currentTime ?? 0)) < 1.5,
+      `${afterCancel.audio?.currentTime} → ${afterRelease.audio?.currentTime}`)
+
+    // ---- 9. R2：队尾按 ⏭ 必须真的把音轨停下来 ----
+    // 一路 ⏭ 到最后一首。连点时每次 playAt 都在 await 之前同步写 currentIndex，
+    // 所以索引能一路推进；代次守卫保证只有最后一次真的去 load/play
+    // （R4 的守卫就在这里跑）。
+    const clickedToEnd = await evaluate(ws, `(async () => {
+      const next = document.querySelector('.player-controls button[aria-label="下一首"]')
+      for (let i = 0; i < 150; i++) {
+        if (document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0100') break
+        next.click()
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      return document.querySelector('.player-title')?.textContent.trim()
+    })()`, { awaitPromise: true, timeoutMs: 60_000 })
+    const lastPlaying = await waitFor(
+      ws, `window.__audioEls[0] && window.__audioEls[0].paused === false && window.__audioEls[0].currentTime > 0.2`, 20_000)
+    const pEndBefore = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 连点 ⏭ 到队尾: 标题=${clickedToEnd}，在放=${pEndBefore.audio?.paused === false}，currentTime=${pEndBefore.audio?.currentTime}`)
+
+    await evaluate(ws, `document.querySelector('.player-controls button[aria-label="下一首"]').click(); true`)
+    await sleep(400)
+    const pEnd = await evaluate(ws, PLAYER_SNAPSHOT)
+    const pausedAt = pEnd.audio?.currentTime ?? 0
+    await sleep(1500)
+    const pEndStill = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`[T12] 队尾按 ⏭ 之后: 标题=${pEnd.title}，paused=${pEnd.audio?.paused}，按钮=${pEnd.playLabel}，时间=${JSON.stringify(pEnd.times)} → 1.5 秒后 ${JSON.stringify(pEndStill.times)}`)
+
+    console.log('\n[T12] 断言（R2：队尾 ⏭ 必须真暂停）:')
+    assert('R2 前置：连点 ⏭ 之后真的停在了最后一首、而且正在放',
+      clickedToEnd === '测试曲目 0100' && lastPlaying === true, `${clickedToEnd}/${lastPlaying}`)
+    assert('R2：队尾按 ⏭ 之后元素**确实暂停了**（不是只把 playing 置 false）',
+      pEnd.audio?.paused === true && pEnd.audio?.ended === false, `paused=${pEnd.audio?.paused}`)
+    assert('R2：按钮与元素一致（元素停了，按钮就是 ▶）', pEnd.playLabel === '播放', pEnd.playLabel)
+    assert('R2：停住之后时间不再走（timeupdate 真的停了）',
+      JSON.stringify(pEndStill.times) === JSON.stringify(pEnd.times), `${JSON.stringify(pEnd.times)} → ${JSON.stringify(pEndStill.times)}`)
+    assert('R2：队尾 ⏭ 不换曲、不报错（仍在第 100 首）',
+      pEndStill.title === '测试曲目 0100' && pEndStill.error === null, `${pEndStill.title}/${pEndStill.error}`)
+
+    // R2 的另一半（也是 R1 的现场）：这一首之后必须还能按 ▶ 接着放。
+    // 老的写法对「正在播放的元素」调 play() 不触发 play 事件，按钮会永远卡在 ▶。
+    await evaluate(ws, `document.querySelector('.player-play').click(); true`)
+    const resumed = await waitFor(ws, `window.__audioEls[0].paused === false && window.__audioEls[0].currentTime > ${pausedAt + 0.3}`, 15_000)
+    const pEndResume = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`[T12] 队尾按 ▶: paused=${pEndResume.audio?.paused}，currentTime ${pausedAt} → ${pEndResume.audio?.currentTime}，按钮=${pEndResume.playLabel}`)
+    assert('R2：队尾停住之后按 ▶ 能接着放（元素真的恢复播放，按钮翻回 ⏸）',
+      resumed === true && pEndResume.audio?.paused === false && pEndResume.playLabel === '暂停',
+      `${pEndResume.audio?.currentTime}/${pEndResume.playLabel}`)
+
+    // ---- 10. R1：streamUrl 失败必须停掉当前音轨 ----
+    //
+    // 怎么让 streamUrl 失败？harness 能碰到的只有两个面，两个都不行：
+    //   1) mock —— 不行。streamUrl 只在主进程里拼一个本地代理地址
+    //      （relay.url(guid)），全程不碰上游，mock 无从影响它；
+    //   2) 替掉渲染进程的 window.fnmusic.player.streamUrl —— 也不行。
+    //      contextBridge 暴露的对象是冻的：实测 Object.isFrozen(player) 为 true，
+    //      属性 writable/configurable 全 false，赋值与 defineProperty 都抛/无效。
+    //
+    // 所以直接调 IPC 的 window.fnmusic.auth.logout()：主进程的会话被拆掉
+    // （client 与 relay 清空），而渲染进程的 authStore 毫不知情——界面照旧停在
+    // 已登录的主界面上、播放栏还在。此刻双击任何一行，streamUrl 必然回
+    // { ok:false, error:{ message:'未登录' } }，走的正是 R1 要修的那条分支。
+    const pFailBefore = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] R1 触发前的现场: 标题=${pFailBefore.title}，paused=${pFailBefore.audio?.paused}，currentTime=${pFailBefore.audio?.currentTime}，已缓冲到 ${pFailBefore.audio?.bufferedEnd}s`)
+
+    const directLogout = await evaluate(ws, `(async () => {
+      await window.fnmusic.auth.logout()
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[2].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return {
+        playerBarStillThere: !!document.querySelector('.player-bar'),
+        titleAfterDblclick: document.querySelector('.player-title')?.textContent.trim(),
+        elementStillPlayingAtThatMoment: window.__audioEls[0] ? !window.__audioEls[0].paused : null,
+      }
+    })()`, { awaitPromise: true })
+    console.log(`\n[T12] R1 现场（主进程会话已拆、界面还不知道、刚双击第 3 行）: ${JSON.stringify(directLogout, null, 2)}`)
+
+    const failShown = await waitFor(ws, `document.querySelector('.player-error') !== null`, 10_000)
+    await sleep(300)
+    const pFail1 = await evaluate(ws, PLAYER_SNAPSHOT)
+    await sleep(1500)
+    const pFail2 = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] streamUrl 失败后:\n${JSON.stringify({
+      title: pFail1.title, error: pFail1.error, playLabel: pFail1.playLabel,
+      times: pFail1.times, paused: pFail1.audio?.paused, srcAttr: pFail1.audio?.srcAttr, currentTime: pFail1.audio?.currentTime,
+    }, null, 2)}`)
+    console.log(`[T12] 1.5 秒后再看一次: times=${JSON.stringify(pFail2.times)} currentTime=${pFail2.audio?.currentTime} paused=${pFail2.audio?.paused} srcAttr=${pFail2.audio?.srcAttr}`)
+
+    console.log('\n[T12] 断言（R1：streamUrl 失败必须停掉当前音轨）:')
+    assert('R1 前置：触发之前音轨确实在放，且缓冲里还有货（否则「没停」没有承重的现场）',
+      pFailBefore.audio?.paused === false
+      && (pFailBefore.audio?.bufferedEnd ?? 0) > (pFailBefore.audio?.currentTime ?? 0) + 1,
+      `paused=${pFailBefore.audio?.paused} buffered=${pFailBefore.audio?.bufferedEnd} t=${pFailBefore.audio?.currentTime}`)
+    assert('R1 前置：主进程会话拆掉之后界面毫无察觉（播放栏还在、双击照常换曲）——这就是 R1 的触发条件',
+      directLogout.playerBarStillThere === true && directLogout.elementStillPlayingAtThatMoment === true,
+      `${directLogout.playerBarStillThere}/${directLogout.elementStillPlayingAtThatMoment}`)
+    assert('R1 前置：store 已经切到第 3 首，元素里却还在放第 100 首（界面宣称的与元素实际做的不符）',
+      pFail1.title === '测试曲目 0003' && directLogout.elementStillPlayingAtThatMoment === true,
+      `${pFail1.title}/${directLogout.elementStillPlayingAtThatMoment}`)
+    assert('R1(b)：失败浮到界面上', failShown === true && typeof pFail1.error === 'string' && pFail1.error.length > 0, pFail1.error)
+    assert('R1(a)：元素**确实被暂停了**（不是只在 store 里置 playing:false）',
+      pFail1.audio?.paused === true && pFail2.audio?.paused === true, `paused=${pFail1.audio?.paused}`)
+    assert('R1(a)：引擎的源被清掉了（上一首的地址没有留在元素里）',
+      pFail1.audio?.srcAttr === null && pFail2.audio?.srcAttr === null, pFail1.audio?.srcAttr)
+    assert('R1：时间归零并**冻住**（duration 不再显示成 0 而 position 还在被 timeupdate 推着走）',
+      JSON.stringify(pFail1.times) === JSON.stringify(['0:00', '0:00'])
+      && JSON.stringify(pFail2.times) === JSON.stringify(['0:00', '0:00']),
+      `${JSON.stringify(pFail1.times)} → ${JSON.stringify(pFail2.times)}`)
+    assert('R1：按钮与元素一致（元素停了，按钮就是 ▶）', pFail1.playLabel === '播放', pFail1.playLabel)
+
+    await shot('player-streamurl-failed')
+
+    // R1(c)：错误态不是终态——再加载一首新曲目就能恢复。
+    // 先用同一套**假**凭据把主进程会话建回来（凭据只在这一次 IPC 上出现，不落盘）。
+    const reLoggedIn = await evaluate(ws, `(async () => {
+      const r = await window.fnmusic.auth.login({
+        origin: ${JSON.stringify(mockOrigin)},
+        accessCode: ${JSON.stringify(FAKE_CODE)},
+        username: ${JSON.stringify(FAKE_USER)},
+        password: ${JSON.stringify(FAKE_PASS)},
+        rememberPassword: false,
+      })
+      return r.ok
+    })()`, { awaitPromise: true })
+    await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      rows[4].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const recoveredPlay = await waitFor(
+      ws,
+      `document.querySelector('.player-title')?.textContent.trim() === '测试曲目 0005'
+       && window.__audioEls[0].paused === false && window.__audioEls[0].currentTime > 0.3`, 20_000)
+    const pRecover = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] R1 恢复（重新登录后双击第 5 行）: 登录成功=${reLoggedIn}，标题=${pRecover.title}，paused=${pRecover.audio?.paused}，src=${pRecover.audio?.srcAttr}，error=${pRecover.error}`)
+    assert('R1(c)：错误之后加载新曲目能恢复（重新取到地址、起播、错误清空）',
+      reLoggedIn === true && recoveredPlay === true && pRecover.error === null
+      && (pRecover.audio?.srcAttr ?? '').includes('track-guid-5'),
+      `${pRecover.title}/${pRecover.error}`)
+
+    // ---- 11. R3：登出必须重置 playerStore（曲目、错误、引擎一起清） ----
+    const pBeforeLogout = await evaluate(ws, PLAYER_SNAPSHOT)
+    assert('R3 前置：登出前播放栏存在、且音轨在放（否则「重置」没有可观察的对象）',
+      pBeforeLogout.barPresent === true && pBeforeLogout.audio?.paused === false,
+      `${pBeforeLogout.barPresent}/${pBeforeLogout.audio?.paused}`)
+
+    await evaluate(ws, `document.querySelector('.sidebar-logout').click(); true`)
+    const backToLogin2 = await waitFor(ws, `document.querySelector('.login-card') !== null`, 12_000)
+    await sleep(1500)   // 留出「如果没有 reset，音轨会继续响」的观察窗口
+    const afterLogout = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 登出之后: ${JSON.stringify({ loginCard: backToLogin2, barPresent: afterLogout.barPresent, title: afterLogout.title, error: afterLogout.error, audio: afterLogout.audio, audioCount: afterLogout.audioCount }, null, 2)}`)
+
+    console.log('\n[T12] 断言（R3：登出重置 playerStore）:')
+    assert('R3：登出后回到登录页、播放栏与侧边栏一起卸载',
+      backToLogin2 === true && afterLogout.barPresent === false, `${backToLogin2}/${afterLogout.barPresent}`)
+    assert('R3：引擎被真的停掉、源被清空（登出后界面上已经没有能停它的按钮了）',
+      afterLogout.audio?.paused === true && afterLogout.audio?.srcAttr === null,
+      `paused=${afterLogout.audio?.paused} src=${afterLogout.audio?.srcAttr}`)
+    assert('R3：引擎仍是同一个元素（重置不该把播放器整个拆掉）', afterLogout.audioCount === 1, afterLogout.audioCount)
+
+    // 重新登录：上一会话的曲目与陈旧错误都不许回来。
+    await fillAndSubmitLogin(ws)
+    const relogged = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 20_000)
+    const afterRelogin = await evaluate(ws, PLAYER_SNAPSHOT)
+    console.log(`\n[T12] 重新登录之后: ${JSON.stringify({ rowCount: relogged, barPresent: afterRelogin.barPresent, title: afterRelogin.title, error: afterRelogin.error, audio: afterRelogin.audio }, null, 2)}`)
+
+    console.log('\n[T12] 断言（R3：重新登录后播放器是干净的）:')
+    assert('R3：重新登录后播放栏没有回来（上一会话的 current 没有留在 playerStore 里）',
+      relogged === true && afterRelogin.barPresent === false && afterRelogin.title === null, afterRelogin.title)
+    assert('R3：上一会话的错误信息也没有回来', afterRelogin.error === null, afterRelogin.error)
+    assert('R3：元素仍干净（没在放、没有源）', afterRelogin.audio?.paused === true && afterRelogin.audio?.srcAttr === null)
+
+    await finishMode('播放引擎可用：双击起播、进度条前进、拖进度条另发 Range（且不是重新下载）、音量生效、播完自动下一首、坏流报错；失败必停引擎、队尾 ⏭ 必暂停、登出必重置、进度条键盘可达')
   }
 
   // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，

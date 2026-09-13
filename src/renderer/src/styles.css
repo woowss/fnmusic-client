@@ -545,3 +545,18 @@ input {
 .player-right input[type="range"] {
   width: 90px;
 }
+
+/*
+ * 进度条是键盘可达的（role="slider" + tabIndex=0），所以焦点必须看得见：
+ * 默认的 outline 在深色底上几乎不可见，而这条轨道只有 16px 高。
+ * 焦点态同时把滑块显出来——不然键盘用户拖不动、也看不出焦点在哪。
+ */
+.seekbar:focus-visible {
+  outline: 1px solid var(--text);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.seekbar:focus-visible .seekbar-thumb {
+  opacity: 1;
+}

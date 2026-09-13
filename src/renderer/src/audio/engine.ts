@@ -29,6 +29,9 @@ export class AudioEngine {
     this.el.addEventListener('ended', () => this.events.onEnded())
     this.el.addEventListener('play', () => this.events.onPlayingChange(true))
     this.el.addEventListener('pause', () => this.events.onPlayingChange(false))
+    // 这条文案会**先**落地，随后 play() 的拒绝带着浏览器的英文 DOMException
+    // （实测是 `Failed to load because no supported source was found.`）到达。
+    // 调用方因此只在错误槽位还空着的时候才写自己那句，否则这里就成了死代码。
     this.el.addEventListener('error', () => {
       const code = this.el.error?.code
       this.events.onError(`音频加载失败（code ${code ?? 'unknown'}）`)
@@ -46,6 +49,23 @@ export class AudioEngine {
 
   pause(): void {
     this.el.pause()
+  }
+
+  /**
+   * 停下并**断开当前音源**。
+   *
+   * 与 `pause()` 的区别是「换曲失败」这类场景要的：只是暂停的话，
+   * 元素里还留着上一首的地址与进度，界面换成新曲目之后两者对不上。
+   *
+   * 为什么是 removeAttribute + load()，而不是 `src = ''`：空字符串会被当成
+   * 一个取不到的地址，元素立刻抛 MediaError（code 4），调用方刚清掉的错误
+   * 会被这条 error 事件重新点亮。移除 src 后元素回到 NETWORK_EMPTY，
+   * 只发 emptied，不发 error。
+   */
+  stop(): void {
+    this.el.pause()
+    this.el.removeAttribute('src')
+    this.el.load()
   }
 
   seek(ms: number): void {
