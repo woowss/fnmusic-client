@@ -1,5 +1,65 @@
 # Phase 1「能听歌」实现计划
 
+## 终审（整分支评审）修复要求 —— 必须先做
+
+整分支评审发现一条 **Critical**，任何单任务评审都看不到：
+**自签证书策略对真实流量完全无效，应用连不上用户的 NAS。**
+
+### 实测数据（Electron 33，本机，自签 HTTPS 服务端）
+
+| 方式 | 结果 |
+|---|---|
+| 全局 `fetch`（undici，**应用现状**） | 失败 `DEPTH_ZERO_SELF_SIGNED_CERT` |
+| `net.fetch`（Chromium 栈） | 失败 `net::ERR_CERT_AUTHORITY_INVALID` |
+| `app.on('certificate-error')` | **两条栈都不触发，0 次** |
+| `net.fetch` + `session.setCertificateVerifyProc` | **成功 HTTP 200** |
+
+根因：主进程的所有请求走 Node 的 undici `fetch`，它**不走 Chromium 网络栈**，
+而 `certificate-error` 是 Chromium 栈才有的事件。渲染进程按设计不发请求、
+relay 是 127.0.0.1 明文 HTTP，所以 `net.ts` 装的那个监听器**对任何真实流量都不会触发**。
+线索其实早在 Phase 0 就出现过：`scripts/probe.mjs` 需要
+`NODE_TLS_REJECT_UNAUTHORIZED = '0'` 才能连上真实 NAS——当时没往下追。
+
+**C1（Critical）网络改走 `net.fetch`，证书钩子换成 `setCertificateVerifyProc`。**
+两件事必须一起做，只做一件都不通（见上表）。
+- `src/main/net.ts`：把 `app.on('certificate-error')` 换成
+  `session.defaultSession.setCertificateVerifyProc((req, cb) => cb(allowed ? 0 : -2))`，
+  白名单判定仍复用 `isAllowedHost`（`0` 放行 / `-2` 拒绝 / `-3` 用 Chromium 默认）。
+  保持幂等与「拒绝先于通知」的既有语义。
+- **注入方式必须保持可测性**：`client.ts` 的 `fetchImpl` 与 `app.ts` 的 relay 上游
+  都已经/可以走依赖注入，**不要在 `client.ts` 或 `app.ts` 里 `import { net } from 'electron'`**
+  ——那两个文件是 Electron-free 的，223 个单测依赖这一点。
+  在 `index.ts`（已经 import electron）里把 `net.fetch` 传进 `AppDeps`。
+- 单测里传假 fetch，行为不变。
+- **必须补一条自签 HTTPS 的端到端验证**：起一个本地自签 HTTPS 服务端，
+  证明修复后能连通、且白名单外的主机仍被拒。这条是本 Critical 的回归网——
+  现有四个 harness 模式全跑明文 127.0.0.1，**结构上不可能发现它**。
+
+### 同时修（Important）
+
+**C2** `src/main/app.ts` 的 `upstreamCover` 缺 `redirect: 'manual'` 与同源判断，
+与 stream 那条不对称。今天靠运行时行为安全，但 C1 换成 `net.fetch` 后重定向语义会变，
+必须一并显式化。
+
+**C3** `save()` 无条件持久化 `accessCode`（勾不勾「记住密码」都存），
+而启动时**没有任何代码消费它**。Phase 1 不用就少存一个秘密。
+
+**C4** relay 的上游闭包捕获的是**可变的** `client` 而非当初构建它的那个。
+今天靠「一次只有一个活跃 relay」维持正确，但任何让 relay 跨 `client` 重赋值存活的路径
+都会静默注入错误会话的凭据——这是泄漏向量而不只是 bug。
+把 `next` 显式传进闭包。
+
+### 终审对 25 条累积 Minor 的分诊
+
+- **必须合并前修**：无（阻塞项是 C1，它不在那 25 条里）
+- **建议随 C1 一起修**：ledger #16（upstreamCover 重定向）、#24（登出重置在 await 之后）
+- **记为后续工单**：#6、#12、#14、#5、#10
+- **可保留**：其余
+
+---
+
+
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 构建一个能登录自建飞牛音乐、浏览音乐库、播放并拖进度条的 Electron 桌面客户端。
