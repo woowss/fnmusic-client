@@ -1214,6 +1214,9 @@ const FETCH_BLOCKED_PORTS = new Set([
   6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ])
 
+// 注：161 在表内，162 不在——曾误加 162，实测逐端口枚举后移除。
+// 该表只需覆盖本机临时端口范围（1024~15000）内真实被禁的端口。
+
 /**
  * 监听 0 号端口，直到内核分到一个 fetch 可用的端口。
  *
@@ -1261,7 +1264,9 @@ export async function startMockServer(routes: MockRoute[]): Promise<MockServer> 
       new Promise<void>((r) => {
         // 先断开 keep-alive 连接再关服务。否则 server.close() 会等待空闲的
         // keep-alive 连接自然结束，测试进程可能挂住而不是失败。
-        server.closeAllConnections?.()
+        // 不加可选链：keep-alive 已启用，若运行时不支持该方法，
+        // server.close() 会等待空闲连接而挂住 afterEach —— 报错比挂住好排查。
+        server.closeAllConnections()
         server.close(() => r())
       }),
   }
@@ -1359,7 +1364,11 @@ describe('FnMusicClient.verifyAccessCode', () => {
   })
 
   it('连接失败时抛出 kind=network', async () => {
-    const client = new FnMusicClient({ origin: 'http://127.0.0.1:1' })
+    // 端口必须【不在】mockServer 的 FETCH_BLOCKED_PORTS 表里。
+    // 用 127.0.0.1:1 是错的：1 本身就被 fetch 禁用，undici 在建连前就抛
+    // bad port，根本走不到 ECONNREFUSED——用例会因错误的原因通过。
+    // 取一个高位、未被禁用且无人监听的端口。
+    const client = new FnMusicClient({ origin: 'http://127.0.0.1:49999' })
     await expect(client.verifyAccessCode(CODE)).rejects.toMatchObject({ kind: 'network' })
   })
 
@@ -1713,7 +1722,9 @@ describe('FnMusicClient 鉴权请求', () => {
     ])
     cleanup = srv.close
     const client = new FnMusicClient({ origin: srv.baseUrl })
-    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'server' })
+    // 同时断言 status：只查 kind 的话，若前缀写错打到 mock 的 404 兜底页，
+    // 同样是 'server'，本用例会因错误的原因通过。
+    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'server', status: 200 })
   })
 })
 ```
