@@ -3845,6 +3845,45 @@ git commit -m "feat: 登录界面与鉴权状态管理"
 
 ### Task 10: 音乐库数据层与曲目表
 
+## 评审修复要求（Task 10 第一轮）
+
+**R1（Important）翻页失败不得抹掉已加载的列表，且必须能重试。**
+`TracksView.tsx` 在表格之前就 early-return 了错误框：只要第 2 页失败，
+屏幕上已有的 100 行会被一整行红字替换掉，而错误分支里**没有任何按钮能重新触发加载**
+（`error` 只会在新的 `loadTracks` 调用里被清掉）。用户只能重启。
+改为：`tracks.length > 0` 时**保留表格**，把错误渲染成表格上方的行内提示条，
+并给一个「重试」按钮调用 `loadTracks(lastPage + 1)`。
+
+**R2（Important）页码必须来自 store 记录的 `lastPage`，不能从 `tracks.length` 推算。**
+`Math.floor(tracks.length / PAGE_SIZE) + 1` 仅在「每页都恰好返回 PAGE_SIZE 行」时成立。
+某页少返（权限过滤、曲目被删、`accessStatus` 过滤）就会重算同一页码并**再追加一遍**：
+重复行、重复 `key={t.guid}`、重复序号，总数与渲染结果也不再对得上。
+在 store 里记 `lastPage`，用 `lastPage + 1`。
+
+**R3（Minor，与 R2 同根）`loadTracks` 加在途守卫。**
+同一个 tick 内两次 `loadTracks(2)` 都会通过 `tracks.length` 检查并各自追加第 2 页。
+用 `tracksLoading` 早退即可。
+
+**R4（Minor）`CoverImage` 补 `onError` 回退，并在 `coverId` 变化时清 src。**
+URL 解析成功但随后失败（relay 403、上游 502）会留下破图图标而不是占位块——
+补 `onError={() => setSrc(null)}` 即可，无需重试。
+另外 `src` 只在 `!coverId` 分支被重置，`coverId` 从 A 变 B 时 A 会残留到 B 的 IPC 返回。
+
+**R5（Minor）store 加 `reset()`，登录态变化时清空。**
+`libraryStore` 是模块级单例且无重置入口：登出再登录后，
+**上一个服务器的曲目会先渲染出来**，直到新的 `loadTracks(1)` 返回。
+今天走不到（没有登出 UI），但 Task 11 加侧边栏就会出现。
+
+**R6（Minor）验证脚本两处加固。**
+- 封面断言只检查了 `startsWith('http://127.0.0.1:')` 与 `includes('?t=')`，
+  而 **mock 也在 127.0.0.1 上**——这条断言区分不了「走了 relay」和「直连了 mock」。
+  记下 mock 的 origin 并断言 `!coverSrc.startsWith(mockOrigin)`。
+- **最后一页边界从未被验证**：mock 故意用 `TOTAL_TRACKS = 1066`（不是 100 的整数倍），
+  但运行只点到 200 行就停了。补上一直点到「加载更多」按钮消失，
+  验证第 11 页返回 66 行、按钮正确隐藏。
+
+---
+
 **Files:**
 - Create: `src/renderer/src/stores/libraryStore.ts`
 - Create: `src/renderer/src/views/TracksView.tsx`
