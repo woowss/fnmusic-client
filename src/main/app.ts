@@ -46,8 +46,20 @@ export function createApp(deps: AppDeps): AppState {
   let relay: RelayHandle | null = null
   let serverName: string | null = null
   let userName: string | null = null
-  let savedUsername: string | null = null
-  let rememberPassword = false
+
+  // 读回上次落盘的凭据，只为让 Task 9 的登录表单能预填。
+  // 跨出主进程的**只有用户名**与「有没有存过口令」这一个布尔位：
+  // 口令与访问码留在存储里，绝不进入 AuthStatus、绝不跨 IPC 边界。
+  const saved = deps.credentialStore?.load() ?? null
+  let savedUsername: string | null = saved?.username ?? null
+  let rememberPassword = saved?.password !== undefined
+
+  // 登录代次。login 开头自增（同步），提交状态前核对。
+  // 没有它，并发登录里先发起的那次也会去 startStreamRelay，建出来的监听端口
+  // 没有任何人拿得到地址（令牌从未下发），却会按【当前】会话的凭据向上游注入
+  // cookie —— 一个永远关不掉的孤儿代理。logout 也自增，好让在途的 login
+  // 不能把刚被拆掉的会话重新提交回来。
+  let loginGeneration = 0
 
   function requireClient(): FnMusicClient {
     if (!client || !client.hasToken) {
@@ -76,6 +88,9 @@ export function createApp(deps: AppDeps): AppState {
     },
 
     async login(input: LoginInput): Promise<Result<AuthStatus>> {
+      // 代次在进入 try 之前自增，且是同步的：并发登录里只有最后发起的那次
+      // 能通过下面的代次核对。放在 try 内会让「被取代」也走 catch 的状态清理。
+      const generation = ++loginGeneration
       try {
         // 换服务器 / 重新登录：先关掉旧代理，它的上游闭包还拎着上一台服务器的
         // cookie，留着就会把旧凭据继续注入到一个已经不属于当前会话的端口上。
@@ -125,6 +140,14 @@ export function createApp(deps: AppDeps): AppState {
           },
         })
 
+        // 上面几处 await 期间可能又发起了一次 login（渲染进程连点登录），
+        // 或者用户已经 logout。本次都已被取代：既不能提交状态，也不能把刚
+        // 建好的代理留在那儿。丢给 catch 处理，那里同样只清理仍是最新的那次。
+        if (generation !== loginGeneration) {
+          await nextRelay.close()
+          throw new FnMusicApiError('unknown', '本次登录已被更新的登录请求取代')
+        }
+
         client = next
         relay = nextRelay
         userName = loginResult.user.name
@@ -134,30 +157,52 @@ export function createApp(deps: AppDeps): AppState {
 
         // 落盘只发生在【整条链路都成功之后】。失败路径写凭据会把错误口令
         // 永久留在磁盘上，下次启动还会拿它自动重试。
+        //
+        // 但 save 跑在状态提交与代理启动【之后】：它抛出（safeStorage 不可用、
+        // writeFileSync 的 EACCES / ENOSPC）只意味着「下次要重新登录」，
+        // 本次会话照常可用。不包起来的话 catch 会把一次**已经成功**的登录
+        // 报成 ok:false，而 status().loggedIn 已是 true —— 自相矛盾。
         if (deps.credentialStore) {
-          if (input.rememberPassword) {
-            deps.credentialStore.save({
-              origin: input.origin,
-              username: input.username,
-              password: input.password,
-              accessCode: input.accessCode,
-            })
-          } else {
-            deps.credentialStore.save({
-              origin: input.origin,
-              username: input.username,
-              accessCode: input.accessCode,
-            })
+          try {
+            if (input.rememberPassword) {
+              deps.credentialStore.save({
+                origin: input.origin,
+                username: input.username,
+                password: input.password,
+                accessCode: input.accessCode,
+              })
+            } else {
+              deps.credentialStore.save({
+                origin: input.origin,
+                username: input.username,
+                accessCode: input.accessCode,
+              })
+            }
+          } catch {
+            // 只吞「记账失败」这一种：不打印（消息里可能带路径），不改登录结果。
           }
         }
 
         return { ok: true, value: currentStatus() }
       } catch (err) {
+        // 失败路径不留半状态：旧代理已在开头关掉，此时若 client 还留着，
+        // status() 会说「已登录」，而 streamUrl() / coverUrl() 永远返回
+        // 「代理未启动」—— 用户看到的是「登录着但什么都放不出来」。
+        //
+        // 只在本次仍是最新的登录时才清：被取代的那次不能把胜出者的状态抹掉。
+        if (generation === loginGeneration) {
+          client = null
+          userName = null
+          serverName = null
+          if (relay) { void relay.close(); relay = null }
+        }
         return { ok: false, error: errorToApiError(err) }
       }
     },
 
     logout(): void {
+      // 递增代次：登出后，仍在途的那次 login 不许再把会话提交回来。
+      loginGeneration++
       client = null
       userName = null
       serverName = null

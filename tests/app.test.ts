@@ -1,8 +1,27 @@
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createHash } from 'node:crypto'
+import { createConnection } from 'node:net'
 import { createApp, type AppState } from '../src/main/app'
-import { FETCH_BLOCKED_PORTS, startMockServer, json, type MockRoute } from './helpers/mockServer'
+import { FETCH_BLOCKED_PORTS, header, startMockServer, json, type MockRoute } from './helpers/mockServer'
 import type { CredentialStore, StoredCredentials } from '../src/main/credentials'
+import type { RelayDeps, RelayHandle } from '../src/main/relay'
+
+// 只记录 startStreamRelay 建出来的 handle，实现仍然走真的。
+// 「并发登录泄漏了一个监听端口」这件事在测试里没有别的观察点：
+// 那个孤儿代理的地址从未被返回给任何人，只能从建过几个 handle 入手查。
+const relaySpy = vi.hoisted(() => ({ started: [] as Array<{ port: number }> }))
+
+vi.mock('../src/main/relay', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/relay')>()
+  return {
+    ...actual,
+    startStreamRelay: async (deps: RelayDeps): Promise<RelayHandle> => {
+      const handle = await actual.startStreamRelay(deps)
+      relaySpy.started.push(handle)
+      return handle
+    },
+  }
+})
 
 const TOKEN = 'b'.repeat(32)
 const USER = 'testuser'
@@ -27,10 +46,17 @@ afterEach(async () => {
   if (cleanup) { await cleanup(); cleanup = null }
 })
 
+/** mock 服务端实际收到的请求。mock 只按 pathname 匹配，query 与 Cookie 必须自己留证。 */
+type RequestLog = { url: string; cookie: string | undefined }
 /** 记录 login 请求体的容器，用来断言口令只以 sha256 形态上线 */
-type Capture = { loginBody?: string }
+type Capture = { loginBody?: string; requests: RequestLog[] }
 
-function routes(capture?: Capture): MockRoute[] {
+function newCapture(): Capture {
+  return { requests: [] }
+}
+
+/** 除 track/stream 以外的全部路由；302 用例要自己换掉 stream 那一条 */
+function baseRoutes(capture?: Capture): MockRoute[] {
   return [
     {
       method: 'GET',
@@ -65,6 +91,12 @@ function routes(capture?: Capture): MockRoute[] {
       res.writeHead(200, { 'content-type': 'image/jpeg' })
       res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))
     } },
+  ]
+}
+
+function routes(capture?: Capture): MockRoute[] {
+  return [
+    ...baseRoutes(capture),
     { method: 'GET', path: '/music/api/v1/track/stream', handler: (_r, res) => {
       res.writeHead(206, { 'content-type': 'audio/flac', 'accept-ranges': 'bytes', 'content-range': 'bytes 0-3/100' })
       res.end(Buffer.from('fLaC'))
@@ -72,11 +104,28 @@ function routes(capture?: Capture): MockRoute[] {
   ]
 }
 
+/**
+ * 给每条路由包一层记录。
+ * mock 服务端只按 pathname 匹配：丢掉 page/size、把参数写反、少带 coverId，
+ * 或者上游不再注入 Cookie，测试全都照样绿。把「实际收到的 url 与 cookie」
+ * 留证下来，上面那些变异才有断言可打。
+ */
+function record(capture: Capture, list: MockRoute[]): MockRoute[] {
+  return list.map((r) => ({
+    ...r,
+    handler: (req, res, body) => {
+      capture.requests.push({ url: req.url ?? '', cookie: header(req, 'cookie') })
+      r.handler(req, res, body)
+    },
+  }))
+}
+
 async function makeApp(store: CredentialStore | null = null, mkRoutes: MockRoute[] = routes()) {
-  const srv = await startMockServer(mkRoutes)
+  const capture = newCapture()
+  const srv = await startMockServer(record(capture, mkRoutes))
   const app = createApp({ credentialStore: store })
   cleanup = async () => { await app.close(); await srv.close() }
-  return { app, origin: srv.baseUrl }
+  return { app, origin: srv.baseUrl, capture }
 }
 
 /**
@@ -387,7 +436,7 @@ describe('凭据不外泄', () => {
   })
 
   it('登录请求体里只有 sha256 后的口令，明文绝不上线', async () => {
-    const capture: Capture = {}
+    const capture = newCapture()
     const { app, origin } = await makeApp(null, routes(capture))
     await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
 
@@ -436,5 +485,350 @@ describe('畸形入参不跨进程抛异常', () => {
       if (!r.ok) expect(r.error.kind).toBe('unknown')
     }
     expect(app.status().loggedIn).toBe(false)
+  })
+})
+
+/** 端口是否已无人监听。走裸 TCP：fetch 对规范里的禁用端口会在建连【之前】就抛，分不清「已关闭」和「被禁用」。 */
+function portIsClosed(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = createConnection({ port, host: '127.0.0.1' })
+    sock.once('connect', () => { sock.destroy(); resolve(false) })
+    sock.once('error', () => { sock.destroy(); resolve(true) })
+  })
+}
+
+// ——————————————————————————————————————————————————————————————
+// R1：凭据注入闭包。
+//
+// relay 存在的**唯一**理由就是 <audio>/<img> 带不了请求头。下面几条把
+// 「上游究竟收到了什么」钉死：删掉三处 Cookie、或把同源/跨源剥离写反，必须变红。
+// 其中「永远保留」那个方向最危险——它会把 music-token 交给任意 CDN 主机。
+// ——————————————————————————————————————————————————————————————
+
+describe('凭据注入闭包', () => {
+  it('stream 上游收到含 music-token 的 Cookie', async () => {
+    const { app, origin, capture } = await makeApp()
+    await loginOnFetchableRelay(app, origin)
+    const r = await app.streamUrl('t1')
+    if (!r.ok) throw new Error('streamUrl failed')
+    const audio = await fetch(r.value, { headers: { Range: 'bytes=0-3' } })
+    expect(audio.status).toBe(206)
+    await audio.arrayBuffer()
+
+    const hit = capture.requests.find((q) => q.url.startsWith('/music/api/v1/track/stream'))
+    expect(hit).toBeDefined()
+    // 比到 token 的值为止：只比 'music-token=' 的话，注入空值或别人的凭据也会绿
+    expect(hit?.cookie).toContain(`music-token=${TOKEN}`)
+  })
+
+  it('cover 上游收到含 music-token 的 Cookie', async () => {
+    const { app, origin, capture } = await makeApp()
+    await loginOnFetchableRelay(app, origin)
+    const r = await app.coverUrl('track_abc')
+    if (!r.ok) throw new Error('coverUrl failed')
+    const img = await fetch(r.value)
+    expect(img.status).toBe(200)
+    await img.arrayBuffer()
+
+    const hit = capture.requests.find((q) => q.url.startsWith('/music/api/v1/static/cover'))
+    expect(hit).toBeDefined()
+    expect(hit?.cookie).toContain(`music-token=${TOKEN}`)
+  })
+
+  it('跨源 302：第二跳的 CDN 一个 cookie 都收不到', async () => {
+    // 第二台 mock 服务端 = 第三方 CDN（端口不同即源不同）
+    const cdnCapture = newCapture()
+    const cdn = await startMockServer(record(cdnCapture, [
+      { method: 'GET', path: '/cdn/audio.flac', handler: (_r, res) => {
+        res.writeHead(200, { 'content-type': 'audio/flac' })
+        res.end(Buffer.from('CDN!'))
+      } },
+    ]))
+
+    const originCapture = newCapture()
+    const srv = await startMockServer(record(originCapture, [
+      ...baseRoutes(),
+      { method: 'GET', path: '/music/api/v1/track/stream', handler: (_r, res) => {
+        // 网盘来源的曲目就是这样 302 出去的
+        res.writeHead(302, { location: `${cdn.baseUrl}/cdn/audio.flac` })
+        res.end()
+      } },
+    ]))
+
+    const app = createApp({ credentialStore: null })
+    cleanup = async () => { await app.close(); await srv.close(); await cdn.close() }
+
+    await loginOnFetchableRelay(app, srv.baseUrl)
+    const r = await app.streamUrl('t1')
+    if (!r.ok) throw new Error('streamUrl failed')
+    const audio = await fetch(r.value)
+    expect(audio.status).toBe(200)
+    expect(await audio.text()).toBe('CDN!')
+
+    // 锚点：第一跳**必须**带凭据。少了它，「第二跳没 cookie」就可能只是
+    // 「压根没注入」的另一种表现，本用例会因错误的原因通过。
+    const hop1 = originCapture.requests.find((q) => q.url.startsWith('/music/api/v1/track/stream'))
+    expect(hop1?.cookie).toContain(`music-token=${TOKEN}`)
+
+    // 第二跳是别人的主机：什么 cookie 都不许带（os-access-code 同理）
+    expect(cdnCapture.requests).toHaveLength(1)
+    expect(cdnCapture.requests[0].url).toBe('/cdn/audio.flac')
+    expect(cdnCapture.requests[0].cookie).toBeUndefined()
+  })
+
+  it('同源 302：第二跳仍然带着 music-token', async () => {
+    const capture = newCapture()
+    const srv = await startMockServer(record(capture, [
+      ...baseRoutes(),
+      { method: 'GET', path: '/music/api/v1/track/stream', handler: (_r, res) => {
+        // 相对 Location = 同源跳转
+        res.writeHead(302, { location: '/cdn/audio.flac' })
+        res.end()
+      } },
+      { method: 'GET', path: '/cdn/audio.flac', handler: (_r, res) => {
+        res.writeHead(200, { 'content-type': 'audio/flac' })
+        res.end(Buffer.from('SAME'))
+      } },
+    ]))
+    const app = createApp({ credentialStore: null })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    await loginOnFetchableRelay(app, srv.baseUrl)
+    const r = await app.streamUrl('t1')
+    if (!r.ok) throw new Error('streamUrl failed')
+    const audio = await fetch(r.value)
+    expect(audio.status).toBe(200)
+    expect(await audio.text()).toBe('SAME')
+
+    const hop2 = capture.requests.find((q) => q.url === '/cdn/audio.flac')
+    expect(hop2).toBeDefined()
+    // 同源必须保留：一律剥离的话，网盘曲目的第二跳会直接 401
+    expect(hop2?.cookie).toContain(`music-token=${TOKEN}`)
+  })
+})
+
+// ——————————————————————————————————————————————————————————————
+// R3：读回已存凭据。Task 9 的登录表单靠这两个字段预填。
+// ——————————————————————————————————————————————————————————————
+
+describe('已存凭据的回填（R3）', () => {
+  function storeWith(saved: StoredCredentials | null): CredentialStore {
+    return {
+      load: () => saved,
+      save: () => { /* 本组不关心落盘 */ },
+      clear: () => { /* 本组不关心清除 */ },
+    }
+  }
+
+  it('createApp 即回填 savedUsername / rememberPassword，且不夹带口令与访问码', async () => {
+    const app = createApp({
+      credentialStore: storeWith({
+        origin: 'https://nas.local:5666',
+        username: 'saved-user',
+        password: 'saved-pw-1234',
+        accessCode: 'saved-ac-9000',
+      }),
+    })
+    cleanup = async () => { await app.close() }
+
+    const st = app.status()
+    expect(st.savedUsername).toBe('saved-user')
+    expect(st.rememberPassword).toBe(true)
+    // 回填不等于已登录：磁盘上有凭据也要用户点一次登录
+    expect(st.loggedIn).toBe(false)
+    expect(st.userName).toBeNull()
+
+    // 跨出主进程的只有用户名与一个布尔位
+    expect(Object.keys(st).sort()).toEqual(
+      ['loggedIn', 'rememberPassword', 'savedUsername', 'serverName', 'userName']
+    )
+    const serialized = JSON.stringify(st)
+    expect(serialized).not.toContain('saved-pw-1234')
+    expect(serialized).not.toContain('saved-ac-9000')
+    // 连源都不出去：渲染进程只需要用户名，origin 由用户在表单里填
+    expect(serialized).not.toContain('nas.local')
+  })
+
+  it('存了用户名但没存口令时 rememberPassword 为 false', async () => {
+    const app = createApp({
+      credentialStore: storeWith({ origin: 'https://nas.local:5666', username: 'u2', accessCode: 'ac' }),
+    })
+    cleanup = async () => { await app.close() }
+
+    expect(app.status().savedUsername).toBe('u2')
+    expect(app.status().rememberPassword).toBe(false)
+  })
+
+  it('没有已存凭据、或根本没有凭据存储时仍是 null / false', async () => {
+    const empty = createApp({ credentialStore: storeWith(null) })
+    cleanup = async () => { await empty.close() }
+    expect(empty.status().savedUsername).toBeNull()
+    expect(empty.status().rememberPassword).toBe(false)
+
+    const bare = createApp({ credentialStore: null })
+    expect(bare.status().savedUsername).toBeNull()
+    expect(bare.status().rememberPassword).toBe(false)
+  })
+})
+
+// ——————————————————————————————————————————————————————————————
+// R4：落盘失败不该把已经成功的登录报成失败。
+// ——————————————————————————————————————————————————————————————
+
+describe('凭据落盘失败不影响已建立的会话（R4）', () => {
+  it('save 抛错时 login 仍返回 ok:true，本次会话照常可用', async () => {
+    let saves = 0
+    const store: CredentialStore = {
+      load: () => null,
+      save: () => { saves++; throw new Error('safeStorage 不可用') },
+      clear: () => { /* 本组不关心清除 */ },
+    }
+    const { app, origin } = await makeApp(store)
+
+    const r = await app.login({
+      origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: true,
+    })
+
+    // 先确认真的走到了会抛的那条路径，否则整个用例是空过的
+    expect(saves).toBe(1)
+    expect(r.ok).toBe(true)
+    if (!r.ok) throw new Error(`落盘失败把成功的登录报成了失败：${r.error.message}`)
+    expect(r.value.loggedIn).toBe(true)
+    expect(app.status().loggedIn).toBe(true)
+
+    // 会话本身完好：代理确实起来了
+    const su = await app.streamUrl('t1')
+    expect(su.ok).toBe(true)
+  })
+})
+
+// ——————————————————————————————————————————————————————————————
+// R5：登录失败不留「status 说已登录、代理却已关」的半状态。
+// ——————————————————————————————————————————————————————————————
+
+describe('重新登录失败不留半状态（R5）', () => {
+  it('第二次登录失败时清空会话，status 与真实能力保持一致', async () => {
+    const good = await startMockServer(record(newCapture(), baseRoutes()))
+    const bad = await startMockServer(record(newCapture(), [
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(401); res.end() } },
+    ]))
+    const app = createApp({ credentialStore: null })
+    cleanup = async () => { await app.close(); await good.close(); await bad.close() }
+
+    const first = await app.login({
+      origin: good.baseUrl, accessCode: 'c', username: USER, password: PASS, rememberPassword: false,
+    })
+    expect(first.ok).toBe(true)
+    expect(app.status().loggedIn).toBe(true)
+
+    // login 开头就把旧代理关掉了，随后才失败
+    const second = await app.login({
+      origin: bad.baseUrl, accessCode: 'bad', username: USER, password: PASS, rememberPassword: false,
+    })
+    expect(second.ok).toBe(false)
+    if (!second.ok) expect(second.error.kind).toBe('access-code')
+
+    const st = app.status()
+    expect(st.loggedIn).toBe(false)
+    expect(st.userName).toBeNull()
+    expect(st.serverName).toBeNull()
+    expect(app.currentOrigin()).toBeNull()
+
+    // 半状态的具体表现就是这个：status 说已登录，却什么地址都拿不到。
+    // 清掉 client 之后必须是「未登录」而不是「代理未启动」。
+    const su = await app.streamUrl('t1')
+    expect(su.ok).toBe(false)
+    if (!su.ok) expect(su.error.kind).toBe('unauthorized')
+  })
+})
+
+// ——————————————————————————————————————————————————————————————
+// R6：query 参数（mock 只按 pathname 匹配，丢参数/写反原本完全不可见）。
+// ——————————————————————————————————————————————————————————————
+
+describe('列表与封面的查询参数（R6）', () => {
+  it('page / size 原样到达各自的端点，coverId 也带上了', async () => {
+    const { app, origin, capture } = await makeApp()
+    await loginOnFetchableRelay(app, origin)
+
+    const tracks = await app.listTracks(2, 25)
+    expect(tracks.ok).toBe(true)
+    const albums = await app.listAlbums(3, 15)
+    expect(albums.ok).toBe(true)
+    const artists = await app.listArtists(4, 5)
+    expect(artists.ok).toBe(true)
+
+    const cv = await app.coverUrl('track_abc')
+    if (!cv.ok) throw new Error('coverUrl failed')
+    const img = await fetch(cv.value)
+    await img.arrayBuffer()
+
+    // 整串比对：丢掉 page、丢掉 size、把两者写反，得到的都是不同的字符串
+    const urls = capture.requests.map((q) => q.url)
+    expect(urls).toContain('/music/api/v1/track/list?page=2&size=25')
+    expect(urls).toContain('/music/api/v1/album/list?page=3&size=15')
+    expect(urls).toContain('/music/api/v1/artist/list?page=4&size=5')
+    expect(urls).toContain('/music/api/v1/static/cover?coverId=track_abc')
+
+    // 封面请求只有这一条，没有多余参数混进来
+    const covers = capture.requests.filter((q) => q.url.startsWith('/music/api/v1/static/cover'))
+    expect(covers).toHaveLength(1)
+  })
+})
+
+// ——————————————————————————————————————————————————————————————
+// R7：并发登录。先发起的那次若也把代理建出来又不关掉，
+// 就会留下一个监听端口——它的令牌从未下发，但会按【当前】会话注入凭据。
+// ——————————————————————————————————————————————————————————————
+
+describe('并发登录（R7）', () => {
+  it('同时发起的两次登录只活下来一个代理，另一个端口必须被关掉', async () => {
+    const { app, origin } = await makeApp()
+    const baseline = relaySpy.started.length
+
+    const [a, b] = await Promise.all([
+      app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false }),
+      app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false }),
+    ])
+
+    // 先发起的那次被取代：代次核对在提交状态之前
+    expect(a.ok).toBe(false)
+    expect(b.ok).toBe(true)
+    expect(app.status().loggedIn).toBe(true)
+
+    // 两次登录各建了一个代理（都真的走到了 startStreamRelay），
+    // 因此「多余的有没有被关掉」才有内容可查。
+    const started = relaySpy.started.slice(baseline)
+    expect(started).toHaveLength(2)
+
+    const su = await app.streamUrl('t1')
+    if (!su.ok) throw new Error('streamUrl failed')
+    const winnerPort = Number(new URL(su.value).port)
+    expect(await portIsClosed(winnerPort)).toBe(false)
+    for (const h of started) {
+      if (h.port !== winnerPort) expect(await portIsClosed(h.port)).toBe(true)
+    }
+  })
+
+  it('登出后，仍在途的那次登录不许把会话提交回来', async () => {
+    const { app, origin } = await makeApp()
+    const baseline = relaySpy.started.length
+
+    // 调用 app.login() 时，函数体已经同步跑完 ++loginGeneration 并停在第一次网络往返上，
+    // 所以这里的顺序是确定的：登出一定发生在它提交状态之前。
+    const pending = app.login({
+      origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false,
+    })
+    app.logout()
+    const r = await pending
+
+    expect(r.ok).toBe(false)
+    expect(app.status().loggedIn).toBe(false)
+    expect(app.currentOrigin()).toBeNull()
+
+    // 它中途建出来的代理必须自己关掉，不能留成孤儿
+    const started = relaySpy.started.slice(baseline)
+    expect(started).toHaveLength(1)
+    expect(await portIsClosed(started[0].port)).toBe(true)
   })
 })
