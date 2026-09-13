@@ -1315,6 +1315,36 @@ describe('FnMusicClient.verifyAccessCode', () => {
     const client = new FnMusicClient({ origin: 'http://127.0.0.1:1' })
     await expect(client.verifyAccessCode(CODE)).rejects.toMatchObject({ kind: 'network' })
   })
+
+  it('不跟随重定向：302 必须判为失败，而非跟到登录页拿到 2xx', async () => {
+    // 隔离 raw() 里的 redirect: 'manual'。
+    // 去掉那一行，fetch 会跟随 302 到 /login 并拿到 200，
+    // verifyAccessCode 就会【误判访问码正确】—— 错误访问码被接受。
+    // Task 5 的 get()/post() 复用同一个 raw()，这个洞会被一直继承下去。
+    const srv = await startMockServer([
+      {
+        method: 'GET',
+        path: '/access_code_verify',
+        handler: (_r, res) => {
+          res.writeHead(302, { location: '/login' })
+          res.end()
+        },
+      },
+      {
+        method: 'GET',
+        path: '/login',
+        handler: (_r, res) => {
+          res.writeHead(200, { 'content-type': 'text/html' })
+          res.end('<html>login</html>')
+        },
+      },
+    ])
+    cleanup = srv.close
+
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    // 302 不在 2xx 内，落到「其他非 2xx」分支 → kind=server
+    await expect(client.verifyAccessCode('any')).rejects.toMatchObject({ kind: 'server' })
+  })
 })
 ```
 
@@ -1430,6 +1460,14 @@ git commit -m "feat(api): FnMusicClient 访问码校验"
 - Produces: `FnMusicClient` 的完整公开接口（见「跨任务接口契约」）
 
 - [ ] **Step 1: 写失败的测试**
+
+> **mockServer.ts 的两个注意点**（Task 4 评审提出，本任务会撞上）：
+>
+> - `close()` 包装的是 `server.close()`，会**等待进行中的响应结束**。若某个用例留下
+>   未关闭的流式响应，`afterEach` 会**挂住**而不是失败。本任务用不到，但 Phase 1 后面的
+>   流代理测试大概需要补 `closeAllConnections()`。
+> - 路由用 `routes.find` 返回**第一个**匹配项，键是精确的 `method + pathname`。
+>   同一个路径需要两种行为时，必须在**单个 handler 内部**分支，不能注册两条。
 
 `tests/client.test.ts`：
 
