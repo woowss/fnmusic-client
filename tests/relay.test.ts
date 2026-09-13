@@ -418,6 +418,35 @@ describe('startStreamRelay', () => {
     expect(pulled).toBeLessThan(50)
   })
 
+  it('客户端断开时 abort 上游的 AbortSignal（net.fetch 靠它真正中断）', async () => {
+    // net.fetch 的 reader.cancel() 只取消读、不关底层连接（与 undici 不同）；
+    // 必须靠 signal 真正中断上游，否则拖进度条会漏连接、耗尽 Chromium 连接池。
+    // 这里断言 relay 把「客户端断开」翻译成「上游 signal 被 abort」。
+    let aborted = false
+    const signalUpstream = async (
+      _guid: string, _headers: Record<string, string>, signal: AbortSignal,
+    ): Promise<Response> => {
+      signal.addEventListener('abort', () => { aborted = true })
+      return new Response(
+        new ReadableStream({
+          pull(controller) { controller.enqueue(new Uint8Array(256 * 1024)) },
+        }),
+        { status: 200, headers: { 'content-type': 'audio/flac', 'accept-ranges': 'bytes' } }
+      )
+    }
+
+    handle = await launch({ upstream: signalUpstream })
+
+    const ac = new AbortController()
+    const res = await fetch(handle.url('g1'), { signal: ac.signal })
+    const bodyReader = res.body!.getReader()
+    await bodyReader.read()   // 流已建立
+    ac.abort()                // 模拟播放器断开（拖进度条）
+
+    await new Promise((r) => setTimeout(r, 300))
+    expect(aborted).toBe(true)
+  })
+
   it('上游只发一个 chunk 后停住时，断开仍能释放 reader', async () => {
     // 隔离 onClose 里的 reader.cancel() —— 去掉那一行，本用例会红。
     //

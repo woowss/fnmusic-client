@@ -11,10 +11,15 @@ export interface RelayHandle {
 }
 
 export interface RelayDeps {
-  /** 音频上游，签名与 fetch 子集一致，便于测试 */
-  upstream: (guid: string, headers: Record<string, string>) => Promise<Response>
-  /** 封面上游 */
-  upstreamCover: (coverId: string) => Promise<Response>
+  /**
+   * 音频上游。第三个参数是 AbortSignal：客户端断开时 relay 会 abort 它。
+   * 生产上游是 net.fetch——Chromium 栈的 `reader.cancel()` 只会取消读，
+   * **不会**关掉底层连接（与 undici 不同），必须靠 signal 真正中断上游，
+   * 否则每次拖进度条都会漏一条 300MB 的流、直到耗尽连接池。
+   */
+  upstream: (guid: string, headers: Record<string, string>, signal: AbortSignal) => Promise<Response>
+  /** 封面上游，同样收 AbortSignal */
+  upstreamCover: (coverId: string, signal: AbortSignal) => Promise<Response>
   /** 一次性令牌，请求必须带 ?t=<token> */
   token: string
   /** 测试用；生产不传（等价 0），由系统分配随机端口 */
@@ -75,9 +80,12 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
         if (typeof v === 'string') fwd[h] = v
       }
 
+      // 每个请求一个 AbortController：客户端断开时 abort 它，让上游（net.fetch）
+      // 真正中断底层连接，而不是只取消读。
+      const ac = new AbortController()
       const upstreamRes = route.kind === 'stream'
-        ? await deps.upstream(route.id, fwd)
-        : await deps.upstreamCover(route.id)
+        ? await deps.upstream(route.id, fwd, ac.signal)
+        : await deps.upstreamCover(route.id, ac.signal)
 
       const outHeaders: Record<string, string> = {}
       for (const h of FORWARD_RESPONSE_HEADERS) {
@@ -108,6 +116,9 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
       let clientGone = res.destroyed
       const onClose = () => {
         clientGone = true
+        // 先 abort 上游：net.fetch 的 reader.cancel() 不会关底层连接，必须靠
+        // AbortSignal 真正中断（否则拖进度条会漏连接、耗尽连接池）。
+        ac.abort()
         // 若此刻正挂在对上游的 read 上，cancel 能让它立刻返回；
         // 否则要等到下一个 chunk 或者 bodyTimeout 才发现客户端已经走了。
         void reader.cancel().catch(() => { /* 已结束，忽略 */ })
@@ -133,9 +144,10 @@ export async function startStreamRelay(deps: RelayDeps): Promise<RelayHandle> {
           }
         }
       } finally {
-        // 无论正常读完、客户端断开还是中途抛错，都必须释放上游 reader，
-        // 且监听器不能活得比 handler 久。
+        // 无论正常读完、客户端断开还是中途抛错，都必须释放上游 reader、
+        // 中断上游连接，且监听器不能活得比 handler 久。
         res.off('close', onClose)
+        ac.abort()
         await reader.cancel().catch(() => { /* 已结束，忽略 */ })
       }
 

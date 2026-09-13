@@ -74,8 +74,9 @@
  *         引擎不该被建出来（登录页上按媒体键就是这个状态）。
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -143,6 +144,18 @@ const PLAYER = process.env.PLAYER === '1'
  * 以及先起一个「占着媒体键」的辅助进程。
  */
 const SYSTEM = process.env.SYSTEM === '1'
+
+/**
+ * 设 SELF_SIGNED=1 时，mock NAS 改用 HTTPS + 自签证书（CN=127.0.0.1），
+ * 并把登录表单里的源换成 https。这是终审 Critical（自签证书）的回归网：
+ * 现有四个模式全跑明文 127.0.0.1，结构上发现不了「证书钩子对真实流量无效」。
+ * 该模式还会额外开主进程 inspector，用 net.fetch 直连一个【白名单之外】的主机，
+ * 断言它仍被拒——证明没有因为放行 127.0.0.1 而全局放宽。
+ */
+const SELF_SIGNED = process.env.SELF_SIGNED === '1'
+
+/** 白名单之外的主机：与 127.0.0.1 都是回环地址，但 hostname 不同，证书白名单必须拒它 */
+const OUTSIDE_HOST = '127.0.0.2'
 
 const PROBE_DIR = join(process.cwd(), 'probe-output')
 /** 主进程探针把自己观察到的东西落在这里（进程退出后由脚本读回来） */
@@ -380,8 +393,32 @@ function fakeArtist(n) {
   }
 }
 
+/**
+ * 现场生成（或复用）一张自签证书，CN=127.0.0.1。
+ *
+ * 用 spawnSync 直接传 argv（不经 MSYS shell），所以子命令里的 /CN= 用单斜杠即可；
+ * 在 Git Bash 里直接敲 openssl 才需要 //CN= 防 MSYS 把 /CN 改写成 Windows 路径。
+ * 证书只用于本机回环的 mock，不接触真实 NAS，也绝不 commit（probe-output/ 已 gitignore）。
+ */
+function selfSignedTls() {
+  mkdirSync(PROBE_DIR, { recursive: true })
+  const keyPath = join(PROBE_DIR, 'selfsigned-key.pem')
+  const certPath = join(PROBE_DIR, 'selfsigned-cert.pem')
+  if (!existsSync(keyPath) || !existsSync(certPath)) {
+    const r = spawnSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048',
+      '-keyout', keyPath, '-out', certPath,
+      '-days', '2', '-nodes', '-subj', '/CN=127.0.0.1',
+    ])
+    if (r.status !== 0) {
+      throw new Error('openssl 生成自签证书失败: ' + String(r.stderr ?? r.error ?? ''))
+    }
+  }
+  return { key: readFileSync(keyPath), cert: readFileSync(certPath) }
+}
+
 async function startMockNas() {
-  const server = createServer((req, res) => {
+  const handler = (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const cookie = req.headers.cookie ?? null
     if (cookie) seen.cookie = cookie
@@ -587,10 +624,16 @@ async function startMockNas() {
     }
     res.writeHead(404, { 'content-type': 'text/html' })
     res.end('<!doctype html><html><body>SPA fallback</body></html>')
-  })
+  }
+
+  // SELF_SIGNED 时走 HTTPS + 自签证书，并绑 0.0.0.0：
+  // 登录用 127.0.0.1（白名单内），「白名单外拒绝」用 127.0.0.2 连到同一个服务端。
+  const server = SELF_SIGNED
+    ? createHttpsServer(selfSignedTls(), handler)
+    : createServer(handler)
 
   for (let i = 0; i < 10; i++) {
-    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    await new Promise((r) => server.listen(0, SELF_SIGNED ? '0.0.0.0' : '127.0.0.1', r))
     const port = server.address().port
     if (!blockedPorts.has(port)) return { server, port }
     await new Promise((r) => server.close(() => r()))
@@ -916,7 +959,7 @@ function readProbeDump() {
 
 const { server, port } = await startMockNas()
 /** mock 服务端自己的 origin。封面断言必须拿它做反例：mock 也在 127.0.0.1 上。 */
-const mockOrigin = `http://127.0.0.1:${port}`
+const mockOrigin = `${SELF_SIGNED ? 'https' : 'http'}://127.0.0.1:${port}`
 console.log(`mock NAS: ${mockOrigin}`)
 
 const env = { ...process.env }
@@ -962,7 +1005,7 @@ if (SYSTEM) console.log(`媒体键占用进程: ${JSON.stringify(holderResult)}�
 
 const appArgs = ['.', `--remote-debugging-port=${CDP_PORT}`]
 // 托盘与媒体键在主进程里，渲染进程的 CDP 照不到——SYSTEM 模式额外开主进程 inspector
-if (SYSTEM) appArgs.push(`--inspect=${INSPECT_PORT}`)
+if (SYSTEM || SELF_SIGNED) appArgs.push(`--inspect=${INSPECT_PORT}`)
 const app = spawn(ELECTRON, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
 
 /** 主进程的 stdout：应用会在这里报告媒体键的注册结果 */
@@ -1023,6 +1066,55 @@ try {
   // 等主界面出现
   const transitioned = await waitFor(ws, `!document.querySelector('.login-card')`, 12000)
   assert('登录后离开登录页', transitioned === true)
+
+  // ---- 自签 HTTPS（终审 Critical 的回归网）----
+  if (SELF_SIGNED) {
+    // 1. 登录成功后，登录后的真实 API 流量（/track/list 走 net.fetch）也必须通得过证书白名单。
+    const rows = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`自签 HTTPS 下登录后曲目表渲染 ${PAGE_SIZE} 行（真实 API 流量走通）`, rows === true)
+
+    // 2. 主进程 inspector：用同一个 net 栈直连两个主机，证明白名单是「只放行那一个」，
+    //    而不是全局放宽。白名单外的主机（127.0.0.2）与白名单内（127.0.0.1）都是回环，
+    //    区别只在 hostname —— 正好打中 isAllowedHost 的精确相等判定。
+    const mainTarget = await findMainTarget()
+    assert('主进程 inspector 可达（--inspect）', mainTarget !== null, mainTarget?.url)
+    const mws = mainTarget?.webSocketDebuggerUrl
+
+    const insideExpr = `require('electron').net.fetch('${mockOrigin}/access_code_verify').then((r) => 'RESOLVED:' + r.status).catch((e) => 'REJECTED:' + (e && e.message ? e.message : String(e)))`
+    const outsideExpr = `require('electron').net.fetch('https://${OUTSIDE_HOST}:${port}/access_code_verify').then((r) => 'RESOLVED:' + r.status).catch((e) => 'REJECTED:' + (e && e.message ? e.message : String(e)))`
+
+    const inside = await evalMain(mws, insideExpr)
+    const outside = await evalMain(mws, outsideExpr)
+    console.log(`\n自签 HTTPS 直连结果:\n  白名单内 (${mockOrigin}): ${inside}\n  白名单外 (https://${OUTSIDE_HOST}:${port}): ${outside}`)
+
+    assert('白名单内的自签主机可连（net.fetch 拿到响应）', typeof inside === 'string' && inside.startsWith('RESOLVED:'), inside)
+    assert('白名单外的自签主机被拒（没有全局放宽）', typeof outside === 'string' && outside.startsWith('REJECTED:'), outside)
+
+    // 3. Range/206：上游换成 net.fetch（Chromium 栈）后，relay 仍要原样透传 Range / 206。
+    //    从渲染进程拿到 stream 地址，再由本脚本用普通 HTTP 直连本地 relay，
+    //    走的是「relay → net.fetch → 自签 HTTPS mock」整条真实链路。
+    const streamResult = await evaluate(ws, `window.fnmusic.player.streamUrl('track-guid-1')`, { awaitPromise: true })
+    const relayUrl = streamResult?.ok ? streamResult.value : null
+    assert('拿到了 stream 地址（relay 已起）', typeof relayUrl === 'string', relayUrl)
+
+    const rangeRes = await fetch(relayUrl, { headers: { Range: 'bytes=0-1023' } })
+    const rangeStatus = rangeRes.status
+    const rangeHeaders = {
+      'content-range': rangeRes.headers.get('content-range'),
+      'accept-ranges': rangeRes.headers.get('accept-ranges'),
+      'content-length': rangeRes.headers.get('content-length'),
+      'content-type': rangeRes.headers.get('content-type'),
+    }
+    const rangeBody = await rangeRes.arrayBuffer()
+    console.log(`\nrelay Range/206（net.fetch 上游，经本地代理）:\n  status=${rangeStatus}\n  headers=${JSON.stringify(rangeHeaders)}\n  body.length=${rangeBody.byteLength}`)
+
+    assert('relay 透传 Range → 206', rangeStatus === 206, rangeStatus)
+    assert('relay 透传 Content-Range（bytes 0-1023/…）', typeof rangeHeaders['content-range'] === 'string' && rangeHeaders['content-range'].startsWith('bytes 0-1023/'), rangeHeaders['content-range'])
+    assert('relay 透传 Accept-Ranges: bytes', rangeHeaders['accept-ranges'] === 'bytes', rangeHeaders['accept-ranges'])
+    assert('relay 只返回请求的 1024 字节（没有整段重下）', rangeBody.byteLength === 1024, rangeBody.byteLength)
+
+    await finishMode('自签 HTTPS：白名单内主机登录成功且 API 走通、白名单外主机仍被拒、relay 仍透传 Range/206')
+  }
 
   // ---- Task 11：侧边栏、内容区路由、专辑/艺术家视图、登出 ----
   if (SHELL_NAV) {

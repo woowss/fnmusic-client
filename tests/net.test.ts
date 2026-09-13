@@ -2,52 +2,61 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 
 // 必须在导入被测模块之前 mock。
 // net.ts 的 installCertificatePolicy 有模块级 installed 标志（幂等保护），
-// 因此每个用例都要 vi.resetModules() 后重新动态导入，否则只有第一个用例能装上监听器。
-type CertListener = (
-  event: { preventDefault(): void },
-  wc: unknown,
-  url: string,
-  error: string,
-  cert: unknown,
-  cb: (ok: boolean) => void,
+// 因此每个用例都要 vi.resetModules() 后重新动态导入，否则只有第一个用例能装上 proc。
+type VerifyProc = (
+  request: { hostname: string; verificationResult: string; errorCode: number },
+  callback: (result: number) => void,
 ) => void
 
-let listeners: CertListener[] = []
+let procs: VerifyProc[] = []
 
 vi.mock('electron', () => ({
-  app: {
-    on: (channel: string, fn: CertListener) => {
-      if (channel === 'certificate-error') listeners.push(fn)
+  session: {
+    defaultSession: {
+      setCertificateVerifyProc: (fn: VerifyProc) => { procs.push(fn) },
     },
   },
 }))
 
 async function loadNet() {
   vi.resetModules()
-  listeners = []
+  procs = []
   return await import('../src/main/net')
 }
 
-/** 触发一次证书错误，返回决策结果 */
+/**
+ * 触发一次证书校验，返回决策结果。
+ *
+ * setCertificateVerifyProc 收到的是 `request.hostname`（不再是 URL），回调参数是
+ * 校验结果码：0 = 放行、-2 = 拒绝。这里模拟 Electron 把 hostname 喂给 proc。
+ * 旧的 certificate-error 里 `preventDefault` 只在放行时调用，等价于 code === 0。
+ */
 function fire(url: string) {
-  let allowed: boolean | null = null
-  let prevented = false
+  let code: number | null = null
+  let hostname: string
+  try {
+    // 与真实栈一致：hostname 是解析出来的主机名。
+    // 解析失败就原样传入——net.ts 不再自己解析 URL，normalizeHost 对任意
+    // 字符串都能安全地给出「不匹配」，且绝不抛出。
+    hostname = new URL(url).hostname
+  } catch {
+    hostname = url
+  }
   return {
-    get allowed() { return allowed },
-    get prevented() { return prevented },
-    /** 触发现有监听器一次。放行哪个主机由注册时传入的 getAllowedHost 决定。 */
+    get code() { return code },
+    get allowed() { return code === 0 },
+    get prevented() { return code === 0 },
     run() {
-      listeners[listeners.length - 1]!(
-        { preventDefault: () => { prevented = true } }, {}, url,
-        'ERR_CERT_AUTHORITY_INVALID', {},
-        (ok) => { allowed = ok },
+      procs[procs.length - 1]!(
+        { hostname, verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID', errorCode: -202 },
+        (result) => { code = result },
       )
     },
   }
 }
 
 describe('installCertificatePolicy', () => {
-  beforeEach(() => { listeners = [] })
+  beforeEach(() => { procs = [] })
 
   it('配置的主机放行，且调用 preventDefault', async () => {
     const net = await loadNet()
@@ -205,14 +214,14 @@ describe('installCertificatePolicy', () => {
     const f = fire('https://new.local/')
     f.run()
     expect(f.allowed).toBe(true)
-    expect(listeners).toHaveLength(1)
+    expect(procs).toHaveLength(1)
   })
 
   it('重复调用只安装一次监听器', async () => {
     const net = await loadNet()
     net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
     net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
-    expect(listeners).toHaveLength(1)
+    expect(procs).toHaveLength(1)
   })
 })
 

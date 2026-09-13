@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { session } from 'electron'
 
 export interface CertificatePolicyOptions {
   /** 获取用户配置的 NAS 主机名；返回 null 表示尚未配置 */
@@ -62,11 +62,23 @@ let currentOpts: CertificatePolicyOptions | null = null
 /**
  * 自签证书处理。
  *
- * 只对用户显式配置的那一个主机放行，其余一律按 Electron 默认策略处理。
- * 绝不能全局 app.commandLine.appendSwitch('ignore-certificate-errors')。
+ * 为什么不能用 `app.on('certificate-error')`：
+ * 主进程所有真实流量都走 `net.fetch`（Chromium 网络栈），渲染进程按设计不发请求、
+ * relay 是 127.0.0.1 明文 HTTP。`certificate-error` 是 Chromium 栈里【渲染进程加载
+ * 页面/子资源】时才有的页面级事件，主进程的 fetch 流量（无论 undici 还是 net.fetch）
+ * 都不会触发它。实测（Electron 33，本机自签 HTTPS 服务端）：
+ *   - 全局 fetch（undici）                     → 失败 DEPTH_ZERO_SELF_SIGNED_CERT
+ *   - net.fetch 单独                           → 失败 net::ERR_CERT_AUTHORITY_INVALID
+ *   - app.on('certificate-error')              → 两条栈都不触发，0 次
+ *   - net.fetch + setCertificateVerifyProc     → 成功 HTTP 200
+ * 因此必须用 `session.defaultSession.setCertificateVerifyProc`：它是 Chromium 网络栈
+ * 在【每次服务器证书校验】时都会调用的钩子，net.fetch 走的正是这条栈。
+ * 两半必须一起做，只做一件都不通（见上表）。
  *
- * 幂等：重复调用只安装一次监听器（重复安装会让同一个决定回调多次，
- * 而 certificate-error 的回调被重复触发属未定义行为）；
+ * 只对用户显式配置的那一个主机放行（callback(0)），其余拒绝（callback(-2)）。
+ * 绝不全局 app.commandLine.appendSwitch('ignore-certificate-errors')。
+ *
+ * 幂等：重复调用只安装一次（重复安装会让同一个决定回调多次）；
  * 但**选项会更新**——调用方带着新的 getAllowedHost 再来一次是合理需求，
  * 静默沿用旧闭包会非常难查。
  */
@@ -75,28 +87,22 @@ export function installCertificatePolicy(opts: CertificatePolicyOptions): void {
   if (installed) return
   installed = true
 
-  app.on('certificate-error', (event, _webContents, url, error, _cert, callback) => {
-    let host: string | null = null
-    try {
-      host = new URL(url).hostname
-    } catch {
-      host = null
-    }
-
+  session.defaultSession.setCertificateVerifyProc((request, callback) => {
     const opts0 = currentOpts
     const allowed = opts0 === null ? null : safeAllowedHost(opts0)
 
-    if (isAllowedHost(host, allowed)) {
-      event.preventDefault()
-      callback(true)
+    // request.hostname 就是被校验的主机名，不再需要自己解析 URL。
+    // 0 = 放行、-2 = 拒绝、-3 = 交给 Chromium 默认策略（本模块总是做决定，不用 -3）。
+    if (isAllowedHost(request.hostname, allowed)) {
+      callback(0)
       return
     }
 
     // 先交付决定，再通知 UI。onRejected 是调用方提供的代码，
     // 它若抛出，后面的 callback 就不会执行，请求会一直挂着而不是被拒绝。
-    callback(false)
+    callback(-2)
     try {
-      opts0?.onRejected?.(host ?? url, error)
+      opts0?.onRejected?.(request.hostname, request.verificationResult || String(request.errorCode))
     } catch {
       // UI 通知失败不应影响证书决策
     }

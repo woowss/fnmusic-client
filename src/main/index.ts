@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell } from 'electron'
+import { app, BrowserWindow, net, session, shell } from 'electron'
 import { join } from 'node:path'
 import { createApp } from './app'
 import { createElectronCredentialStore } from './credentials.electron'
@@ -57,7 +57,34 @@ app.whenReady().then(async () => {
   const credentialStore = createElectronCredentialStore()
   const saved = credentialStore.load()
 
-  appState = createApp({ credentialStore })
+  // 应用所有真实流量走 net.fetch（Chromium 网络栈），证书白名单
+  // （setCertificateVerifyProc）才对这些流量生效——全局 fetch 是 undici，不走那条栈。
+  // net.fetch 的签名不认 URL（string | Request），而注入类型是 typeof fetch
+  // （string | URL | Request）；本应用所有调用点都只传字符串 URL，这里收窄一下。
+  const fetchImpl: typeof fetch = (input, init) => net.fetch(input as string, init)
+
+  // net.fetch 走 Chromium 栈，禁止手动 `Cookie` 头，而 music-token 是从登录响应的
+  // JSON body 里取的（不是 Set-Cookie），Chromium 不会自动存。这里把它写进默认会话
+  // 的 cookie 存储，后续请求（含 relay 上游）才会自动带上。不设 expirationDate →
+  // 会话 cookie，只在内存、退出即清、绝不落盘。登出时移除。
+  const onSessionToken = (origin: string, token: string | null): void => {
+    const url = origin
+    const jar = session.defaultSession.cookies
+    if (token === null) {
+      void jar.remove(url, 'music-token').catch(() => { /* 无 cookie 可删也非致命 */ })
+      return
+    }
+    void jar.set({
+      url,
+      name: 'music-token',
+      value: token,
+      httpOnly: true,
+      secure: url.startsWith('https://'),
+      path: '/',
+    }).catch(() => { /* cookie 写入失败不影响本次会话的其余部分 */ })
+  }
+
+  appState = createApp({ credentialStore, fetchImpl, onSessionToken })
 
   // 幂等：重复调用只会更新选项、不会再装监听器。
   // 装一次就够，绝不能塞进登录流程里每次登录都调一遍。

@@ -200,6 +200,45 @@ describe('createApp 登录流程', () => {
   })
 })
 
+describe('会话 token 回调（onSessionToken，net.fetch 的 cookie 同步）', () => {
+  it('登录成功回调 (origin, token)，登出回调 (origin, null)', async () => {
+    const events: Array<{ origin: string; token: string | null }> = []
+    const app = createApp({
+      credentialStore: null,
+      onSessionToken: (origin, token) => { events.push({ origin, token }) },
+    })
+    const srv = await startMockServer(routes())
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    const r = await app.login({ origin: srv.baseUrl, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
+    expect(r.ok).toBe(true)
+    // token 只回调给主进程边界（这里就是 app 的调用方），绝不进 status / 不进渲染进程。
+    expect(events).toEqual([{ origin: srv.baseUrl, token: TOKEN }])
+
+    app.logout()
+    expect(events).toEqual([
+      { origin: srv.baseUrl, token: TOKEN },
+      { origin: srv.baseUrl, token: null },
+    ])
+  })
+
+  it('登录失败不回调 token', async () => {
+    const events: Array<{ origin: string; token: string | null }> = []
+    const app = createApp({
+      credentialStore: null,
+      onSessionToken: (origin, token) => { events.push({ origin, token }) },
+    })
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(401); res.end() } },
+    ])
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    const r = await app.login({ origin: srv.baseUrl, accessCode: 'bad', username: USER, password: PASS, rememberPassword: false })
+    expect(r.ok).toBe(false)
+    expect(events).toEqual([])
+  })
+})
+
 describe('createApp 音乐库与播放', () => {
   it('未登录时 library.tracks 返回 unauthorized', async () => {
     const { app } = await makeApp()
@@ -261,7 +300,7 @@ describe('凭据落盘（变异 1：删除 save 调用）', () => {
     }
   }
 
-  it('登录成功后写入凭据；未勾选记住密码时不落盘口令', async () => {
+  it('登录成功后写入凭据；未勾选记住密码时不落盘口令，也不落盘访问码', async () => {
     const { store, saves } = recordingStore()
     const { app, origin } = await makeApp(store)
     const r = await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
@@ -269,7 +308,8 @@ describe('凭据落盘（变异 1：删除 save 调用）', () => {
     expect(saves).toHaveLength(1)
     expect(saves[0].origin).toBe(origin)
     expect(saves[0].username).toBe(USER)
-    expect(saves[0].accessCode).toBe('c')
+    // C3：accessCode 不再持久化——Phase 1 没有任何代码消费它，少存一个秘密。
+    expect(saves[0].accessCode).toBeUndefined()
     expect(saves[0].password).toBeUndefined()
   })
 

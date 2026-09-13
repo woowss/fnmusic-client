@@ -10,11 +10,25 @@ import type { CredentialStore } from './credentials'
 
 export interface AppDeps {
   credentialStore: CredentialStore | null
+  /**
+   * 注入的 fetch。生产由 index.ts 传 net.fetch（Chromium 网络栈 + 证书白名单，
+   * 见 net.ts 里 setCertificateVerifyProc 的说明）；测试不传则回落全局 fetch。
+   * 本文件刻意 Electron-free，绝不在这一层 import electron。
+   */
+  fetchImpl?: typeof fetch
+  /**
+   * 会话 token 变更回调：登录成功拿到 userToken 时回调 (origin, token)，
+   * 登出时回调 (origin, null)。生产由 index.ts 实现——net.fetch 走 Chromium 栈，
+   * 禁止手动 `Cookie` 头，而 music-token 是从登录响应的 JSON body 里取的（不是
+   * Set-Cookie），Chromium 不会自动存，必须显式写进会话的 cookie 存储。
+   * 测试不传。凭据仍只留在主进程内存。
+   */
+  onSessionToken?(origin: string, token: string | null): void
 }
 
 export interface AppState {
   status(): AuthStatus
-  /** 当前已登录服务器的源；未登录为 null。证书白名单据此动态放行。 */
+  /** 当前已登录（或正在登录中）服务器的源；两者皆无时为 null。证书白名单据此动态放行。 */
   currentOrigin(): string | null
   login(input: LoginInput): Promise<Result<AuthStatus>>
   logout(): void
@@ -42,10 +56,17 @@ async function ok<T>(fn: () => Promise<T>): Promise<Result<T>> {
  * 不得夹带 token / 口令 / 访问码。
  */
 export function createApp(deps: AppDeps): AppState {
+  // 本应用所有真实流量都走这个 fetch：生产是 net.fetch，测试是全局 fetch。
+  // 两个上游闭包与 FnMusicClient 都从这里拿，绝不各自 import electron。
+  const fetchImpl = deps.fetchImpl ?? fetch
   let client: FnMusicClient | null = null
   let relay: RelayHandle | null = null
   let serverName: string | null = null
   let userName: string | null = null
+  // 正在登录中的源（client 尚未提交）。证书白名单据此在第一次网络调用之前
+  // 就放行用户刚填的那个主机：全新安装首次登录自签 NAS 时 client 还是 null，
+  // 只看 client 会让 verifyAccessCode 被白名单自身拦下。
+  let pendingOrigin: string | null = null
 
   // 读回上次落盘的凭据，只为让 Task 9 的登录表单能预填。
   // 跨出主进程的**只有用户名**与「有没有存过口令」这一个布尔位：
@@ -84,7 +105,9 @@ export function createApp(deps: AppDeps): AppState {
     status: currentStatus,
 
     currentOrigin(): string | null {
-      return client?.baseOrigin ?? null
+      // pendingOrigin 优先：登录中（含换服务器重登）时白名单应指向【正在连接】的主机，
+      // 而不是旧的 client。提交后 pendingOrigin 置空，才回落到 client.baseOrigin。
+      return pendingOrigin ?? client?.baseOrigin ?? null
     },
 
     async login(input: LoginInput): Promise<Result<AuthStatus>> {
@@ -96,7 +119,10 @@ export function createApp(deps: AppDeps): AppState {
         // cookie，留着就会把旧凭据继续注入到一个已经不属于当前会话的端口上。
         if (relay) { await relay.close(); relay = null }
 
-        const next = new FnMusicClient({ origin: input.origin })
+        const next = new FnMusicClient({ origin: input.origin, fetchImpl: deps.fetchImpl })
+        // 在第一次网络调用之前就把「正在连接的主机」记进白名单：证书策略据此放行
+        // 自签证书，否则全新安装首次登录会在 client 尚未提交时被白名单自身拦下。
+        pendingOrigin = next.baseOrigin
         await next.verifyAccessCode(input.accessCode)
         const loginResult = await next.login(input.username, input.password)
 
@@ -109,12 +135,16 @@ export function createApp(deps: AppDeps): AppState {
         const nextRelay = await startStreamRelay({
           token: randomBytes(16).toString('hex'),
 
-          upstream: async (guid, headers) => {
-            const origin = client!.baseOrigin
+          // C4：闭包显式捕获本此登录的 `next`（const），而非可变的 `client`。
+          // 捕获 client 会让「某个 relay 跨 client 重赋值存活」时静默注入错误会话的
+          // 凭据——那是泄漏向量而不只是 bug。这里每次登录建出的 relay 只认自己的凭据。
+          upstream: async (guid, headers, signal) => {
+            const origin = next.baseOrigin
             const url = `${origin}${API_PREFIX}${EP.stream}?guid=${encodeURIComponent(guid)}`
-            const first = await fetch(url, {
-              headers: { ...headers, Cookie: client!.cookieHeader() },
+            const first = await fetchImpl(url, {
+              headers: { ...headers, Cookie: next.cookieHeader() },
               redirect: 'manual',
+              signal,
             })
             // 网盘来源的曲目会 302 跳 CDN。
             // 同源跳转保留凭据；跨源必须剥离，否则 music-token 会泄露给第三方 CDN。
@@ -123,20 +153,38 @@ export function createApp(deps: AppDeps): AppState {
               if (!loc) return first
               const target = new URL(loc, url)
               const sameOrigin = target.origin === new URL(origin).origin
-              return fetch(target.toString(), {
-                headers: sameOrigin ? { ...headers, Cookie: client!.cookieHeader() } : { ...headers },
+              return fetchImpl(target.toString(), {
+                headers: sameOrigin ? { ...headers, Cookie: next.cookieHeader() } : { ...headers },
                 redirect: 'follow',
+                signal,
               })
             }
             return first
           },
 
-          upstreamCover: async (coverId) => {
-            const origin = client!.baseOrigin
-            return fetch(
-              `${origin}${API_PREFIX}${EP.staticCover}?coverId=${encodeURIComponent(coverId)}`,
-              { headers: { Cookie: client!.cookieHeader() } }
-            )
+          upstreamCover: async (coverId, signal) => {
+            const origin = next.baseOrigin
+            const url = `${origin}${API_PREFIX}${EP.staticCover}?coverId=${encodeURIComponent(coverId)}`
+            const first = await fetchImpl(url, {
+              headers: { Cookie: next.cookieHeader() },
+              redirect: 'manual',
+              signal,
+            })
+            // C2：与 stream 上游对称。换 net.fetch 后重定向语义不同，封面也必须显式
+            // redirect:'manual'；同源跳转保留凭据，跨源剥离，否则 music-token 会漏给
+            // 第三方图床。
+            if (first.status >= 300 && first.status < 400) {
+              const loc = first.headers.get('location')
+              if (!loc) return first
+              const target = new URL(loc, url)
+              const sameOrigin = target.origin === new URL(origin).origin
+              return fetchImpl(target.toString(), {
+                headers: sameOrigin ? { Cookie: next.cookieHeader() } : {},
+                redirect: 'follow',
+                signal,
+              })
+            }
+            return first
           },
         })
 
@@ -149,11 +197,17 @@ export function createApp(deps: AppDeps): AppState {
         }
 
         client = next
+        pendingOrigin = null
         relay = nextRelay
         userName = loginResult.user.name
         serverName = cfg.serverName
         rememberPassword = input.rememberPassword
         savedUsername = input.username
+
+        // 会话 token 必须在状态提交、渲染进程开始拉取之前就位：
+        // net.fetch 禁止手动 Cookie 头，music-token 必须由 Electron 边界
+        // 写进 Chromium 会话的 cookie 存储，后续请求才会自动带上它。
+        deps.onSessionToken?.(input.origin, loginResult.userToken)
 
         // 落盘只发生在【整条链路都成功之后】。失败路径写凭据会把错误口令
         // 永久留在磁盘上，下次启动还会拿它自动重试。
@@ -162,22 +216,18 @@ export function createApp(deps: AppDeps): AppState {
         // writeFileSync 的 EACCES / ENOSPC）只意味着「下次要重新登录」，
         // 本次会话照常可用。不包起来的话 catch 会把一次**已经成功**的登录
         // 报成 ok:false，而 status().loggedIn 已是 true —— 自相矛盾。
+        //
+        // C3：不再持久化 accessCode。Phase 1 没有任何代码消费它——启动时
+        // index.ts 只读 saved.origin、createApp 只读 saved.username 与
+        // saved.password。存一个用不到的访问码违反最小暴露，故删除。
+        // StoredCredentials.accessCode 字段保留仅为向后兼容旧 credentials.bin。
         if (deps.credentialStore) {
           try {
-            if (input.rememberPassword) {
-              deps.credentialStore.save({
-                origin: input.origin,
-                username: input.username,
-                password: input.password,
-                accessCode: input.accessCode,
-              })
-            } else {
-              deps.credentialStore.save({
-                origin: input.origin,
-                username: input.username,
-                accessCode: input.accessCode,
-              })
-            }
+            deps.credentialStore.save(
+              input.rememberPassword
+                ? { origin: input.origin, username: input.username, password: input.password }
+                : { origin: input.origin, username: input.username },
+            )
           } catch {
             // 只吞「记账失败」这一种：不打印（消息里可能带路径），不改登录结果。
           }
@@ -192,6 +242,7 @@ export function createApp(deps: AppDeps): AppState {
         // 只在本次仍是最新的登录时才清：被取代的那次不能把胜出者的状态抹掉。
         if (generation === loginGeneration) {
           client = null
+          pendingOrigin = null
           userName = null
           serverName = null
           if (relay) { void relay.close(); relay = null }
@@ -203,7 +254,10 @@ export function createApp(deps: AppDeps): AppState {
     logout(): void {
       // 递增代次：登出后，仍在途的那次 login 不许再把会话提交回来。
       loginGeneration++
+      const origin = client?.baseOrigin ?? null
+      if (origin) deps.onSessionToken?.(origin, null)
       client = null
+      pendingOrigin = null
       userName = null
       serverName = null
       if (relay) { void relay.close(); relay = null }
