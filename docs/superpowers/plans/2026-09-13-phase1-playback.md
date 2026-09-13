@@ -1342,8 +1342,11 @@ describe('FnMusicClient.verifyAccessCode', () => {
     cleanup = srv.close
 
     const client = new FnMusicClient({ origin: srv.baseUrl })
-    // 302 不在 2xx 内，落到「其他非 2xx」分支 → kind=server
-    await expect(client.verifyAccessCode('any')).rejects.toMatchObject({ kind: 'server' })
+    // 302 不在 2xx 内，落到「其他非 2xx」分支 → kind=server。
+    // 必须【同时】断言 status：只断言 kind 的话，302 / 404 / 500 都映射到
+    // 'server'，一旦 /login 路由写错、302 跟到 mock 的 404 兜底，
+    // 本用例会因错误的原因而通过，上面那个变异就静默存活了。
+    await expect(client.verifyAccessCode('any')).rejects.toMatchObject({ kind: 'server', status: 302 })
   })
 })
 ```
@@ -1438,7 +1441,7 @@ export class FnMusicClient {
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `pnpm vitest run tests/client.accesscode.test.ts`
-Expected: PASS，5 个用例全绿
+Expected: PASS，14 个用例全绿（既有 24 个用例不受影响）
 
 - [ ] **Step 6: 提交**
 
@@ -1468,6 +1471,10 @@ git commit -m "feat(api): FnMusicClient 访问码校验"
 >   流代理测试大概需要补 `closeAllConnections()`。
 > - 路由用 `routes.find` 返回**第一个**匹配项，键是精确的 `method + pathname`。
 >   同一个路径需要两种行为时，必须在**单个 handler 内部**分支，不能注册两条。
+> - **302 映射的耦合**：`verifyAccessCode` 把 302 归为 `kind: 'server'`（Task 4 的用例
+>   断言了 `status: 302`）。如果本任务的 `login()` 在凭证错误时也会遇到 302 跳登录页，
+>   它需要的 kind 大概率是 `access-code` 或 `unauthorized`，而不是 `server`。
+>   届时**必须同步改 Task 4 那条用例**，否则会以一条莫名其妙的失败暴露出来。
 
 `tests/client.test.ts`：
 
