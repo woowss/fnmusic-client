@@ -1,3 +1,20 @@
+import { useEffect } from 'react'
+import { useAuthStore } from './stores/authStore'
+import { LoginView } from './views/LoginView'
+
 export default function App() {
-  return <div style={{ padding: 24, color: '#eee' }}>fnMusic 启动成功</div>
+  const status = useAuthStore((s) => s.status)
+  const refresh = useAuthStore((s) => s.refresh)
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  if (!status.loggedIn) return <LoginView />
+
+  return (
+    <div style={{ padding: 24 }}>
+      已登录：{status.userName} @ {status.serverName}
+    </div>
+  )
 }
