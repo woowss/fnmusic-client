@@ -2303,7 +2303,7 @@ git commit -m "feat: 本地音频流代理，支持 Range 透传"
 **Files:**
 - Create: `src/main/credentials.ts`
 - Create: `src/main/net.ts`
-- Test: `tests/credentials.test.ts`
+- Test: `tests/credentials.test.ts`、`tests/net.test.ts`
 
 **Interfaces:**
 - Consumes: `StoredCredentials` 类型（本任务定义）
@@ -2365,11 +2365,15 @@ describe('credential store', () => {
     expect(store.load()).toBeNull()
   })
 
-  it('加密不可用时 save() 抛错，不降级为明文', () => {
+  it('加密不可用时 save() 抛错，且【什么都没落盘】', () => {
     const deps = memDeps()
     deps.isEncryptionAvailable = () => false
     const store = createCredentialStore(deps)
     expect(() => store.save({ origin: 'o', username: 'u', password: 'p' })).toThrowError(/加密/)
+    // 只断言「抛了」是不够的：先写明文再抛的实现同样满足，
+    // 那样明文已经躺在磁盘上了。必须同时断言没有产生任何写入——
+    // 这才是「不降级为明文」的真正含义。
+    expect(deps.files.size).toBe(0)
   })
 
   it('损坏的文件不会导致抛错，只返回 null', () => {
@@ -2424,7 +2428,13 @@ export interface CredentialStore {
 function isStoredCredentials(v: unknown): v is StoredCredentials {
   if (!v || typeof v !== 'object') return false
   const o = v as Record<string, unknown>
-  return typeof o.origin === 'string' && typeof o.username === 'string'
+  if (typeof o.origin !== 'string' || typeof o.username !== 'string') return false
+  // 可选字段【存在时】必须是字符串。
+  // 否则 password 为数字/对象的 blob 会通过守卫，被当成 StoredCredentials 返回，
+  // 而它的声明类型是 string —— 守卫存在就是为了防这个，不能在类型边界上撒谎。
+  if (o.password !== undefined && typeof o.password !== 'string') return false
+  if (o.accessCode !== undefined && typeof o.accessCode !== 'string') return false
+  return true
 }
 
 /**
@@ -2436,9 +2446,13 @@ function isStoredCredentials(v: unknown): v is StoredCredentials {
 export function createCredentialStore(deps: CredentialStoreDeps): CredentialStore {
   return {
     load(): StoredCredentials | null {
-      const buf = deps.read(deps.filePath)
-      if (!buf) return null
       try {
+        // deps.read 必须【在 try 内】。生产实现用 readFileSync：
+        // 文件被占用（EACCES）、被替换成目录（EISDIR，existsSync 仍为 true）
+        // 等都会抛。本方法的契约是「坏文件不能让主进程崩」，
+        // 那个 try 必须覆盖读取本身，而不只是解析。
+        const buf = deps.read(deps.filePath)
+        if (!buf) return null
         const parsed: unknown = JSON.parse(deps.decrypt(buf))
         return isStoredCredentials(parsed) ? parsed : null
       } catch {
@@ -2481,13 +2495,27 @@ export function createElectronCredentialStore(): CredentialStore {
   const filePath = join(app.getPath('userData'), 'credentials.bin')
   return createCredentialStore({
     filePath,
-    read: (p) => (existsSync(p) ? readFileSync(p) : null),
+    read: (p) => {
+      try {
+        return existsSync(p) ? readFileSync(p) : null
+      } catch {
+        // 文件被占用 / 被替换成目录 / 权限不足：当作「没有凭据」，
+        // 绝不能让读取异常掀翻主进程。
+        return null
+      }
+    },
     write: (p, b) => {
       mkdirSync(dirname(p), { recursive: true })
-      writeFileSync(p, b)
+      // 0o600：凭据密文不该是 world-readable
+      writeFileSync(p, b, { mode: 0o600 })
     },
     remove: (p) => {
-      if (existsSync(p)) rmSync(p)
+      try {
+        if (existsSync(p)) rmSync(p)
+      } catch {
+        // 删不掉不是致命问题：下次 load 可能仍读到旧凭据，
+        // 但那比让退出流程崩掉好；且凭据本身是加密的。
+      }
     },
     encrypt: (s) => safeStorage.encryptString(s),
     decrypt: (b) => safeStorage.decryptString(b),
@@ -2506,19 +2534,35 @@ import { app } from 'electron'
 export interface CertificatePolicyOptions {
   /** 获取用户配置的 NAS 主机名；返回 null 表示尚未配置 */
   getAllowedHost(): string | null
-  /** 记录被拒绝的证书，供 UI 提示 */
+  /** 记录被拒绝的证书，供 UI 提示。调用方代码，可能抛出。 */
   onRejected?(host: string, error: string): void
 }
+
+/** 判断 host 是否就是被允许的那一个（精确匹配，不做后缀/前缀放宽） */
+export function isAllowedHost(host: string | null, allowed: string | null): boolean {
+  if (host === null || allowed === null) return false
+  // 必须归一化后再比。URL().hostname 是【小写】的（WHATWG 主机名规范化），
+  // 而用户配置里完全可能写成 NAS.local —— 不归一化会把用户自己的证书拒掉，
+  // 表现为「连不上」且没有任何安全提示，极难排查。
+  return host.trim().toLowerCase() === allowed.trim().toLowerCase()
+}
+
+let installed = false
 
 /**
  * 自签证书处理。
  *
  * 只对用户显式配置的那一个主机放行，其余一律按 Electron 默认策略处理。
  * 绝不能全局 app.commandLine.appendSwitch('ignore-certificate-errors')。
+ *
+ * 幂等：重复调用只安装一次监听器。否则同一个决定会回调多次，
+ * 而 certificate-error 的回调被重复触发属未定义行为。
  */
 export function installCertificatePolicy(opts: CertificatePolicyOptions): void {
+  if (installed) return
+  installed = true
+
   app.on('certificate-error', (event, _webContents, url, error, _cert, callback) => {
-    const allowed = opts.getAllowedHost()
     let host: string | null = null
     try {
       host = new URL(url).hostname
@@ -2526,14 +2570,20 @@ export function installCertificatePolicy(opts: CertificatePolicyOptions): void {
       host = null
     }
 
-    if (allowed !== null && host === allowed) {
+    if (isAllowedHost(host, opts.getAllowedHost())) {
       event.preventDefault()
       callback(true)
       return
     }
 
-    opts.onRejected?.(host ?? url, error)
+    // 先交付决定，再通知 UI。onRejected 是调用方提供的代码，
+    // 它若抛出，后面的 callback 就不会执行，请求会一直挂着而不是被拒绝。
     callback(false)
+    try {
+      opts.onRejected?.(host ?? url, error)
+    } catch {
+      // UI 通知失败不应影响证书决策
+    }
   })
 }
 ```
@@ -2541,9 +2591,157 @@ export function installCertificatePolicy(opts: CertificatePolicyOptions): void {
 - [ ] **Step 6: 运行测试确认通过**
 
 Run: `pnpm vitest run tests/credentials.test.ts`
-Expected: PASS，7 个用例全绿
+Expected: PASS，17 个用例全绿（credentials 7 + net 10）
 
-- [ ] **Step 7: 类型检查与提交**
+- [ ] **Step 7: 写 net.ts 的测试**
+
+`credentials.electron.ts` 与 `net.ts` 都 import `electron`，但**可以用 `vi.mock` 测**——
+`electron` 是真实的 devDependency，`vitest.config.ts` 无需改 `environment`。
+证书白名单是本任务的安全核心，必须有回归网。
+
+`tests/net.test.ts`：
+
+```ts
+import { describe, it, expect, beforeEach, vi } from 'vitest'
+
+// 必须在导入被测模块之前 mock。
+// net.ts 的 installCertificatePolicy 有模块级 installed 标志（幂等保护），
+// 因此每个用例都要 vi.resetModules() 后重新动态导入，否则只有第一个用例能装上监听器。
+type CertListener = (
+  event: { preventDefault(): void },
+  wc: unknown,
+  url: string,
+  error: string,
+  cert: unknown,
+  cb: (ok: boolean) => void,
+) => void
+
+let listeners: CertListener[] = []
+
+vi.mock('electron', () => ({
+  app: {
+    on: (channel: string, fn: CertListener) => {
+      if (channel === 'certificate-error') listeners.push(fn)
+    },
+  },
+}))
+
+async function loadNet() {
+  vi.resetModules()
+  listeners = []
+  return await import('../src/main/net')
+}
+
+/** 触发一次证书错误，返回决策结果 */
+function fire(url: string) {
+  let allowed: boolean | null = null
+  let prevented = false
+  const rejected: string[] = []
+  return { get allowed() { return allowed }, get prevented() { return prevented }, rejected,
+    run(allowedHost: string | null) {
+      listeners[listeners.length - 1]!(
+        { preventDefault: () => { prevented = true } }, {}, url,
+        'ERR_CERT_AUTHORITY_INVALID', {},
+        (ok) => { allowed = ok },
+      )
+    },
+  }
+}
+
+describe('installCertificatePolicy', () => {
+  beforeEach(() => { listeners = [] })
+
+  it('配置的主机放行，且调用 preventDefault', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
+    const f = fire('https://nas.local:11026/music/')
+    f.run('nas.local')
+    expect(f.allowed).toBe(true)
+    expect(f.prevented).toBe(true)
+  })
+
+  it('大写的配置主机同样放行（URL().hostname 是小写的）', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => 'NAS.local' })
+    const f = fire('https://nas.local:11026/')
+    f.run('NAS.local')
+    expect(f.allowed).toBe(true)
+  })
+
+  it('后缀伪装的主机被拒', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
+    const f = fire('https://nas.local.attacker.net/')
+    f.run('nas.local')
+    expect(f.allowed).toBe(false)
+    expect(f.prevented).toBe(false)
+  })
+
+  it('前缀伪装的主机被拒', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
+    const f = fire('https://evil-nas.local/')
+    f.run('nas.local')
+    expect(f.allowed).toBe(false)
+  })
+
+  it('未配置主机时一律拒绝', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => null })
+    const f = fire('https://nas.local/')
+    f.run(null)
+    expect(f.allowed).toBe(false)
+  })
+
+  it('端口不同不影响判断（比较的是 hostname）', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
+    const f = fire('https://nas.local:9999/')
+    f.run('nas.local')
+    expect(f.allowed).toBe(true)
+  })
+
+  it('URL 非法时拒绝而不是抛出', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
+    const f = fire('not a url')
+    expect(() => f.run('nas.local')).not.toThrow()
+    expect(f.allowed).toBe(false)
+  })
+
+  it('被拒时通知 onRejected', async () => {
+    const net = await loadNet()
+    const rejected: string[] = []
+    net.installCertificatePolicy({
+      getAllowedHost: () => 'nas.local',
+      onRejected: (h) => { rejected.push(h) },
+    })
+    const f = fire('https://evil.local/')
+    f.run('nas.local')
+    expect(rejected).toEqual(['evil.local'])
+  })
+
+  it('onRejected 抛出时仍然交付拒绝决定', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({
+      getAllowedHost: () => 'nas.local',
+      onRejected: () => { throw new Error('UI 炸了') },
+    })
+    const f = fire('https://evil.local/')
+    expect(() => f.run('nas.local')).not.toThrow()
+    expect(f.allowed).toBe(false)
+  })
+
+  it('重复调用只安装一次监听器', async () => {
+    const net = await loadNet()
+    net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
+    net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
+    expect(listeners).toHaveLength(1)
+  })
+})
+```
+
+- [ ] **Step 8: 类型检查与提交**
 
 Run: `pnpm typecheck`
 Expected: 无错误
