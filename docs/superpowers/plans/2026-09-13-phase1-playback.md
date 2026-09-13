@@ -5775,3 +5775,97 @@ git commit -m "feat: 全局媒体键与系统托盘"
 - 均衡器、无缝播放、音量归一化（Phase 4）
 - 搜索（Phase 2 与歌词一起做，注意参数名是 `q`）
 - 播放历史上报（`POST /event/report`）——Phase 2 再做，避免污染用户历史
+
+---
+
+# Phase 2 前置：界面易用性与汉化
+
+用户实机验收通过后的第一轮改进。三条明确需求 + 一条口味选择：
+
+1. **汉化** —— 渲染进程文案已是中文，缺的是**应用菜单**（`File Edit View Window Help`）
+   与 `net:ERR_*` 这类原始错误提示
+2. **收藏单独一栏** —— 接口 `GET /favorite-track/list` 已存在（用户库中 393 首），但无 UI 入口
+3. **去掉「加载更多」按钮，改自动加载** —— 滚到底自动取下一页
+4. **侧边栏再加**：播放历史（`/play-history/list`，用户库中 1016 条）、搜索框（`/search/track`，参数是 `q`）
+5. **视觉方向**：**宽松大封面**（行高更大、封面更大，Apple Music / 网易云 那种观感）
+
+## 现状与关键约束
+
+- `libraryStore` 里 `tracks` / `albums` / `artists` **各有一套** `(items, loading, error)`，
+  `tracks` 还额外有 `total` / `lastPage` / `pendingRestart` / 模块级代次。
+  再加三个列表就是第四五六份重复——**先抽一层**。
+- 上一轮的教训必须继承：
+  - 页码只能由请求层记（`lastPage`），不能从 `items.length` 推算（少返页会重算并重复追加）
+  - `reset()` 必须递增代次作废在途请求（陈旧响应会跨服务器污染）
+  - 每个资源**各自一个**错误槽位，「谁失败谁置位、谁重试谁清空」
+  - 在途守卫 + 被丢弃的「重新开始」要补发
+- **230 个单测必须继续通过**，其中 18 个是 `libraryStore` 的行为测试，它们钉住了上面这些语义。
+
+## Task A — 数据层：分页列表抽象
+
+**Files:**
+- Create: `src/renderer/src/stores/pagedList.ts`
+- Modify: `src/renderer/src/stores/libraryStore.ts`（`tracks` 迁到工厂；`albums`/`artists` 保持原样）
+- Modify: `src/preload/index.ts` + `src/main/app.ts` + `src/main/ipc.ts` + `src/shared/ipc.ts`（新增 favorites/history/search 通道）
+- Test: `tests/pagedList.test.ts`（新）、`libraryStore.test.ts`（保持通过）
+
+**工厂签名：**
+
+```ts
+export interface PagedListState<T> {
+  items: T[]
+  total: number
+  loading: boolean
+  error: string | null
+  lastPage: number
+  load(page?: number): Promise<void>
+  reset(): void
+}
+
+export function createPagedList<T>(opts: {
+  fetch: (page: number, size: number) => Promise<Result<Paged<T>>>
+  pageSize: number
+}): { useStore: UseBoundStore<StoreApi<PagedListState<T>>>; resetAll(): void }
+```
+
+**要点：** 工厂内部维持模块级代次与 `pendingRestart`（语义照搬现有 `loadTracks`）；
+新建的每个列表都注册进一张表，`resetAllPagedLists()` 一次作废全部——
+`authStore.logout()` 改调它，替代现在手工逐个 reset。
+
+**已有语义一条都不能丢**：在途守卫、代次比对（成功与 catch 两条路径都要）、
+`lastPage` 只由成功响应推进、错误槽位独立、`reset()` 递增代次并清 `pendingRestart`。
+
+## Task B — 无限滚动、侧边栏、搜索
+
+**Files:**
+- Create: `src/renderer/src/components/TrackList.tsx`（tracks/favorites/history/search 共用）
+- Create: `src/renderer/src/components/SearchBox.tsx`
+- Create: `src/renderer/src/views/FavoritesView.tsx`、`HistoryView.tsx`
+- Modify: `Sidebar.tsx`、`ContentArea.tsx`、`navStore.ts`、`TracksView.tsx`（改为薄封装）
+- Modify: `styles.css`
+
+**无限滚动**：列表底部放一个哨兵 `div`，`IntersectionObserver` 进入视口即调
+`load(lastPage + 1)`；加载中在底部显示指示；到底后哨兵不再触发。
+删除「加载更多」按钮。**失败仍保留行内提示条 + 重试**（不要因为改了加载方式就丢掉错误处理）。
+
+**搜索**：侧边栏顶部输入框，回车或停止输入后查询 `/search/track?q=`，结果进内容区。
+注意参数名是 **`q`** 而不是 `keyword`（写错返回 `code 100002`）。
+
+## Task C — 汉化与视觉（宽松大封面）
+
+**Files:**
+- Create: `src/main/menu.ts`（中文应用菜单）
+- Modify: `src/main/index.ts`（安装菜单）
+- Modify: `src/main/api/envelope.ts` 或新增 `src/main/errors.ts`（`net:ERR_*` → 中文提示）
+- Modify: `styles.css`（宽松布局）
+
+**汉化**：`Menu.setApplicationMenu` 装中文菜单（文件/编辑/视图/窗口/帮助），
+快捷键保留；复制反馈用中文（`role: 'copy'` 由 Electron 处理，标签自己写）。
+错误映射：`net::ERR_CERT_AUTHORITY_INVALID` → 「服务器证书不被信任」、
+`ERR_CONNECTION_REFUSED` → 「连不上服务器，请检查地址与网络」、
+`ERR_UNKNOWN_URL_SCHEME` → 「服务器地址格式不对，需要以 http:// 或 https:// 开头」等。
+**不要**把原始英文码丢掉——附在中文后面，便于排查。
+
+**视觉（宽松大封面）**：行高加大、封面从 36px 提到 48–56px、行间距与内边距放宽、
+侧边栏加图标与分组、当前播放行高亮、表头吸顶、滚动条样式、空状态与加载态更好看。
+**只改表现层**，不动数据与交互语义。
