@@ -1,5 +1,12 @@
 import { app, BrowserWindow, shell } from 'electron'
 import { join } from 'node:path'
+import { createApp } from './app'
+import { createElectronCredentialStore } from './credentials.electron'
+import { registerIpc } from './ipc'
+import { installCertificatePolicy } from './net'
+
+let mainWindow: BrowserWindow | null = null
+let appState: ReturnType<typeof createApp> | null = null
 
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -39,13 +46,49 @@ function createWindow(): BrowserWindow {
   return win
 }
 
-app.whenReady().then(() => {
-  createWindow()
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+app.whenReady().then(async () => {
+  // createElectronCredentialStore 内部要 app.getPath('userData')，
+  // 在 whenReady 之前调用会直接抛——必须在这之后构造。
+  const credentialStore = createElectronCredentialStore()
+  const saved = credentialStore.load()
+
+  appState = createApp({ credentialStore })
+
+  // 幂等：重复调用只会更新选项、不会再装监听器。
+  // 装一次就够，绝不能塞进登录流程里每次登录都调一遍。
+  installCertificatePolicy({
+    getAllowedHost: () => {
+      // 这个值来自用户可编辑的配置（登录表单里手填的源 / 上次落盘的 origin），
+      // 一律当不可信输入：先确认是字符串，再交给 URL 解析器取 hostname 做归一化。
+      // 解析不出来就按「未配置」处理（fail closed）——绝不能返回原始串，
+      // 那会让 'https://nas.local:11026' 这种形态永远匹配不上。
+      const raw: unknown = appState?.currentOrigin() ?? saved?.origin ?? null
+      if (typeof raw !== 'string') return null
+      try {
+        return new URL(raw).hostname
+      } catch {
+        return null
+      }
+    },
   })
+
+  registerIpc(appState)
+  mainWindow = createWindow()
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow()
+  })
+}).catch((err: unknown) => {
+  // 没有这个 catch，启动期的任何异常都会变成一条无人观察的 rejection：
+  // 窗口永远不出现，用户看不到任何提示，只能看到进程活着。
+  console.error('主进程启动失败：', err instanceof Error ? err.message : err)
+  app.quit()
 })
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
+})
+
+app.on('before-quit', () => {
+  void appState?.close()
 })
