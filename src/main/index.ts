@@ -67,21 +67,24 @@ app.whenReady().then(async () => {
   // JSON body 里取的（不是 Set-Cookie），Chromium 不会自动存。这里把它写进默认会话
   // 的 cookie 存储，后续请求（含 relay 上游）才会自动带上。不设 expirationDate →
   // 会话 cookie，只在内存、退出即清、绝不落盘。登出时移除。
-  const onSessionToken = (origin: string, token: string | null): void => {
+  const onSessionToken = (origin: string, token: string | null): Promise<void> => {
     const url = origin
     const jar = session.defaultSession.cookies
     if (token === null) {
-      void jar.remove(url, 'music-token').catch(() => { /* 无 cookie 可删也非致命 */ })
-      return
+      // 无 cookie 可删也非致命：删除失败同样不改变「会话已结束」这个事实。
+      return jar.remove(url, 'music-token').catch(() => {})
     }
-    void jar.set({
+    // 写入失败不影响本次会话的其余部分；返回 Promise 让 app.ts 能 await 到
+    // token 真正落进 Chromium 的 cookie 存储为止（C6：否则渲染进程第一次
+    // listTracks 可能早于 cookie 就位，被强制鉴权的 NAS 401 掉）。
+    return jar.set({
       url,
       name: 'music-token',
       value: token,
       httpOnly: true,
       secure: url.startsWith('https://'),
       path: '/',
-    }).catch(() => { /* cookie 写入失败不影响本次会话的其余部分 */ })
+    }).catch(() => {})
   }
 
   appState = createApp({ credentialStore, fetchImpl, onSessionToken })

@@ -39,7 +39,10 @@ function normalizeHost(raw: string): string {
   }
   // URL 解析器【不会】去掉 FQDN 根点（'nas.local.' 原样保留），
   // 而 nas.local. 与 nas.local 是同一个 DNS 名字，必须视为相等。
-  return host.toLowerCase().replace(/\.$/, '')
+  // C9：URL().hostname 会给 IPv6 字面量套上方括号（'[::1]'），而 Chromium 的
+  // request.hostname 是去括号的 '::1'。两者指同一主机，必须归一成同一形态，
+  // 否则 IPv6 自签 NAS 会被白名单误拒。去掉两端的方括号即可。
+  return host.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '')
 }
 
 /** 判断 host 是否就是被允许的那一个（归一化后精确相等，不做后缀/前缀放宽） */
@@ -77,6 +80,11 @@ let currentOpts: CertificatePolicyOptions | null = null
  *
  * 只对用户显式配置的那一个主机放行（callback(0)），其余拒绝（callback(-2)）。
  * 绝不全局 app.commandLine.appendSwitch('ignore-certificate-errors')。
+ *
+ * C10：setCertificateVerifyProc 的决定会被网络服务按 host 缓存（同一 host 的后续
+ * 请求可能不再回调本 proc）。对本应用是无害的——白名单只放行一个固定主机、且按
+ * 精确相等判定，缓存命中只会复用同一个「放行/拒绝」结论；仅在此记录，防止后人
+ * 误以为「改了白名单却没立刻生效」是本模块的 bug。
  *
  * 幂等：重复调用只安装一次（重复安装会让同一个决定回调多次）；
  * 但**选项会更新**——调用方带着新的 getAllowedHost 再来一次是合理需求，

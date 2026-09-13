@@ -197,9 +197,11 @@ describe('FnMusicClient.verifyAccessCode', () => {
     await expect(client.verifyAccessCode(CODE)).rejects.toMatchObject({ kind: 'network' })
   })
 
-  it('吸收成功响应的 Set-Cookie，后续请求携带 os-access-code', async () => {
-    // 隔离 jar 接线：飞牛靠 os-access-code cookie 放行后续 /music 请求（Task 5 依赖）。
-    // 删掉 setFromResponse 调用或 Cookie 头拼装，第二个请求就不会带上 cookie。
+  it('吸收成功响应的 Set-Cookie 到 jar（cookie 的发送交给注入的 fetch 层）', async () => {
+    // C7：client 不再手动拼 Cookie 头——生产走 net.fetch（Chromium 栈）会丢弃手动
+    // 头、改由 Chromium 自己的 cookie 存储（按 host 隔离）自动携带。因此这里能验证的
+    // 只剩 jar 的「吸收 Set-Cookie」能力：它让 cookieHeader()（hasToken / 测试内省）
+    // 保持可见。删掉 setFromResponse 调用，jar 里就不会出现 os-access-code。
     const seen: Captured[] = []
     const srv = await start([
       {
@@ -219,9 +221,11 @@ describe('FnMusicClient.verifyAccessCode', () => {
     await client.verifyAccessCode(CODE)
     await client.verifyAccessCode(CODE)
 
-    // 第一次还没有 cookie 可发：不能凭空造一个 Cookie 头
+    // 两次请求都不再手动拼 Cookie 头（第一次本来就没有，第二次也因 C7 而不再拼）
     expect(seen[0]?.cookie).toBeUndefined()
-    expect(seen[1]?.cookie).toBe('os-access-code=abc123')
+    expect(seen[1]?.cookie).toBeUndefined()
+    // 但 jar 确实吸收了 Set-Cookie，供内省使用
+    expect(client.cookieHeader()).toBe('os-access-code=abc123')
   })
 
   it('origin 结尾的斜杠被归一化，不会拼出 //access_code_verify', async () => {

@@ -154,6 +154,17 @@ const SYSTEM = process.env.SYSTEM === '1'
  */
 const SELF_SIGNED = process.env.SELF_SIGNED === '1'
 
+/**
+ * 设 REDIRECT=1 时跑 C5 的回归网：mock NAS 的 /track/stream 回 302，跳到第二台
+ * mock（模拟第三方 CDN）。用真 net.fetch 证明 redirect:'follow' 能跟跳（不是 502），
+ * 且第二台主机收不到 music-token（Chromium 按 host 隔离的 cookie 作用域）。
+ *
+ * 第二台 mock 必须用【不同的 host】（127.0.0.2 而非 127.0.0.1），不能只换端口：
+ * Chromium 的 cookie 按 host 隔离、不看端口，两个 127.0.0.1 不同端口之间仍会共享
+ * cookie——那样测不到「跨源剥离」这个安全属性，还会误报「前提错误」。
+ */
+const REDIRECT = process.env.REDIRECT === '1'
+
 /** 白名单之外的主机：与 127.0.0.1 都是回环地址，但 hostname 不同，证书白名单必须拒它 */
 const OUTSIDE_HOST = '127.0.0.2'
 
@@ -329,6 +340,9 @@ const seen = {
    */
   streamRequests: [],
   streamServed: [],
+  /** C5/REDIRECT：第二台 mock（CDN）收到的请求与 Cookie（证明跨 host 不携带凭据） */
+  cdnRequests: 0,
+  cdnCookie: null,
 }
 
 /** 造一首假曲目。字段形状对齐 @shared/types 的 Track。 */
@@ -417,7 +431,7 @@ function selfSignedTls() {
   return { key: readFileSync(keyPath), cert: readFileSync(certPath) }
 }
 
-async function startMockNas() {
+async function startMockNas(cdnOrigin = null) {
   const handler = (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const cookie = req.headers.cookie ?? null
@@ -546,6 +560,14 @@ async function startMockNas() {
         cookie: typeof req.headers.cookie === 'string' ? req.headers.cookie : null,
       })
 
+      if (REDIRECT && cdnOrigin) {
+        // C5：网盘来源的曲目 302 跳 CDN。第二台 mock 在【不同的 host】上，
+        // 用来验证 Chromium 的 host 级 cookie 作用域不会把 music-token 带过去。
+        res.writeHead(302, { location: `${cdnOrigin}/cdn/audio.flac` })
+        res.end()
+        return
+      }
+
       if (streamKind(guid) === 'garbage') {
         // 解不出来的字节：<audio> 只会给一个 error 事件，不会静默无声。
         const body = Buffer.alloc(2048)
@@ -639,6 +661,34 @@ async function startMockNas() {
     await new Promise((r) => server.close(() => r()))
   }
   throw new Error('连续 10 次都分到 fetch 禁用端口')
+}
+
+/**
+ * REDIRECT 模式里的第二台 mock（第三方 CDN）。绑 0.0.0.0，用 127.0.0.2 访问——
+ * 与主 mock 的 127.0.0.1 是【不同的 host】，Chromium 的 host 级 cookie 作用域
+ * 不会把 music-token 带过去，这才测得出「跨源剥离」这个安全属性。
+ */
+async function startMockCdn() {
+  const server = createServer((req, res) => {
+    seen.cdnRequests += 1
+    seen.cdnCookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : null
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    if (url.pathname === '/cdn/audio.flac') {
+      const body = Buffer.from('CDN-AUDIO')
+      res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': String(body.length) })
+      res.end(body)
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('not found')
+  })
+  for (let i = 0; i < 10; i++) {
+    await new Promise((r) => server.listen(0, '0.0.0.0', r))
+    const port = server.address().port
+    if (!blockedPorts.has(port)) return { server, port }
+    await new Promise((r) => server.close(() => r()))
+  }
+  throw new Error('CDN 连续 10 次都分到 fetch 禁用端口')
 }
 
 // ---------- CDP ----------
@@ -957,7 +1007,12 @@ function readProbeDump() {
 
 // ---------- 主流程 ----------
 
-const { server, port } = await startMockNas()
+// REDIRECT 模式：先起第二台 mock（CDN，不同 host），主 mock 的流路由 302 到它。
+const cdn = REDIRECT ? await startMockCdn() : null
+const cdnOrigin = cdn ? `http://127.0.0.2:${cdn.port}` : null
+if (cdnOrigin) console.log(`mock CDN: ${cdnOrigin}（不同 host，验证跨源剥离）`)
+
+const { server, port } = await startMockNas(cdnOrigin)
 /** mock 服务端自己的 origin。封面断言必须拿它做反例：mock 也在 127.0.0.1 上。 */
 const mockOrigin = `${SELF_SIGNED ? 'https' : 'http'}://127.0.0.1:${port}`
 console.log(`mock NAS: ${mockOrigin}`)
@@ -1043,6 +1098,7 @@ async function finishMode(verdict) {
   try { app.kill() } catch { /* 已退出 */ }
   killKeyHolder()
   await new Promise((r) => server.close(r))
+  if (cdn) await new Promise((r) => cdn.server.close(r))
   process.exit(modeOk ? 0 : 1)
 }
 
@@ -1114,6 +1170,30 @@ try {
     assert('relay 只返回请求的 1024 字节（没有整段重下）', rangeBody.byteLength === 1024, rangeBody.byteLength)
 
     await finishMode('自签 HTTPS：白名单内主机登录成功且 API 走通、白名单外主机仍被拒、relay 仍透传 Range/206')
+  }
+
+  // ---- C5：跨源（跨 host）302 重定向，redirect:'follow' 的回归网 ----
+  if (REDIRECT) {
+    // 从渲染进程拿到 stream 地址，本脚本用普通 HTTP 直连本地 relay，
+    // 走「relay → net.fetch → 302 → 第二台 mock」整条真实链路。
+    // redirect:'manual' 时 net.fetch 会抛 "Redirect was cancelled" → relay 回 502。
+    const streamResult = await evaluate(ws, `window.fnmusic.player.streamUrl('track-guid-1')`, { awaitPromise: true })
+    const relayUrl = streamResult?.ok ? streamResult.value : null
+    assert('拿到了 stream 地址（relay 已起）', typeof relayUrl === 'string', relayUrl)
+
+    const audio = await fetch(relayUrl)
+    const audioBody = await audio.text()
+    console.log(`\n跨源 302 直连 relay 的结果: status=${audio.status} body=${JSON.stringify(audioBody)}`)
+    console.log(`mock 收到的 /track/stream 请求: ${JSON.stringify(seen.streamRequests)}`)
+    console.log(`第二台 mock 收到的请求数: ${seen.cdnRequests}，Cookie 头: ${JSON.stringify(seen.cdnCookie)}`)
+
+    assert('音频照常播放（不是 502）——redirect:follow 跟到了第二台 mock', audio.status === 200, audio.status)
+    assert('第二台 mock 收到了请求（302 被真实跟跳）', seen.cdnRequests === 1, seen.cdnRequests)
+    // 安全属性：music-token 是 host-only cookie，跨 host（127.0.0.1 → 127.0.0.2）不会带过去
+    assert('第二台 mock 没收到 music-token（host 级 cookie 作用域，凭据没泄露给第三方）',
+      typeof seen.cdnCookie !== 'string' || !seen.cdnCookie.includes('music-token'), seen.cdnCookie)
+
+    await finishMode('跨源 302：redirect:follow 跟跳、音频照常播放、第二台主机收不到 music-token')
   }
 
   // ---- Task 11：侧边栏、内容区路由、专辑/艺术家视图、登出 ----
@@ -3156,4 +3236,5 @@ try {
   try { app.kill() } catch { /* 已退出 */ }
   killKeyHolder()
   await new Promise((r) => server.close(r))
+  if (cdn) await new Promise((r) => cdn.server.close(r))
 }

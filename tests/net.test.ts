@@ -241,6 +241,11 @@ describe('isAllowedHost（直接表测试）', () => {
     ['FQDN 根点被忽略', 'nas.local.', 'nas.local', true],
     ['配置里的协议与端口被忽略', 'https://nas.local:11026', 'nas.local', true],
     ['两侧都带协议与端口也视为等价', 'https://nas.local:11026', 'nas.local:11026', true],
+    // C9：URL().hostname 给 IPv6 字面量套方括号（'[::1]'），而 Chromium 的 request.hostname
+    // 是去括号的 '::1'。两者指同一主机，必须视为相等，否则 IPv6 自签 NAS 会被误拒。
+    ['IPv6：Chromium 去括号的请求主机 vs 配置里带括号的 URL 视为同一主机', '::1', '[::1]', true],
+    ['IPv6：配置也是去括号时同样匹配', '::1', '::1', true],
+    ['IPv6：不同地址被拒', '::2', '::1', false],
     ["归一化成空串：'.' vs '   ' 不得相等", '.', '   ', false],
     ["归一化成空串：'' vs '' 不得相等", '', '', false],
     ['未配置主机（null）不放行', 'nas.local', null, false],

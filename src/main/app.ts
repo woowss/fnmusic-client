@@ -18,12 +18,14 @@ export interface AppDeps {
   fetchImpl?: typeof fetch
   /**
    * 会话 token 变更回调：登录成功拿到 userToken 时回调 (origin, token)，
-   * 登出时回调 (origin, null)。生产由 index.ts 实现——net.fetch 走 Chromium 栈，
-   * 禁止手动 `Cookie` 头，而 music-token 是从登录响应的 JSON body 里取的（不是
-   * Set-Cookie），Chromium 不会自动存，必须显式写进会话的 cookie 存储。
+   * 登出 / 登录失败时回调 (origin, null)。生产由 index.ts 实现——net.fetch 走
+   * Chromium 栈，禁止手动 `Cookie` 头，而 music-token 是从登录响应的 JSON body 里
+   * 取的（不是 Set-Cookie），Chromium 不会自动存，必须显式写进会话的 cookie 存储。
+   * 返回 Promise 供 login() await（C6）：token 必须在状态提交、渲染进程开始拉取
+   * 之前就位，否则一个强制鉴权的 NAS 会对第一次 listTracks 回 401。
    * 测试不传。凭据仍只留在主进程内存。
    */
-  onSessionToken?(origin: string, token: string | null): void
+  onSessionToken?(origin: string, token: string | null): void | Promise<void>
 }
 
 export interface AppState {
@@ -141,50 +143,22 @@ export function createApp(deps: AppDeps): AppState {
           upstream: async (guid, headers, signal) => {
             const origin = next.baseOrigin
             const url = `${origin}${API_PREFIX}${EP.stream}?guid=${encodeURIComponent(guid)}`
-            const first = await fetchImpl(url, {
-              headers: { ...headers, Cookie: next.cookieHeader() },
-              redirect: 'manual',
-              signal,
-            })
-            // 网盘来源的曲目会 302 跳 CDN。
-            // 同源跳转保留凭据；跨源必须剥离，否则 music-token 会泄露给第三方 CDN。
-            if (first.status >= 300 && first.status < 400) {
-              const loc = first.headers.get('location')
-              if (!loc) return first
-              const target = new URL(loc, url)
-              const sameOrigin = target.origin === new URL(origin).origin
-              return fetchImpl(target.toString(), {
-                headers: sameOrigin ? { ...headers, Cookie: next.cookieHeader() } : { ...headers },
-                redirect: 'follow',
-                signal,
-              })
-            }
-            return first
+            // C5：net.fetch 下 redirect:'manual' 会直接 reject（"Redirect was cancelled"），
+            // 拿不到 3xx 响应——旧的手动同源/跨源剥离分支因此不可达，302 一律变 502。
+            // 改 redirect:'follow' 由 Chromium 栈自己跟跳（网盘曲目 302 → CDN）。
+            // 凭据安全不再靠这里剥 Cookie 头，而靠 Chromium 按 host 隔离的 cookie
+            // 作用域：music-token / os-access-code 都是 host-only cookie，跨源跳转
+            // 天然不带（见 index.ts onSessionToken 与 net.ts 的注释）。这里不再手动拼
+            // Cookie 头（C7：net.fetch 会静默丢弃它，留着只会误导读者）。
+            return fetchImpl(url, { headers, redirect: 'follow', signal })
           },
 
           upstreamCover: async (coverId, signal) => {
             const origin = next.baseOrigin
             const url = `${origin}${API_PREFIX}${EP.staticCover}?coverId=${encodeURIComponent(coverId)}`
-            const first = await fetchImpl(url, {
-              headers: { Cookie: next.cookieHeader() },
-              redirect: 'manual',
-              signal,
-            })
-            // C2：与 stream 上游对称。换 net.fetch 后重定向语义不同，封面也必须显式
-            // redirect:'manual'；同源跳转保留凭据，跨源剥离，否则 music-token 会漏给
-            // 第三方图床。
-            if (first.status >= 300 && first.status < 400) {
-              const loc = first.headers.get('location')
-              if (!loc) return first
-              const target = new URL(loc, url)
-              const sameOrigin = target.origin === new URL(origin).origin
-              return fetchImpl(target.toString(), {
-                headers: sameOrigin ? { Cookie: next.cookieHeader() } : {},
-                redirect: 'follow',
-                signal,
-              })
-            }
-            return first
+            // 与 stream 上游对称（C5/C7）：封面也会 302 跳图床，net.fetch 下必须
+            // redirect:'follow'，跨源跳转的凭据剥离由 Chromium 的 cookie 作用域保证。
+            return fetchImpl(url, { redirect: 'follow', signal })
           },
         })
 
@@ -207,7 +181,9 @@ export function createApp(deps: AppDeps): AppState {
         // 会话 token 必须在状态提交、渲染进程开始拉取之前就位：
         // net.fetch 禁止手动 Cookie 头，music-token 必须由 Electron 边界
         // 写进 Chromium 会话的 cookie 存储，后续请求才会自动带上它。
-        deps.onSessionToken?.(input.origin, loginResult.userToken)
+        // C6：必须 await——不 await 就没有顺序保证，一个强制鉴权的 NAS 会对
+        // 第一次 listTracks 回 401。
+        await deps.onSessionToken?.(input.origin, loginResult.userToken)
 
         // 落盘只发生在【整条链路都成功之后】。失败路径写凭据会把错误口令
         // 永久留在磁盘上，下次启动还会拿它自动重试。
@@ -246,6 +222,10 @@ export function createApp(deps: AppDeps): AppState {
           userName = null
           serverName = null
           if (relay) { void relay.close(); relay = null }
+          // C8：失败路径同样要移除会话 token，让「会话结束即移除凭据」成为真不变量，
+          // 而不是只在成功路径 / 显式 logout 成立。否则重登失败后旧的 music-token
+          // 会留在 Chromium 会话 cookie 存储里（client 已空、relay 已关，成了悬空凭据）。
+          void deps.onSessionToken?.(input.origin, null)
         }
         return { ok: false, error: errorToApiError(err) }
       }

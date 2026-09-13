@@ -120,10 +120,33 @@ function record(capture: Capture, list: MockRoute[]): MockRoute[] {
   }))
 }
 
-async function makeApp(store: CredentialStore | null = null, mkRoutes: MockRoute[] = routes()) {
+/**
+ * 记录 app 上游每次 fetch 收到的 init（url / redirect / cookie），再交给真实 fetch。
+ * 用来看「上游闭包究竟传了什么」：C5 要求 redirect:'follow'（net.fetch 下 manual 会抛），
+ * C7 要求不再手动拼 Cookie 头（那是注入 fetch 层 / Chromium 的职责）。
+ */
+function spyFetch(): {
+  fetchImpl: typeof fetch
+  calls: Array<{ url: string; redirect: string | undefined; cookie: string | undefined }>
+} {
+  const calls: Array<{ url: string; redirect: string | undefined; cookie: string | undefined }> = []
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : String(input)
+    const h = new Headers(init?.headers)
+    calls.push({ url, redirect: init?.redirect, cookie: h.get('cookie') ?? undefined })
+    return fetch(input, init)
+  }
+  return { fetchImpl, calls }
+}
+
+async function makeApp(
+  store: CredentialStore | null = null,
+  mkRoutes: MockRoute[] = routes(),
+  fetchImpl?: typeof fetch,
+) {
   const capture = newCapture()
   const srv = await startMockServer(record(capture, mkRoutes))
-  const app = createApp({ credentialStore: store })
+  const app = createApp({ credentialStore: store, fetchImpl })
   cleanup = async () => { await app.close(); await srv.close() }
   return { app, origin: srv.baseUrl, capture }
 }
@@ -222,7 +245,28 @@ describe('会话 token 回调（onSessionToken，net.fetch 的 cookie 同步）'
     ])
   })
 
-  it('登录失败不回调 token', async () => {
+  it('login() 等 onSessionToken 落定之后才返回（C6）', async () => {
+    // C6：token 写入是异步的。若 login() 不 await 它，渲染进程会在 cookie 落进
+    // Chromium 存储之前就开始拉 listTracks，一个强制鉴权的 NAS 会 401 掉第一次请求。
+    let tokenWritten = false
+    const app = createApp({
+      credentialStore: null,
+      onSessionToken: async (origin, token) => {
+        if (token === null) return
+        await new Promise((r) => setTimeout(r, 50))
+        tokenWritten = true
+      },
+    })
+    const srv = await startMockServer(routes())
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    const r = await app.login({ origin: srv.baseUrl, accessCode: 'c', username: USER, password: PASS, rememberPassword: false })
+    expect(r.ok).toBe(true)
+    // login 返回时 token 已经就位；若不 await，这里会在 50ms 的写入完成之前读到 false。
+    expect(tokenWritten).toBe(true)
+  })
+
+  it('登录失败时同样以 (origin, null) 移除会话 token（C8）', async () => {
     const events: Array<{ origin: string; token: string | null }> = []
     const app = createApp({
       credentialStore: null,
@@ -235,7 +279,9 @@ describe('会话 token 回调（onSessionToken，net.fetch 的 cookie 同步）'
 
     const r = await app.login({ origin: srv.baseUrl, accessCode: 'bad', username: USER, password: PASS, rememberPassword: false })
     expect(r.ok).toBe(false)
-    expect(events).toEqual([])
+    // 失败路径也要把会话凭据清掉，否则重登失败后旧的 music-token 会悬在 Chromium
+    // 会话 cookie 存储里——「会话结束即移除凭据」必须是真不变量，不只成功路径成立。
+    expect(events).toEqual([{ origin: srv.baseUrl, token: null }])
   })
 })
 
@@ -538,16 +584,21 @@ function portIsClosed(port: number): Promise<boolean> {
 }
 
 // ——————————————————————————————————————————————————————————————
-// R1：凭据注入闭包。
+// R1（修订）：上游重定向与凭据注入。
 //
-// relay 存在的**唯一**理由就是 <audio>/<img> 带不了请求头。下面几条把
-// 「上游究竟收到了什么」钉死：删掉三处 Cookie、或把同源/跨源剥离写反，必须变红。
-// 其中「永远保留」那个方向最危险——它会把 music-token 交给任意 CDN 主机。
+// 换 net.fetch（Chromium 栈）后，凭据不再由上游闭包手动注入——manual Cookie 头会被
+// Chromium 静默丢弃，music-token 经 onSessionToken 写进会话 cookie 存储、由 Chromium
+// 按 host 隔离自动携带。本组钉死的新契约是：
+//   - 上游用 redirect:'follow'（C5：net.fetch 下 manual 会抛 "Redirect was cancelled"）；
+//   - 上游不再手动拼 Cookie 头（C7）。
+// 跨源重定向的「第二跳收不到凭据」由 Chromium 的 cookie 作用域保证，unit 层用 undici
+// 复现不了，改由 E2E 的 REDIRECT 模式用真 net.fetch 证明。
 // ——————————————————————————————————————————————————————————————
 
 describe('凭据注入闭包', () => {
-  it('stream 上游收到含 music-token 的 Cookie', async () => {
-    const { app, origin, capture } = await makeApp()
+  it('stream 上游用 redirect:follow，且不再手动注入 Cookie', async () => {
+    const spy = spyFetch()
+    const { app, origin } = await makeApp(null, routes(), spy.fetchImpl)
     await loginOnFetchableRelay(app, origin)
     const r = await app.streamUrl('t1')
     if (!r.ok) throw new Error('streamUrl failed')
@@ -555,14 +606,17 @@ describe('凭据注入闭包', () => {
     expect(audio.status).toBe(206)
     await audio.arrayBuffer()
 
-    const hit = capture.requests.find((q) => q.url.startsWith('/music/api/v1/track/stream'))
+    const hit = spy.calls.find((c) => c.url.includes('/track/stream'))
     expect(hit).toBeDefined()
-    // 比到 token 的值为止：只比 'music-token=' 的话，注入空值或别人的凭据也会绿
-    expect(hit?.cookie).toContain(`music-token=${TOKEN}`)
+    // C5：net.fetch 下 redirect:'manual' 会 reject（"Redirect was cancelled"），必须 follow
+    expect(hit?.redirect).toBe('follow')
+    // C7：不再手动拼 Cookie 头——头是注入 fetch 层（Chromium）的职责
+    expect(hit?.cookie).toBeUndefined()
   })
 
-  it('cover 上游收到含 music-token 的 Cookie', async () => {
-    const { app, origin, capture } = await makeApp()
+  it('cover 上游用 redirect:follow，且不再手动注入 Cookie', async () => {
+    const spy = spyFetch()
+    const { app, origin } = await makeApp(null, routes(), spy.fetchImpl)
     await loginOnFetchableRelay(app, origin)
     const r = await app.coverUrl('track_abc')
     if (!r.ok) throw new Error('coverUrl failed')
@@ -570,12 +624,13 @@ describe('凭据注入闭包', () => {
     expect(img.status).toBe(200)
     await img.arrayBuffer()
 
-    const hit = capture.requests.find((q) => q.url.startsWith('/music/api/v1/static/cover'))
+    const hit = spy.calls.find((c) => c.url.includes('/static/cover'))
     expect(hit).toBeDefined()
-    expect(hit?.cookie).toContain(`music-token=${TOKEN}`)
+    expect(hit?.redirect).toBe('follow')
+    expect(hit?.cookie).toBeUndefined()
   })
 
-  it('跨源 302：第二跳的 CDN 一个 cookie 都收不到', async () => {
+  it('跨源 302：redirect:follow 让网盘曲目照常播放（不再是 manual 的 502 死分支）', async () => {
     // 第二台 mock 服务端 = 第三方 CDN（端口不同即源不同）
     const cdnCapture = newCapture()
     const cdn = await startMockServer(record(cdnCapture, [
@@ -585,8 +640,7 @@ describe('凭据注入闭包', () => {
       } },
     ]))
 
-    const originCapture = newCapture()
-    const srv = await startMockServer(record(originCapture, [
+    const srv = await startMockServer(record(newCapture(), [
       ...baseRoutes(),
       { method: 'GET', path: '/music/api/v1/track/stream', handler: (_r, res) => {
         // 网盘来源的曲目就是这样 302 出去的
@@ -595,7 +649,8 @@ describe('凭据注入闭包', () => {
       } },
     ]))
 
-    const app = createApp({ credentialStore: null })
+    const spy = spyFetch()
+    const app = createApp({ credentialStore: null, fetchImpl: spy.fetchImpl })
     cleanup = async () => { await app.close(); await srv.close(); await cdn.close() }
 
     await loginOnFetchableRelay(app, srv.baseUrl)
@@ -605,18 +660,21 @@ describe('凭据注入闭包', () => {
     expect(audio.status).toBe(200)
     expect(await audio.text()).toBe('CDN!')
 
-    // 锚点：第一跳**必须**带凭据。少了它，「第二跳没 cookie」就可能只是
-    // 「压根没注入」的另一种表现，本用例会因错误的原因通过。
-    const hop1 = originCapture.requests.find((q) => q.url.startsWith('/music/api/v1/track/stream'))
-    expect(hop1?.cookie).toContain(`music-token=${TOKEN}`)
+    // 第一跳确实用 follow（manual 会在这里把 302 变成 502）
+    const hop1 = spy.calls.find((c) => c.url.includes('/track/stream'))
+    expect(hop1?.redirect).toBe('follow')
 
-    // 第二跳是别人的主机：什么 cookie 都不许带（os-access-code 同理）
+    // 第二跳（CDN）确实被访问到了
     expect(cdnCapture.requests).toHaveLength(1)
     expect(cdnCapture.requests[0].url).toBe('/cdn/audio.flac')
-    expect(cdnCapture.requests[0].cookie).toBeUndefined()
+
+    // 第二跳收不到 music-token 的安全属性由 Chromium 按 host 隔离的 cookie 作用域保证，
+    // unit 层用 undici 复现不了——由 E2E 的 REDIRECT 模式用真 net.fetch 证明。
+    // 这里只钉死「app 不再手动注入 Cookie 头」这一前提。
+    expect(hop1?.cookie).toBeUndefined()
   })
 
-  it('同源 302：第二跳仍然带着 music-token', async () => {
+  it('同源 302：redirect:follow 让第二跳照常完成', async () => {
     const capture = newCapture()
     const srv = await startMockServer(record(capture, [
       ...baseRoutes(),
@@ -630,7 +688,8 @@ describe('凭据注入闭包', () => {
         res.end(Buffer.from('SAME'))
       } },
     ]))
-    const app = createApp({ credentialStore: null })
+    const spy = spyFetch()
+    const app = createApp({ credentialStore: null, fetchImpl: spy.fetchImpl })
     cleanup = async () => { await app.close(); await srv.close() }
 
     await loginOnFetchableRelay(app, srv.baseUrl)
@@ -640,10 +699,10 @@ describe('凭据注入闭包', () => {
     expect(audio.status).toBe(200)
     expect(await audio.text()).toBe('SAME')
 
+    const hop1 = spy.calls.find((c) => c.url.includes('/track/stream'))
+    expect(hop1?.redirect).toBe('follow')
     const hop2 = capture.requests.find((q) => q.url === '/cdn/audio.flac')
     expect(hop2).toBeDefined()
-    // 同源必须保留：一律剥离的话，网盘曲目的第二跳会直接 401
-    expect(hop2?.cookie).toContain(`music-token=${TOKEN}`)
   })
 })
 

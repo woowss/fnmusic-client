@@ -48,8 +48,11 @@ export class FnMusicClient {
       // base64 必须基于 UTF-8 字节：btoa 或 latin1 会把非 ASCII 访问码编坏
       headers['x-access-code'] = Buffer.from(this.accessCode, 'utf8').toString('base64')
     }
-    const cookie = this.jar.header()
-    if (cookie) headers['Cookie'] = cookie
+    // C7：不再手动拼 Cookie 头。生产走 net.fetch（Chromium 栈）会静默丢弃手动
+    // Cookie 头、改由 Chromium 自己的 cookie 存储（按 host 隔离）自动携带；
+    // 这里再拼一个只会误导读者以为它在干活。cookie 的携带交给注入的 fetchImpl
+    // 这一层（生产是 net.fetch，测试注入自己的实现）。jar 仍保留 hasToken /
+    // setFromResponse，供「是否已登录」与测试内省使用。
 
     let payload: string | undefined
     if (init.body !== undefined) {

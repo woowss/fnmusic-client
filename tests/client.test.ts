@@ -17,9 +17,8 @@ afterEach(async () => {
 
 interface Captured {
   loginBody?: { username?: string; password?: string; deviceId?: string }
-  cookieOnList?: string
+  listCalled?: boolean
   postBody?: string
-  postCookie?: string
   postContentType?: string
 }
 
@@ -47,13 +46,10 @@ function routes(cap: Captured): MockRoute[] {
     {
       method: 'GET',
       path: '/music/api/v1/track/list',
-      handler: (req, res) => {
-        const c = req.headers.cookie
-        cap.cookieOnList = Array.isArray(c) ? c[0] : c
-        if (!cap.cookieOnList || !cap.cookieOnList.includes(`music-token=${TOKEN}`)) {
-          json(res, 401, { code: 99999, msg: 'INVALID TOKEN', data: null })
-          return
-        }
+      handler: (_req, res) => {
+        // C7：client 不再手动拼 Cookie 头，token 的携带是注入 fetch 层的职责，
+        // 因此这里的 mock 也不再按 cookie 门禁（那份验证移到 app 层 onSessionToken 与 E2E）。
+        cap.listCalled = true
         json(res, 200, { code: 0, msg: '', data: { list: [], total: 0, sort: 'title,asc' } })
       },
     },
@@ -62,7 +58,6 @@ function routes(cap: Captured): MockRoute[] {
       path: '/music/api/v1/user/logout',
       handler: (req, res, body) => {
         cap.postBody = body
-        cap.postCookie = header(req, 'cookie')
         cap.postContentType = header(req, 'content-type')
         json(res, 200, { code: 0, msg: '', data: { done: true } })
       },
@@ -156,11 +151,15 @@ describe('FnMusicClient.login', () => {
 })
 
 describe('FnMusicClient 鉴权请求', () => {
-  it('登录后 get() 自动携带 Cookie music-token', async () => {
+  it('登录后 get() 正常返回数据', async () => {
+    // C7：client 不再手动拼 Cookie 头——music-token 的携带是注入 fetch 层
+    // （生产 net.fetch + Chromium cookie 存储，经 app 层 onSessionToken 写入）的职责。
+    // 这里只验证登录态（hasToken）与请求本身真的发出去了。
     const { client, cap } = await loggedInClient()
+    expect(client.hasToken).toBe(true)
     const paged = await client.get<{ list: unknown[]; total: number }>('/track/list', { page: 1, size: 3 })
     expect(paged.total).toBe(0)
-    expect(cap.cookieOnList).toContain(`music-token=${TOKEN}`)
+    expect(cap.listCalled).toBe(true)
   })
 
   it('访问码与登录态两个 cookie 都确实存进了 jar', async () => {
@@ -175,16 +174,22 @@ describe('FnMusicClient 鉴权请求', () => {
   })
 
   it('未登录时 get() 抛出 kind=unauthorized', async () => {
-    const cap: Captured = {}
-    const srv = await startMockServer(routes(cap))
+    // 服务端确实被问到了：本用例的 401 来自服务端（code 99999），
+    // 不是客户端凭「没有 token」自己造了一个 unauthorized——mock 只回 401，
+    // 客户端要拿到 unauthorized 必须真的走完一次网络往返。
+    let listCalled = false
+    const srv = await startMockServer([
+      { method: 'GET', path: '/access_code_verify', handler: (_r, res) => { res.writeHead(204); res.end() } },
+      { method: 'GET', path: '/music/api/v1/track/list', handler: (_r, res) => {
+        listCalled = true
+        json(res, 401, { code: 99999, msg: 'INVALID TOKEN', data: null })
+      } },
+    ])
     cleanup = srv.close
     const client = new FnMusicClient({ origin: srv.baseUrl })
     await client.verifyAccessCode('code')
     await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'unauthorized' })
-    // 服务端确实被问到了：本用例的 401 来自服务端（code 99999），
-    // 不是客户端凭「没有 token」自己造了一个 unauthorized。
-    expect(cap.cookieOnList).toBeDefined()
-    expect(cap.cookieOnList).not.toContain('music-token')
+    expect(listCalled).toBe(true)
   })
 
   it('clearToken 后 hasToken 为 false，且访问码 cookie 仍保留', async () => {
@@ -221,13 +226,12 @@ describe('FnMusicClient 鉴权请求', () => {
     expect(seenUrl).toBe('/music/api/v1/search/track?q=love&page=1&size=3')
   })
 
-  it('post() 发送 JSON body 并携带登录 cookie', async () => {
+  it('post() 发送 JSON body 且 content-type 正确', async () => {
     const { client, cap } = await loggedInClient()
     const r = await client.post<{ done: boolean }>('/user/logout', { reason: 'quit' })
     expect(r.done).toBe(true)
     expect(cap.postBody).toBe('{"reason":"quit"}')
     expect(cap.postContentType).toContain('application/json')
-    expect(cap.postCookie).toContain(`music-token=${TOKEN}`)
   })
 
   it('响应体不是 JSON 时归为 server，而不是让 SyntaxError 逃逸', async () => {
