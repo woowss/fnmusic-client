@@ -9,6 +9,32 @@ function formatDuration(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
+/**
+ * 加载失败提示。
+ *
+ * 两种形态共用一套：一行都没加载出来时是整屏错误（className="view-error"），
+ * 已有行时是表格上方的行内提示条（className="view-error-banner"）。
+ *
+ * 两种形态都**必须**带「重试」按钮：error 只会在新的 loadTracks 调用里被清掉，
+ * 没有按钮用户就只能重启应用。开机时 NAS 不可达（第 1 页就失败）是最常见的失败，
+ * 恰恰是最需要重试的那种。
+ */
+function LoadError({ className, message, disabled, onRetry }: {
+  className: string
+  message: string
+  disabled: boolean
+  onRetry: () => void
+}) {
+  return (
+    <div className={className} role="alert">
+      <span className="view-error-text">加载失败：{message}</span>
+      <button className="retry" onClick={onRetry} disabled={disabled}>
+        重试
+      </button>
+    </div>
+  )
+}
+
 export function TracksView() {
   const { tracks, tracksTotal, tracksLoading, lastPage, error, loadTracks } = useLibraryStore()
 
@@ -18,11 +44,26 @@ export function TracksView() {
 
   const hasRows = tracks.length > 0
 
+  // 重试一律打「失败的那一页」：列表为空时 lastPage === 0，正好重发第 1 页；
+  // 已有行时（第 N 页翻页失败）补回第 N 页。不能写死 loadTracks(1)：
+  // 那会把已加载的 100 行重新覆盖成第 1 页。
+  const retry = () => void loadTracks(lastPage + 1)
+
   // 只有「一行都还没有」时才整屏报错。
   // 已经加载出行时，一次翻页失败（第 2 页瞬断）不能把屏幕上的 100 行换成一行红字：
-  // 错误降级为表格上方的行内提示条，并带一个能重新发起加载的按钮——
-  // error 只会在新的 loadTracks 调用里被清掉，没有按钮用户就只能重启。
-  if (error && !hasRows) return <div className="view-error">加载失败：{error}</div>
+  // 错误降级为表格上方的行内提示条。
+  if (error && !hasRows) {
+    return (
+      <div className="tracks-view">
+        <header className="view-header">
+          <h2>全部曲目</h2>
+          <span className="view-count">{tracksTotal} 首</span>
+        </header>
+        <LoadError className="view-error" message={error} disabled={tracksLoading} onRetry={retry} />
+        {tracksLoading && <div className="view-loading">加载中…</div>}
+      </div>
+    )
+  }
 
   return (
     <div className="tracks-view">
@@ -32,16 +73,12 @@ export function TracksView() {
       </header>
 
       {error && (
-        <div className="view-error-banner" role="alert">
-          <span className="view-error-banner__text">加载失败：{error}</span>
-          <button
-            className="retry"
-            onClick={() => void loadTracks(lastPage + 1)}
-            disabled={tracksLoading}
-          >
-            重试
-          </button>
-        </div>
+        <LoadError
+          className="view-error-banner"
+          message={error}
+          disabled={tracksLoading}
+          onRetry={retry}
+        />
       )}
 
       <div className="track-table">
@@ -70,7 +107,7 @@ export function TracksView() {
       {tracksLoading && <div className="view-loading">加载中…</div>}
 
       {!tracksLoading && tracks.length < tracksTotal && (
-        <button className="load-more" onClick={() => void loadTracks(lastPage + 1)}>
+        <button className="load-more" onClick={retry}>
           加载更多
         </button>
       )}

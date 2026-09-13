@@ -151,7 +151,11 @@ input {
   font-size: 13px;
 }
 
+/* 一行都没加载出来时的整屏错误。带「重试」，所以与提示条一样是 flex。 */
 .view-error {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   padding: 16px;
   color: var(--danger);
 }
@@ -170,7 +174,8 @@ input {
   font-size: 13px;
 }
 
-.view-error-banner__text {
+/* 两种错误形态共用：文案占满剩余宽度，按钮不被挤走 */
+.view-error-text {
   flex: 1;
   min-width: 0;
 }

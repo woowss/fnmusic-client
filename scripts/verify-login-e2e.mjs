@@ -14,8 +14,9 @@
  *
  * 用法： node scripts/verify-login-e2e.mjs
  *
- * 默认跑完整流程（含一直点到最后一页）。另有三条探针模式，各跑各的、自行收尾：
- *   FAIL_TRACKS=1                       第 1 页就失败 → 整屏错误框
+ * 默认跑完整流程（含一直点到最后一页）。另有几条探针模式，各跑各的、自行收尾：
+ *   FAIL_TRACKS=1                       第 1 页一直失败 → 整屏错误框 + 重试（R8）
+ *   FAIL_TRACKS_ONCE=1                  第 1 页只失败第一次 → 重试后恢复（R8）
  *   FAIL_PAGE=2                         第 2 页第一次失败（重试即成功）→ R1
  *   SHORT_PAGE=2 SHORT_SIZE=40          第 2 页少返 40 行 → R2
  *   MISSING_COVER=1                     部分封面 coverId 在上游 404 → R4
@@ -38,10 +39,15 @@ const TOTAL_TRACKS = 1066
 const PAGE_SIZE = 100
 
 /**
- * 设 FAIL_TRACKS=1 时，mock 的 /track/list 返回业务错误码，
- * 用来验证「加载失败」分支真的渲染出错误框，而不是白屏。
+ * 设 FAIL_TRACKS=1 时，mock 的 /track/list 一直返回业务错误码，
+ * 用来验证「加载失败」分支真的渲染出错误框（而不是白屏），
+ * 并且**带「重试」入口**——开机时 NAS 不可达正是最常见的失败。
+ *
+ * 设 FAIL_TRACKS_ONCE=1 时只失败第一次：用来验证点「重试」之后真的能恢复，
+ * 而不只是「重试按钮存在」。
  */
 const FAIL_TRACKS = process.env.FAIL_TRACKS === '1'
+const FAIL_TRACKS_ONCE = process.env.FAIL_TRACKS_ONCE === '1'
 
 /**
  * 设 FAIL_PAGE=2 时，第 2 页的【第一次】请求返回业务错误码，重试即成功。
@@ -188,16 +194,19 @@ async function startMockNas() {
     }
     if (url.pathname === '/music/api/v1/track/list') {
       seen.trackList += 1
-      if (FAIL_TRACKS) {
-        json(res, 200, { code: 100002, msg: 'mock 参数错误', data: null })
-        return
-      }
       const page = Number(url.searchParams.get('page') ?? '1')
       const size = Number(url.searchParams.get('size') ?? '0')
       // 先记录再决定成败：失败的那一页也是「客户端请求过的页码」，
       // 漏记会让「重试打的是哪一页」无从判断。
       seen.trackPages.push(page)
       seen.trackSizes.push(size)
+      // FAIL_TRACKS：永远失败（开机时 NAS 不可达就是这个形状）。
+      // FAIL_TRACKS_ONCE：只失败第一次，用来验证「重试真的能救回来」，
+      // 而不只是「重试按钮存在」。
+      if (FAIL_TRACKS || (FAIL_TRACKS_ONCE && seen.trackList === 1)) {
+        json(res, 200, { code: 100002, msg: 'mock 参数错误', data: null })
+        return
+      }
       // 第 FAIL_PAGE 页只拒绝第一次：重试若打到同一页就会成功，
       // 打到别处则数量对不上——这正是 R1 的「重试」要证明的东西。
       if (FAIL_PAGE && page === FAIL_PAGE && !seen.trackFailed.includes(page)) {
@@ -400,28 +409,128 @@ try {
   const transitioned = await waitFor(ws, `!document.querySelector('.login-card')`, 12000)
   assert('登录后离开登录页', transitioned === true)
 
-  // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏。
-  // 这条路只有 FAIL_TRACKS=1 才走，跑完自行收尾（finally 不会执行）。
-  if (FAIL_TRACKS) {
+  // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，
+  // **且必须带「重试」**——开机时 NAS 不可达（第 1 页就失败）是最常见的失败，
+  // 而 error 只会在新的 loadTracks 调用里被清掉：没有按钮用户只能重启应用。
+  // 这条路只有 FAIL_TRACKS / FAIL_TRACKS_ONCE 才走，跑完自行收尾（finally 不会执行）。
+  if (FAIL_TRACKS || FAIL_TRACKS_ONCE) {
     const errShown = await waitFor(ws, `document.querySelector('.view-error')`, 12_000)
     const body = await evaluate(ws, `document.body.innerText.trim()`)
     console.log(`\n失败分支界面:\n${body.split('\n').map((l) => '  ' + l).join('\n')}`)
-    console.log('\n失败分支断言:')
+
+    // R8：把「第 1 页失败」这一刻的 DOM 整个抓下来
+    const dom = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const err = document.querySelector('.view-error')
+      const retry = document.querySelector('.retry')
+      return {
+        errorBox: text(err),
+        errorRole: err ? err.getAttribute('role') : null,
+        retryPresent: !!retry,
+        retryText: text(retry),
+        retryDisabled: retry ? retry.disabled : null,
+        heading: text(document.querySelector('.view-header h2')),
+        count: text(document.querySelector('.view-count')),
+        rowCount: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        loadMorePresent: !!document.querySelector('.load-more'),
+        loading: text(document.querySelector('.view-loading')),
+        storageKeys: Object.keys(localStorage).length + Object.keys(sessionStorage).length,
+      }
+    })()`)
+    console.log(`\nR8 捕获的 DOM（第 1 页失败后）:\n${JSON.stringify(dom, null, 2)}`)
+    console.log(`此时 mock 收到的 /track/list 页码: ${JSON.stringify(seen.trackPages)}`)
+
+    console.log('\nR8 断言（失败即渲染）:')
     assert('渲染出错误框而非白屏', errShown === true)
-    const errText = await evaluate(ws, `document.querySelector('.view-error')?.textContent.trim() ?? null`)
-    assert('错误文案形如「加载失败：…」', typeof errText === 'string' && errText.startsWith('加载失败：'), errText)
-    assert('loading 态已复位', (await evaluate(ws, `document.querySelector('.view-loading') === null`)) === true)
-    assert('没有渲染出曲目行', (await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)) === 0)
-    assert('没有渲染「加载更多」', (await evaluate(ws, `document.querySelector('.load-more') === null`)) === true)
-    assert('渲染进程 localStorage / sessionStorage 为空',
-      (await evaluate(ws, `Object.keys(localStorage).length + Object.keys(sessionStorage).length`)) === 0)
+    assert('错误文案形如「加载失败：…」', typeof dom.errorBox === 'string' && dom.errorBox.startsWith('加载失败：'), dom.errorBox)
+    assert('错误框是 role=alert 的可访问节点', dom.errorRole === 'alert', dom.errorRole)
+    assert('标题与总数仍在（不是白屏）', dom.heading === '全部曲目', dom.heading)
+    assert('R8：整屏错误分支里有「重试」控件', dom.retryPresent === true && dom.retryText === '重试', dom.retryText)
+    assert('R8：重试可点（loading 已复位，没有卡死）', dom.retryDisabled === false, dom.retryDisabled)
+    assert('loading 态已复位', dom.loading === null)
+    assert('没有渲染出曲目行', dom.rowCount === 0, dom.rowCount)
+    assert('没有渲染「加载更多」', dom.loadMorePresent === false)
+    assert('渲染进程 localStorage / sessionStorage 为空', dom.storageKeys === 0, dom.storageKeys)
 
     mkdirSync('probe-output', { recursive: true })
     const shot = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
     writeFileSync('probe-output/library-error.png', Buffer.from(shot.data, 'base64'))
     console.log('\n截图: probe-output/library-error.png')
 
-    await finishMode('曲目加载失败时渲染出错误框，未白屏')
+    // ---- R8 的关键一击：点「重试」必须真的重发第 1 页（空列表时 lastPage === 0）----
+    const beforeRetry = seen.trackPages.length
+    await evaluate(ws, `document.querySelector('.retry').click(); true`)
+    let reattempted = false
+    for (let i = 0; i < 100 && !reattempted; i++) {
+      await sleep(100)
+      reattempted = seen.trackPages.length > beforeRetry
+    }
+    const afterRetry = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const retry = document.querySelector('.retry')
+      return {
+        errorBox: text(document.querySelector('.view-error')),
+        banner: text(document.querySelector('.view-error-banner')),
+        rowCount: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        firstTitle: text(document.querySelector('.track-row:not(.track-row--head) .track-title-text')),
+        count: text(document.querySelector('.view-count')),
+        retryPresent: !!retry,
+        retryDisabled: retry ? retry.disabled : null,
+        loadMorePresent: !!document.querySelector('.load-more'),
+        loading: text(document.querySelector('.view-loading')),
+      }
+    })()`)
+    console.log(`\nR8 点「重试」后:\n${JSON.stringify(afterRetry, null, 2)}`)
+    console.log(`mock 收到的 /track/list 页码: ${JSON.stringify(seen.trackPages)}`)
+
+    console.log('\nR8 断言（重试行为）:')
+    assert('R8：点「重试」确实又发了一次请求（按钮不是摆设）', reattempted === true, seen.trackPages)
+    assert('R8：重试打的是第 1 页（空列表 lastPage=0，没有跳页也没有重复追加）',
+      JSON.stringify(seen.trackPages) === '[1,1]', seen.trackPages)
+
+    if (FAIL_TRACKS) {
+      // 等「这一轮重试确实跑完了」：错误框回来了，且按钮重新可点
+      // （按钮 disabled 说明 loading 还没复位——那正是 R11 要防的死锁）。
+      const cycleDone = await waitFor(ws, `(() => {
+        const r = document.querySelector('.retry')
+        return !!r && r.disabled === false && document.querySelector('.view-error') !== null
+      })()`, 8000)
+      assert('一直失败时错误框仍在、且重试可再次点击（重试没有把错误吞掉、也没有卡在 loading）',
+        cycleDone === true)
+      assert('重试失败后仍没有曲目行', afterRetry.rowCount === 0, afterRetry.rowCount)
+
+      await finishMode('第 1 页失败时渲染错误框且可重试（重试重发第 1 页，不跳页）')
+    }
+
+    // FAIL_TRACKS_ONCE：只失败第一次，重试必须真的把界面救回来
+    const recovered = await waitFor(
+      ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    console.log('\nR8 断言（重试后恢复）:')
+    assert(`R8：重试后真的恢复了 ${PAGE_SIZE} 行`, recovered === true, afterRetry.rowCount)
+    const recovered2 = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      return {
+        errorBox: text(document.querySelector('.view-error')),
+        firstTitle: text(rows[0]?.querySelector('.track-title-text')),
+        lastTitle: text(rows[rows.length - 1]?.querySelector('.track-title-text')),
+        count: text(document.querySelector('.view-count')),
+        loadMorePresent: !!document.querySelector('.load-more'),
+        banner: text(document.querySelector('.view-error-banner')),
+      }
+    })()`)
+    console.log(`恢复后的快照: ${JSON.stringify(recovered2)}`)
+    assert('恢复后错误框消失', recovered2.errorBox === null && recovered2.banner === null, `${recovered2.errorBox} | ${recovered2.banner}`)
+    assert('恢复后首行是第 1 首（就是第 1 页的数据）', recovered2.firstTitle === '测试曲目 0001', recovered2.firstTitle)
+    assert(`恢复后末行是第 ${PAGE_SIZE} 首`, recovered2.lastTitle === `测试曲目 ${String(PAGE_SIZE).padStart(4, '0')}`, recovered2.lastTitle)
+    assert('恢复后总数正确', recovered2.count === `${TOTAL_TRACKS} 首`, recovered2.count)
+    assert('恢复后「加载更多」回来了（原先被 early return 一并吞掉）', recovered2.loadMorePresent === true)
+
+    const shotBack = await cdp(ws, 'Page.captureScreenshot', { format: 'png' })
+    writeFileSync('probe-output/library-retry-recovered.png', Buffer.from(shotBack.data, 'base64'))
+    console.log('\n截图: probe-output/library-retry-recovered.png')
+
+    await finishMode('第 1 页失败时渲染错误框、可重试，且重试后恢复为第 1 页')
   }
 
   // ---- R1：第 2 页失败（第 1 页已成功）不能抹掉已加载的 100 行，且必须能重试 ----

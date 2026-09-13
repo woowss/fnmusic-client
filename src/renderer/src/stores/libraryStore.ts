@@ -31,33 +31,70 @@ interface LibraryState {
   reset(): void
 }
 
-const INITIAL = {
-  tracks: [] as Track[],
-  tracksTotal: 0,
-  tracksLoading: false,
-  lastPage: 0,
-  albums: [] as Album[],
-  artists: [] as Artist[],
-  error: null as string | null,
+/** 状态里「纯数据」的那一半，函数另算。 */
+type LibraryData = Omit<LibraryState, 'loadTracks' | 'loadAlbums' | 'loadArtists' | 'reset'>
+
+/**
+ * 造一份全新的初始状态。
+ *
+ * 必须是函数而不是模块级常量：常量会让 `tracks`/`albums`/`artists` 在
+ * 启动态与每一次 `reset()` 之间共用同一批数组实例。今天安全（只整体替换、
+ * 从不原地改），但只要将来有人写一句 `tracks.push(...)`，
+ * 就会把那份常量永久污染，此后每次 reset 都会带出脏数据。
+ */
+function freshState(): LibraryData {
+  return {
+    tracks: [],
+    tracksTotal: 0,
+    tracksLoading: false,
+    lastPage: 0,
+    albums: [],
+    artists: [],
+    error: null,
+  }
 }
 
+/**
+ * 登录态代次。`reset()` 递增；请求落地前比对自己出发时的代次，不符即丢弃。
+ *
+ * 为什么在途守卫（tracksLoading）挡不住：`reset()` 恰好会把 tracksLoading 清成 false，
+ * 于是「上一个服务器的请求还在飞」这件事在状态里完全看不到了。
+ * 场景：对服务器 A 的第 2 页请求还在飞，用户登出（reset）再登入 B；
+ * B 的第 1 页先到（100 行、lastPage = 1），随后 A 的第 2 页响应走**追加**分支——
+ * 200 行里第 101–200 行是 A 的歌，lastPage 变成 2，而 A 的第 1 页永远缺失；
+ * 若 A 的响应先到，就是「登出后仍渲染上一个服务器的曲目」。
+ */
+let generation = 0
+
 export const useLibraryStore = create<LibraryState>((set, get) => ({
-  ...INITIAL,
+  ...freshState(),
 
   async loadTracks(page = 1) {
     // 在途守卫：同一个 tick 内连点两次「加载更多」时，两次调用都会通过
     // 「还有下一页」的判断，各自把第 N 页追加一遍。loading 在 await 之前就置位，
     // 因此第二次调用必被拦下。
     if (get().tracksLoading) return
+    const gen = generation
     set({ tracksLoading: true, error: null })
-    const r = await window.fnmusic.library.tracks(page, PAGE_SIZE)
-    if (r.ok) {
-      // 第 1 页是「重新开始」，其余页是「往后追加」。
-      // 一律追加会让换库 / 重载后列表越滚越长，一律覆盖则翻页只能看到最后一页。
-      const merged = page === 1 ? r.value.list : [...get().tracks, ...r.value.list]
-      set({ tracks: merged, tracksTotal: r.value.total, lastPage: page, tracksLoading: false })
-    } else {
-      set({ error: r.error.message, tracksLoading: false })
+    try {
+      const r = await window.fnmusic.library.tracks(page, PAGE_SIZE)
+      // 先比代次再动状态。丢弃分支**不能**碰 tracksLoading：
+      // 那是新登录态那次请求的 loading，被这里清掉就再也回不来了。
+      if (gen !== generation) return
+      if (r.ok) {
+        // 第 1 页是「重新开始」，其余页是「往后追加」。
+        // 一律追加会让换库 / 重载后列表越滚越长，一律覆盖则翻页只能看到最后一页。
+        const merged = page === 1 ? r.value.list : [...get().tracks, ...r.value.list]
+        set({ tracks: merged, tracksTotal: r.value.total, lastPage: page, tracksLoading: false })
+      } else {
+        set({ error: r.error.message, tracksLoading: false })
+      }
+    } catch (err) {
+      if (gen !== generation) return
+      // invoke 被拒（主进程 handler 抛了、通道没了）时若不复位 loading，
+      // 它会永远停在 true：「加载更多」永久隐藏，且在在途守卫下后续每次加载都被挡，
+      // 屏幕上还不显示任何错误——用户既不知道出了什么事，也点不动。
+      set({ error: err instanceof Error ? err.message : String(err), tracksLoading: false })
     }
   },
 
@@ -78,8 +115,11 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
    *
    * 这是模块级单例：登出再登录（Task 11 的侧边栏）时若不重置，
    * **上一个服务器的曲目会先渲染出来**，直到新的 loadTracks(1) 返回才被替换。
+   *
+   * 同时递增代次：已经飞出去、还没落地的请求全部作废。
    */
   reset() {
-    set({ ...INITIAL })
+    generation += 1
+    set(freshState())
   },
 }))
