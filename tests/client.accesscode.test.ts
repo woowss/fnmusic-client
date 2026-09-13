@@ -231,4 +231,33 @@ describe('FnMusicClient.verifyAccessCode', () => {
 
     expect(captured.path).toBe('/access_code_verify')
   })
+
+  it('不跟随重定向：302 必须判为失败，而非跟到登录页拿到 2xx', async () => {
+    // 隔离 raw() 里的 redirect: 'manual'。
+    // 去掉那一行，fetch 会跟随 302 到 /login 并拿到 200，verifyAccessCode 就会
+    // 【误判访问码正确】—— 错误访问码被接受。Task 5 的 get()/post() 复用同一个 raw()，
+    // 这个洞会被一直继承下去。
+    const srv = await start([
+      {
+        method: 'GET',
+        path: '/access_code_verify',
+        handler: (_req, res) => {
+          res.writeHead(302, { location: '/login' })
+          res.end()
+        },
+      },
+      {
+        method: 'GET',
+        path: '/login',
+        handler: (_req, res) => {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+          res.end('<html>login</html>')
+        },
+      },
+    ])
+
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    // 302 不在 2xx 内，落到「其他非 2xx」分支 → kind=server
+    await expect(client.verifyAccessCode('any')).rejects.toMatchObject({ kind: 'server' })
+  })
 })
