@@ -53,16 +53,16 @@ async function findPageTarget() {
 }
 
 /** 在页面的渲染上下文里求值 */
-function evaluate(wsUrl, expression) {
+function evaluate(wsUrl, expression, { awaitPromise = false, timeoutMs = 12_000 } = {}) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl)
-    const timer = setTimeout(() => { ws.close(); reject(new Error('CDP 求值超时')) }, 10_000)
+    const timer = setTimeout(() => { ws.close(); reject(new Error('CDP 求值超时')) }, timeoutMs)
 
     ws.addEventListener('open', () => {
       ws.send(JSON.stringify({
         id: 1,
         method: 'Runtime.evaluate',
-        params: { expression, returnByValue: true },
+        params: { expression, returnByValue: true, awaitPromise },
       }))
     })
     ws.addEventListener('message', (ev) => {
@@ -83,6 +83,27 @@ function evaluate(wsUrl, expression) {
 try {
   const target = await findPageTarget()
   if (!target) throw new Error('未找到可调试的页面目标')
+
+  // 等到渲染真正完成再求值。
+  // 页面目标一出现就求值会读到空 title / 空 body——那不代表构建坏了，
+  // 只是 React 还没挂载。这个假阴性会让人去查根本不存在的问题。
+  const ready = await evaluate(
+    target.webSocketDebuggerUrl,
+    `(async () => {
+       const deadline = Date.now() + 8000
+       while (Date.now() < deadline) {
+         if (document.readyState === 'complete' && document.body && document.body.innerText.trim() !== '') {
+           return true
+         }
+         await new Promise((r) => setTimeout(r, 100))
+       }
+       return false
+     })()`,
+    { awaitPromise: true }
+  )
+  if (ready !== true) {
+    console.error('\n⚠️ 渲染在 8 秒内未完成，以下结果可能不完整')
+  }
 
   const checks = {
     'typeof window.fnmusic': 'typeof window.fnmusic',
