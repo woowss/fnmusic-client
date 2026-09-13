@@ -4291,6 +4291,46 @@ git commit -m "feat: 音乐库数据层与曲目表视图"
 
 ### Task 11: 侧边栏与内容区布局
 
+## 评审修复要求（Task 11 第一轮）
+
+**R1（Important）`error` 是三个资源共用的单槽位，必须拆开。**
+根因：`libraryStore` 只有一个 `error` 字段，而只有 `loadTracks` 会清它。
+后果有两条，第二条更糟：
+- 冷启动 NAS 不可达 → 曲目页失败置位 `error` → NAS 恢复后点「专辑」，
+  `loadAlbums()` **成功**了，页面却仍显示 `加载失败：…` 且**没有重试按钮**；
+- 因为 `AlbumsView` 订阅同一个 `error`，**任何一次后来的曲目失败都会把已经渲染好的
+  专辑卡片网格替换成错误页**——用户可能正看着 12 张卡片，点一次「加载更多」失败，
+  网格就没了，而 `/album/list` 明明正常。
+- 若只有 `/track/list` 坏，专辑与艺术家两页**永远进不去**，重启也一样。
+
+改为按资源分槽：`tracksError` / `albumsError` / `artistsError`，
+并各配一个 loading 标志（`tracksLoading` 已有，补 `albumsLoading` / `artistsLoading`）。
+三个视图各读自己那个。
+
+**R2（Minor，与 R1 同根）空库会永远显示「加载中…」。**
+`albums.length === 0` 把「还没加载」和「加载完了但是空的」混为一谈。
+有了 `albumsLoading` 就能区分：加载中显示「加载中…」，加载完且为空显示「暂无专辑」。
+
+**R3（Minor）专辑的失败不该显示在曲目表上。**
+现在 `loadAlbums` 失败也会让 `TracksView` 弹出横幅，而它的「重试」调的是
+`loadTracks`——**清了专辑的错误却没有重试专辑**。分槽之后这条自然消失。
+
+**R4（Minor）专辑/艺术家页补重试按钮**，与 `TracksView` 的 R17 先例一致：
+`error && list.length === 0` 时渲染全屏错误 + 重试；`list.length > 0` 时保留网格。
+
+**R5（Minor）侧边栏当前项需要被无障碍技术感知。**
+`sidebar-item--active` 只是视觉的。给当前项加 `aria-current="page"`。
+
+**R6（Minor）回到「全部曲目」时可能不回到第 1 页。**
+在途守卫会静默丢弃重挂载时的 `loadTracks(1)`（点加载更多 → 切专辑 → 很快切回来）。
+不产生重复行，属表现问题；但要在代码里注明这是有意的，
+或让切换时显式重置到第 1 页。
+
+**R7（Minor）切换分区不重置滚动位置。**
+`.content-area` 从不重挂载，`scrollTop` 会带过去。在分区切换时把它归零。
+
+---
+
 **Files:**
 - Create: `src/renderer/src/components/Sidebar.tsx`
 - Create: `src/renderer/src/components/ContentArea.tsx`
