@@ -1216,7 +1216,15 @@ export async function startMockServer(routes: MockRoute[]): Promise<{ baseUrl: s
   const port = (server.address() as AddressInfo).port
   return {
     baseUrl: `http://127.0.0.1:${port}`,
-    close: () => new Promise<void>((r) => server.close(() => r())),
+    close: () =>
+      new Promise<void>((r) => {
+        // 必须【先断开 keep-alive 连接】再关服务。
+        // undici 的连接池是进程级的：它可能复用一条指向刚关闭服务器的
+        // socket，而该端口已被系统回收给别的监听者，表现为偶发的
+        // `fetch failed`——约 1/8 ~ 1/40 概率，极难复现和定位。
+        server.closeAllConnections?.()
+        server.close(() => r())
+      }),
   }
 }
 
@@ -1649,6 +1657,25 @@ describe('FnMusicClient 鉴权请求', () => {
     await client.get('/search/track', { q: 'love', page: 1, size: 3 })
     expect(seenUrl).toBe('/music/api/v1/search/track?q=love&page=1&size=3')
   })
+
+  it('响应体不是 JSON 时归为 server，而不是让 SyntaxError 逃逸', async () => {
+    // 隔离 readJson 的 try/catch。删掉它，JSON.parse 会抛 SyntaxError，
+    // 直接穿透 login()/get() 的错误分类，调用方拿到的是一个
+    // 与 ApiError 无关的异常。
+    const srv = await startMockServer([
+      {
+        method: 'GET',
+        path: '/music/api/v1/track/list',
+        handler: (_r, res) => {
+          res.writeHead(200, { 'content-type': 'text/html' })
+          res.end('<html>not json</html>')
+        },
+      },
+    ])
+    cleanup = srv.close
+    const client = new FnMusicClient({ origin: srv.baseUrl })
+    await expect(client.get('/track/list')).rejects.toMatchObject({ kind: 'server' })
+  })
 })
 ```
 
@@ -1763,7 +1790,7 @@ import { FnMusicApiError, parseEnvelope } from './envelope'
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `pnpm vitest run tests/client.test.ts`
-Expected: PASS，10 个用例全绿
+Expected: PASS，14 个用例全绿（既有 38 个用例不受影响）
 
 - [ ] **Step 5: 跑全量测试与类型检查**
 
