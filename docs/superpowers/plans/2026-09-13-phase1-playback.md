@@ -3845,6 +3845,37 @@ git commit -m "feat: 登录界面与鉴权状态管理"
 
 ### Task 10: 音乐库数据层与曲目表
 
+## 评审修复要求（Task 10 第三轮）
+
+**R14（Important）catch 路径的代次检查必须被测试。**
+上一轮加了两处 `gen !== generation` 检查（成功路径与 catch 路径），
+但**只有成功路径被测试覆盖**：删掉 catch 那处，8 个新用例全绿。
+它守的失败是真实的——`reset()` 之后一个**被拒绝**的旧请求会走到
+`set({ error: 旧服务器的错误信息, tracksLoading: false })`，
+把上个服务器的错误糊到新会话上，还顺带清掉新会话的 loading
+（于是「加载更多」被重新放出、在途守卫也被解除）。
+补一个用例：让 A 的第 2 页返回一个可拒绝的 promise → `reset()` → 启动 B 的第 1 页
+→ 拒绝 A 的 promise → 断言 `tracksLoading === true` 且 `error === null`。
+
+**R15（Minor，但 Task 11 立刻会踩）`loadAlbums` / `loadArtists` 也要查代次。**
+它们既不比对 `generation` 也没有 try/catch，R9 刚为 tracks 修好的
+「陈旧响应污染」对这两个加载器依然敞着。今天不可达（全仓无调用点），
+但 **Task 11 的侧边栏正是第一个调用者**。每个加载器补上同样的两行。
+
+**R16（Minor）删掉不可判别的断言。**
+`libraryStore.test.ts` 里 `expect(albums).not.toBe(artists)` 在任何实现下都成立
+（两个字面量数组本来就是不同实例），读起来像证据但永远不会红。
+它上面那两条（`not.toBe(loaded)`、`not.toBe(first)`）才是真正承担 R10 的。
+
+**R17（Minor）空列表失败时页头显示「全部曲目 0 首」，紧挨着「加载失败」。**
+读起来像「你的曲库是空的」而不是「加载失败」。空列表分支不要渲染计数。
+（改了记得同步 e2e 里断言 `count: "0 首"` 的那处。）
+
+**R18（Minor）测试标签**：`R9/R11：失败响应本身不改页码…` 实际测的是 R1/R2 的页码语义，
+标签改为对应编号即可。
+
+---
+
 ## 评审修复要求（Task 10 第二轮）
 
 **R8（Important）首页失败也必须能重试。**
