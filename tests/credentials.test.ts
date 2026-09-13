@@ -120,6 +120,17 @@ describe('credential store', () => {
     expect(createCredentialStore(deps).load()).toBeNull()
   })
 
+  it('读写删都用注入的 filePath，不是硬编码的路径', () => {
+    const deps = memDeps()
+    deps.filePath = 'data/creds-2.bin'
+    const store = createCredentialStore(deps)
+    store.save({ origin: 'o', username: 'u' })
+    expect([...deps.files.keys()]).toEqual(['data/creds-2.bin'])
+    expect(store.load()).toEqual({ origin: 'o', username: 'u' })
+    store.clear()
+    expect([...deps.files.keys()]).toEqual([])
+  })
+
   it('decrypt 抛错（密钥失效等）时 load() 返回 null 而不是崩主进程', () => {
     const deps = memDeps()
     deps.files.set('creds.json', Buffer.from('whatever', 'utf8'))
