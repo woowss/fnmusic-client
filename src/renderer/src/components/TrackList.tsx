@@ -13,6 +13,26 @@ function formatDuration(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
+/** 无限滚动的预取余量：观察器的 rootMargin，也是下面主动复查用的同一段距离。 */
+const PRELOAD_MARGIN = 200
+
+/**
+ * 哨兵此刻是否【已经在视口里】（含与观察器相同的 200px 预取余量）。
+ *
+ * 几何必须和观察器那一份对齐，否则两条触发路径会在边界上打架：
+ * - root 是滚动容器 `.content-area`（`IntersectionObserver` 的 root），
+ *   就用它的盒子当可视区；取不到时退回视口（root: null 的等价物）。
+ * - rootMargin 是四边各 200px，所以可视区上下都要撑开 200px 再比。
+ * - 相交判据与「矩形是否重叠」等价：box.top ≤ 下边界 且 box.bottom ≥ 上边界。
+ */
+function sentinelInView(el: HTMLElement, root: Element | null): boolean {
+  const box = el.getBoundingClientRect()
+  const view = root?.getBoundingClientRect() ?? null
+  const top = (view ? view.top : 0) - PRELOAD_MARGIN
+  const bottom = (view ? view.bottom : window.innerHeight) + PRELOAD_MARGIN
+  return box.top <= bottom && box.bottom >= top
+}
+
 export interface TrackListProps {
   /**
    * 这个列表的分页 store。四个列表（全部曲目 / 收藏 / 历史 / 搜索）各有各的实例，
@@ -103,7 +123,6 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
    * 依赖里带上 `loading` 是刻意的：一次加载落地后重新武装观察器。
    * 观察器只在**相交状态变化**时回调，若加载完哨兵仍在视口里（极短的页、
    * 或首屏很高），不重新武装就再也不会触发，列表会停在那里等用户抖一下滚动条。
-   * 重新武装会立刻投递一次当前状态，于是自动继续往下取，直到填满视口或没有下一页。
    */
   useEffect(() => {
     const el = sentinelRef.current
@@ -115,9 +134,24 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) requestNext.current()
       },
-      { root, rootMargin: '200px' },
+      { root, rootMargin: `${PRELOAD_MARGIN}px` },
     )
     observer.observe(el)
+
+    // 布防之后**当场复查一次**：哨兵可能【已经】在视口里，而观察器不会再吭声。
+    //
+    // 「重新武装会立刻投递一次当前状态」这句是不牢靠的：新观察器的初始通知要等到
+    // 下一个渲染帧才发出，而那一帧的通知完全可能落在「上一次请求还在途」的窗口里，
+    // 被 requestNext 的在途守卫整条吞掉——通知只来一次，哨兵位置又没变（这一页
+    // 没把它顶出视口），于是再没有任何回调：界面既没有加载指示也没有错误，列表就是
+    // 不再增长。窗口被遮挡、帧被节流时同理，通知干脆不发出。
+    // 这里不等通知、不等下一帧，直接用 getBoundingClientRect() 量：在视口里就把
+    // 下一页取回来。观察器仍然负责「用户滚动使它进入视口」那一半。
+    //
+    // 与观察器共用同一把闸，所以不会变成自转：在途 / 错误 / 到底 / 「上一页成功但
+    // 一行没长」（lastProgressRef）四道守卫都在 requestNext 里，它自己拦住自己。
+    if (sentinelInView(el, root)) requestNext.current()
+
     return () => observer.disconnect()
   }, [hasMore, loading])
 

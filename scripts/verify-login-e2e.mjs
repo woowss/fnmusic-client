@@ -3758,18 +3758,13 @@ try {
     const before = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
     if (before >= TOTAL_TRACKS) break
     await scrollToBottom(ws)
-    let grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
-    // 一次滚动没长不算「到底了」：翻页由**相交状态变化**触发，而这一次变化的通知
-    // 可能恰好落在「上一次加载还在途」的窗口里被在途守卫吞掉（状态没变，就不会再
-    // 有回调）。真实用户遇到这种情况会再滚一下，所以这里也再滚一下——最多 2 次。
-    // 这不是放水：三次滚动共 60s 仍然没有增长才会判负，真停了（哨兵坏掉、请求发不
-    // 出去）照样红。改动前这条断言只采样一次，一次落空就把整轮判负（实测 25 次里
-    // 有 3 次这样误报，且那几次每页都返回了 100 行——不是产品真的停在半路）。
-    for (let retry = 1; retry <= 2 && !grew; retry++) {
-      console.log(`  滚到底没有立刻增长，再滚一次（第 ${retry} 次重试）`)
-      await scrollToBottom(ws)
-      grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
-    }
+    // 一次滚动必须就能翻页。
+    //
+    // B7 之前这里有「最多再滚 2 次」的有界重试，用来容忍「哨兵停在视口里、相交状态
+    // 没变化、观察器不再回调」这个真实缺陷——那让测试对缺陷免疫。缺陷已在
+    // TrackList 修掉（布防后当场复查哨兵是否已经在视口里），重试随之回退：
+    // 再落空就是产品真的停住了，判负并打印现场。
+    const grew = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 20_000)
     const now = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
     console.log(`  滚到底: ${before} → ${now} 行`)
     assert(`滚到底后行数增加（${before} → ${now}）`, grew === true)
