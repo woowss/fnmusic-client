@@ -5912,6 +5912,37 @@ export function createPagedList<T>(opts: {
 **搜索**：侧边栏顶部输入框，回车或停止输入后查询 `/search/track?q=`，结果进内容区。
 注意参数名是 **`q`** 而不是 `keyword`（写错返回 `code 100002`）。
 
+## Task C 评审修复要求
+
+**C1（Important）当前播放行高亮会在日常操作中消失。**
+`TrackList.tsx` 用**数组身份**判断（`s.queue === items ? s.currentIndex : -1`）。
+但每次分页追加（`pagedList` 用 `[...items, ...list]`）与每次切分区回来重挂载
+都会换掉那个数组引用，于是**高亮消失而歌还在播**。
+复现：双击第 3 行 → 滚到底加载第 2 页 → 高亮没了；
+或播放中切到「专辑」再切回「全部曲目」→ 同样没了。
+harness 只在分页/切分区**之前**检查高亮，所以漏了。
+修法：追加时 spread 的是**同一批 `Track` 对象引用**，
+所以用 `items[i] === queue[currentIndex]` —— 既扛得住追加与重挂载，
+又不会因 guid 重复（播放历史）而歧义。
+**并在 harness 里补一条：分页之后、切分区回来之后，高亮仍要在。**
+
+**C2（Minor）两条映射的归因不准，会把人引向错误方向。**
+- `ECONNABORTED` → 「连接被服务器关闭」：这通常是**客户端**主动中止/超时，怪到服务器头上
+- `ERR_NETWORK_CHANGED` → 「网络不可达」：这其实是换了网络（Wi-Fi 切有线），不是不可达
+
+**C3（Minor）`ERR_INVALID_URL` 复用了「缺少协议头」那句话。**
+在协议头存在、只是 URL 其余部分畸形时会误导。
+
+**C4（Minor）`errorToApiError` 的 unknown 分支绕过了映射。**
+今天不可达（client.raw 先接住），但把 `describeNetworkError(message)` 加进去是零成本的
+——未识别的输入原样返回，对非网络错误是 no-op。
+
+**C5（Minor）harness 读回了 `accelerator` 却什么都没断言**，
+而且它对该字段恒为 `null`（连 Electron 自带的英文菜单也是 null），
+所以「快捷键保留」这条目前只有 role 层面的论证、没有测量。
+
+---
+
 ## Task C — 汉化与视觉（宽松大封面）
 
 **Files:**
