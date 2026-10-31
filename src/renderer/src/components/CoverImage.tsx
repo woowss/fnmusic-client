@@ -4,6 +4,14 @@ interface Props {
   coverId: string | null
   size: number
   alt?: string
+  /**
+   * 尺寸交给样式表（不写内联宽高）。
+   *
+   * 专辑/艺术家页的卡片宽度由栅格决定（minmax(150px, 1fr)），封面得跟着它
+   * 一起变——内联的 150px 是死值，覆盖不掉。棋盘之外的用法仍然传具体 size，
+   * 因为那些地方封面尺寸是一个明确的设计值（曲目行 40px、播放栏 44px）。
+   */
+  fluid?: boolean
 }
 
 /**
@@ -11,7 +19,7 @@ interface Props {
  * static/cover 需要 music-token，<img src> 无法自定义头，
  * 因此地址由主进程经本地代理给出（代理已注入 Cookie 并绕过自签证书）。
  */
-export function CoverImage({ coverId, size, alt = '' }: Props) {
+export function CoverImage({ coverId, size, alt = '', fluid = false }: Props) {
   const [src, setSrc] = useState<string | null>(null)
 
   useEffect(() => {
@@ -28,7 +36,10 @@ export function CoverImage({ coverId, size, alt = '' }: Props) {
     return () => { cancelled = true }
   }, [coverId])
 
-  const style = { width: size, height: size, borderRadius: 6 }
+  // 圆角不写在这里：同一个封面组件在曲目行（6px）、专辑卡（10px）、播放栏（8px）
+  // 里各是一个尺寸，写死一个值就得靠 !important 才能覆盖回来。
+  // 尺寸归调用点（它最清楚一个封面该多大），圆角归样式表（按所在容器给）。
+  const style = fluid ? undefined : { width: size, height: size }
 
   if (!src) {
     return <div className="cover-placeholder" style={style} aria-label={alt} />

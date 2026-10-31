@@ -8,7 +8,17 @@ import { installCertificatePolicy } from './net'
 import { IPC } from '@shared/ipc'
 import { createTray, type TrayHandle } from './system/tray'
 import { registerMediaKeys, type MediaKeyRegistration } from './system/mediaKeys'
+import { shouldQuitOnAllWindowsClosed, windowDisposition } from './system/backgroundMode'
+import { createSessionTokenWriter } from './sessionCookie'
 
+/**
+ * 应用是否正在退出。
+ *
+ * 关窗默认是「收进托盘继续放」（后台播放），只有这个标志为真时才真的关。
+ * 它在 before-quit 里置位——那是**所有**退出路径的必经之处（托盘菜单的退出、
+ * 应用菜单的文件▸退出、⌘Q、系统关机），比在某个回调里置位可靠得多。
+ */
+let quitting = false
 let mainWindow: BrowserWindow | null = null
 let appState: ReturnType<typeof createApp> | null = null
 let tray: TrayHandle | null = null
@@ -21,7 +31,9 @@ function createWindow(): BrowserWindow {
     minWidth: 940,
     minHeight: 600,
     show: false,
-    backgroundColor: '#0f0f0f',
+    // 与新的底色渐变对齐（styles.css 的 --ds-bg-primary）。窗口先于渲染进程
+    // 上屏，这个颜色就是那一瞬间看到的底色；留成旧的 #0f0f0f 会在启动时闪一下纯黑。
+    backgroundColor: '#14121b',
     webPreferences: {
       // 必须与 electron.vite.config.ts 的 preload 输出格式配套：
       // sandbox: true 的渲染进程不支持 ESM preload，因此 preload 构建为
@@ -33,10 +45,31 @@ function createWindow(): BrowserWindow {
       // 开着沙箱。我们的 preload 只用 contextBridge / ipcRenderer，
       // 不需要 Node 权限，没有理由放宽。
       sandbox: true,
+      // 后台播放的前提。窗口隐藏时 Chromium 默认按「后台标签页」那套节流渲染进程：
+      // <audio> 本身还在出声，但 timeupdate / 进度 / 歌词高亮会明显变慢甚至停住，
+      // 托盘里的「正在播放」也不再更新——用户看到的是「缩到托盘就卡住了」。
+      // 音乐播放器没有理由在后台降频，这里关掉。
+      backgroundThrottling: false,
     },
   })
 
   win.on('ready-to-show', () => win.show())
+
+  // 关窗就是「收进托盘」：窗口藏起来，进程、音频与托盘继续跑。
+  // 真的退出走 before-quit 那条（托盘菜单的「退出」/ 应用菜单的「文件 ▸ 退出」）。
+  win.on('close', (e) => {
+    if (windowDisposition(quitting) === 'close') return
+    e.preventDefault()
+    win.hide()
+    tray?.notifyHidden()
+  })
+
+  // 最小化【不进托盘】：它就该老实待在任务栏里，那是按最小化时的预期。
+  // 只有关窗才是「收进托盘继续放」，两者不是同一个动作。
+  //
+  // 所以这里**刻意没有** minimize 监听器。要改成「最小化也进托盘」，
+  // 加一行 win.on('minimize', () => win.hide()) 即可——tray 的 showWindow 已经会
+  // 先 restore() 再 show()，还原路径不用动。
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url)
@@ -74,25 +107,7 @@ app.whenReady().then(async () => {
   // JSON body 里取的（不是 Set-Cookie），Chromium 不会自动存。这里把它写进默认会话
   // 的 cookie 存储，后续请求（含 relay 上游）才会自动带上。不设 expirationDate →
   // 会话 cookie，只在内存、退出即清、绝不落盘。登出时移除。
-  const onSessionToken = (origin: string, token: string | null): Promise<void> => {
-    const url = origin
-    const jar = session.defaultSession.cookies
-    if (token === null) {
-      // 无 cookie 可删也非致命：删除失败同样不改变「会话已结束」这个事实。
-      return jar.remove(url, 'music-token').catch(() => {})
-    }
-    // 写入失败不影响本次会话的其余部分；返回 Promise 让 app.ts 能 await 到
-    // token 真正落进 Chromium 的 cookie 存储为止（C6：否则渲染进程第一次
-    // listTracks 可能早于 cookie 就位，被强制鉴权的 NAS 401 掉）。
-    return jar.set({
-      url,
-      name: 'music-token',
-      value: token,
-      httpOnly: true,
-      secure: url.startsWith('https://'),
-      path: '/',
-    }).catch(() => {})
-  }
+  const onSessionToken = createSessionTokenWriter(session.defaultSession.cookies)
 
   appState = createApp({ credentialStore, fetchImpl, onSessionToken })
 
@@ -165,10 +180,15 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
+  // 不再是「非 macOS 就退」。关窗已经被上面的 close 处理器拦成「收进托盘」，
+  // 走到这里意味着窗口是被销毁的，而托盘还在——那时退出等于让后台播放失效。
+  if (shouldQuitOnAllWindowsClosed(quitting)) app.quit()
 })
 
 app.on('before-quit', () => {
+  // 置位必须在清理之前，而且必须在**这里**：窗口的 close 处理器要读到它才肯
+  // 真的关。用户从托盘、应用菜单、⌘Q、系统关机任何一条路退出都会先经过这里。
+  quitting = true
   // 全局快捷键必须显式注销：进程退出后 OS 里的注册未必自动释放，
   // 残留会让其他程序的媒体键失灵，直到本机重启。
   mediaKeys?.unregister()

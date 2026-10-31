@@ -33,7 +33,10 @@ export const EP = {
   // 歌单 / 收藏 / 历史
   playlistList: '/playlist/list',
   playlistDetail: '/playlist/detail',
+  trackPlaylistDetail: '/track/playlist-detail/list',
   favoriteList: '/favorite-track/list',
+  favoriteCreate: '/favorite-track/create',
+  favoriteDelete: '/favorite-track/delete',
   playHistoryList: '/play-history/list',
 
   // 搜索（参数名是 q，不是 keyword；用 keyword 会返回 code 100002）

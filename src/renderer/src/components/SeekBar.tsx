@@ -5,6 +5,18 @@ interface Props {
   position: number
   duration: number
   onSeek(ms: number): void
+  /**
+   * 只影响外观，不影响行为——拖动、指针捕获、键盘步进、aria 全都是同一份实现。
+   *
+   *  - 'bar'（默认）：压在播放栏胶囊顶边的那条绝对定位细线。
+   *  - 'page'：全屏播放页里的一枚正常流内滑块（flex:1，两侧排着时间）。
+   *
+   * 有这个 prop 而不是让播放页自己再写一条，是因为「能拖」这件事的难点全在
+   * 行为侧（pointercapture、pointercancel、拖动预览、松手才 seek、键盘可达），
+   * 复制一份必然会在某个分支上分叉。播放页最初就是漏了这一步，只画了一条
+   * 纯展示的 div，于是进度条看得见、拖不动。
+   */
+  variant?: 'bar' | 'page'
 }
 
 /** 键盘步进。方向键 5 秒是播放器的通行步长。 */
@@ -18,7 +30,7 @@ function fmt(ms: number): string {
 }
 
 /** 进度条。拖动时本地预览，松手才真正 seek，避免频繁触发 Range 请求。 */
-export function SeekBar({ position, duration, onSeek }: Props) {
+export function SeekBar({ position, duration, onSeek, variant = 'bar' }: Props) {
   const railRef = useRef<HTMLDivElement>(null)
   const [dragging, setDragging] = useState(false)
   const [preview, setPreview] = useState(0)
@@ -84,7 +96,7 @@ export function SeekBar({ position, duration, onSeek }: Props) {
 
   return (
     <div
-      className="seekbar"
+      className={`seekbar${variant === 'page' ? ' seekbar--page' : ''}`}
       ref={railRef}
       role="slider"
       tabIndex={0}

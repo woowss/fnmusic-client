@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { usePlayerStore } from './playerStore'
+import { readVolume, writeVolume } from './playerPersistence'
 
 /**
  * 播放 store 入口处的守卫（R5）。
@@ -65,5 +66,29 @@ describe('playerStore.toggle 的入口守卫', () => {
     usePlayerStore.getState().setVolume(0.5)
     expect(created).toHaveLength(1)
     expect(usePlayerStore.getState().volume).toBe(0.5)
+
+    const audio = created[0] as FakeAudio
+    expect(audio.volume).toBe(0.5)
+
+    const saved = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => { saved.set(key, value) },
+    })
+    writeVolume('account-b', 0.7)
+
+    usePlayerStore.getState().setSessionIdentity('account-a')
+    usePlayerStore.getState().setVolume(0.2)
+    expect(readVolume('account-a')).toBe(0.2)
+    expect(audio.volume).toBe(0.2)
+
+    usePlayerStore.getState().setSessionIdentity('account-b')
+    expect(usePlayerStore.getState().volume).toBe(0.7)
+    expect(audio.volume).toBe(0.7)
+    expect(created).toHaveLength(1)
+
+    usePlayerStore.getState().setSessionIdentity(null)
+    expect(usePlayerStore.getState().volume).toBe(1)
+    expect(audio.volume).toBe(1)
   })
 })

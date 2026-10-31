@@ -100,8 +100,8 @@ export function SearchBox() {
       <input
         className="search-input"
         type="search"
-        placeholder="搜索曲目…"
-        aria-label="搜索曲目"
+        placeholder="搜索歌曲、专辑或艺术家…"
+        aria-label="搜索歌曲、专辑或艺术家"
         value={value}
         onChange={(e) => change(e.target.value)}
       />

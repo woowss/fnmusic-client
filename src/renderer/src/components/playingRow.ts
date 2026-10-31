@@ -24,14 +24,20 @@ import type { Track } from '@shared/types'
  *    同一批对象引用**，所以这条判据穿过追加安然无恙；而且它天然分得清
  *    「同一个 guid 的第几条」——播放历史里同一首歌播两遍就是两条记录（用户的
  *    1016 条历史里这是常态），按 guid 比对会把两行同时点亮，对象身份不会。
- * 2. **guid + 「该 guid 在本表里第几次出现」**，且**只在两个数组确实是同一份
- *    列表时**才启用（逐位比 guid，见下）。分区切回来时列表被重新取回、对象是新的，
- *    身份对不上，但顺序与内容没变：同一份列表的两份快照里，「第 n 次出现的
- *    guid X」指的是同一条记录。这一条兜住重取，同时仍然分得清重复 guid。
+ * 2. **队列来源快照 + 原始行号**。随机播放会改变队列顺序，因此单靠队列无法
+ *    与重取后的列表对齐。每条曲目保留来源列表及行号，切回该列表并重新加载后，
+ *    行号仍然准确，也能区分重复 GUID。
+ * 3. **guid +「该 guid 在本表里第几次出现」**，且**只在两个数组确实是同一份
+ *    列表时**才启用（逐位比 guid，见下）。它是未带来源行号的旧队列的兼容退路。
  *
- * 两条都落空就返回 -1：宁可不高亮，也不要指错行。
+ * 所有匹配都落空就返回 -1：宁可不高亮，也不要指错行。
  */
-export function playingRowIndex(items: Track[], queue: Track[], currentIndex: number): number {
+export function playingRowIndex(
+  items: Track[],
+  queue: Track[],
+  currentIndex: number,
+  queueOrigins?: Array<{ snapshot: Track[]; index: number } | null>,
+): number {
   if (currentIndex < 0 || currentIndex >= queue.length) return -1
   const current = queue[currentIndex]
   if (!current) return -1
@@ -40,6 +46,20 @@ export function playingRowIndex(items: Track[], queue: Track[], currentIndex: nu
   //    同一个对象不可能在一个数组里出现两次（追加展开的是不同页的对象）。
   const sameObject = items.indexOf(current)
   if (sameObject !== -1) return sameObject
+
+  // 随机播放会改变队列顺序，因此不能再拿 queue 本身证明它与曲库是同一份快照。
+  // 每条队列记录保留它来自哪个列表及原始行号；列表重取后仍按原始行号精确匹配，
+  // 包括同一 GUID 在历史记录或歌单里重复出现的情况。
+  const origin = queueOrigins?.[currentIndex]
+  if (
+    origin &&
+    origin.index >= 0 &&
+    origin.index < items.length &&
+    sameListSnapshot(items, origin.snapshot) &&
+    items[origin.index]?.guid === current.guid
+  ) {
+    return origin.index
+  }
 
   // 2. 退路。**先证明两个数组是同一份列表的两次快照**，再按 guid 认行。
   //

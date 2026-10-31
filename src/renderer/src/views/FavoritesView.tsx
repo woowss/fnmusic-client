@@ -8,6 +8,8 @@ export function FavoritesView() {
       useList={useFavoritesStore}
       title="我的收藏"
       emptyText="还没有收藏的曲目"
+      // 官方「收藏」页头是橙色渐变大色块 + 爱心。
+      hero="likes"
     />
   )
 }

@@ -9,6 +9,14 @@ export interface TrayHandlers {
 
 export interface TrayHandle {
   setNowPlaying(text: string): void
+  /**
+   * 窗口刚被收进托盘时提示一次。
+   *
+   * 为什么需要：窗口「消失」而进程还在，用户第一反应是「它是不是崩了」。
+   * 一次气泡把事情说清楚（还在跑、音乐还在放、点图标回来），
+   * 也顺带告诉用户去哪儿找它。只提示一次——每次关窗都弹就是骚扰。
+   */
+  notifyHidden(): void
   destroy(): void
 }
 
@@ -74,8 +82,31 @@ export function createTray(getWindow: () => BrowserWindow | null, handlers: Tray
   function showWindow(): void {
     const win = getWindow()
     if (!win || win.isDestroyed()) return
+    // 先还原再 show：最小化到托盘那条路（minimize → hide）之后，
+    // 窗口仍带着「最小化」状态，直接 show() 会以最小化形态回来——
+    // 看起来就像点了托盘没反应。
+    if (win.isMinimized()) win.restore()
     win.show()
     win.focus()
+  }
+
+  /** 是否已经提示过「收进托盘了」 */
+  let hiddenHintShown = false
+
+  function notifyHidden(): void {
+    if (destroyed || hiddenHintShown) return
+    hiddenHintShown = true
+    try {
+      tray.displayBalloon({
+        title: 'fnMusic 仍在托盘运行',
+        content: nowPlaying === 'fnMusic'
+          ? '音乐继续播放，点击托盘图标可回到界面'
+          : `${nowPlaying} 继续播放中`,
+      })
+    } catch {
+      // 气泡不是功能的一部分：系统关掉了通知、平台不支持、或没有 AppUserModelID
+      // 时它可能失效。托盘图标、工具提示、单击还原都不依赖它，静默即可。
+    }
   }
 
   function rebuild(): void {
@@ -90,13 +121,14 @@ export function createTray(getWindow: () => BrowserWindow | null, handlers: Tray
       {
         label: '退出',
         click: () => {
-          // 先收图标（用户点下去就该看到它消失），再关窗；
-          // 关窗之后 window-all-closed → app.quit() → before-quit 还会再来一次，
-          // destroy() 已经幂等。没有窗口可关（macOS 关窗不退出）就直接退应用。
+          // 先收图标（用户点下去就该看到它消失），再退应用。
+          //
+          // 必须显式 app.quit()：关窗已经被主进程拦成「收进托盘继续放」，
+          // 不再有「关掉窗口 → window-all-closed → app.quit()」这条链了。
+          // app.quit() 先发 before-quit（置 quitting、注销媒体键、销毁托盘），
+          // 所以窗口的 close 处理器会放行、进程干净地退出。
           destroy()
-          const win = getWindow()
-          if (win && !win.isDestroyed()) win.destroy()
-          else app.quit()
+          app.quit()
         },
       },
     ]))
@@ -118,6 +150,7 @@ export function createTray(getWindow: () => BrowserWindow | null, handlers: Tray
       tray.setToolTip(`fnMusic — ${text}`)
       rebuild()
     },
+    notifyHidden,
     destroy,
   }
 }

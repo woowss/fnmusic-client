@@ -38,6 +38,18 @@ function isStoredCredentials(v: unknown): v is StoredCredentials {
  * 真实实现见 src/main/credentials.electron.ts。
  *
  * 安全约定：加密不可用时【抛错】而不是降级写明文。
+ *
+ * 一个反直觉但真实存在的性质，写在这里免得日后被当成 bug 查：
+ * **在全新的 profile 上「写成功但事后解不开」是可能的。**
+ * Windows 上 safeStorage 是 DPAPI 包装的 OSCrypt 密钥，而那把密钥存在 profile 的
+ * `Local State` 里、由 Chromium 在正常退出时落盘。于是「全新 profile 的第一次运行
+ * 里写了凭据、然后进程被硬杀（任务管理器 / 崩溃 / 断电）」之后，`Local State`
+ * 里根本没有那把密钥，刚写下的密文从此永久解不开。
+ *
+ * 结论不是「要修 save」，而是「load 必须能承受它」：load() 把这种情况和
+ * 「没有凭据」一视同仁地返回 null（用户重新登录一次就好，失败方向是安全的）。
+ * 独立探针复现过：优雅退出 → 可解密；同一 profile 硬杀 → 同一个 146 字节的
+ * 文件 decryptString 直接报错。
  */
 export function createCredentialStore(deps: CredentialStoreDeps): CredentialStore {
   return {
