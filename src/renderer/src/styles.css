@@ -846,12 +846,14 @@ input {
   color: var(--ds-text-quaternary);
 }
 
-/* 搜索中的提示。绝对定位，避免它把输入框挤窄、光标跳一下。 */
+/* 搜索中的提示。绝对定位，避免它把输入框挤窄、光标跳一下；
+   right: 40px 留出 .search-input 右侧原生清除按钮（×）的空间，避免重叠。 */
 .search-busy {
   position: absolute;
-  right: 16px;
+  right: 40px;
   font-size: 11px;
   color: var(--ds-text-tertiary);
+  white-space: nowrap;
   pointer-events: none;
 }
 
