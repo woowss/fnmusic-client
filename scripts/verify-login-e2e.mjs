@@ -26,6 +26,8 @@
  *                                         failTrackList / failAlbumList / slowFailNextTrackList
  *                                         三个开关来造，见第 6 步之后的注释。
  *   PLAYER=1                            播放引擎 / 进度条 / 底部播放栏（Task 12）
+ *   QUEUE_OVERLAY=1                     以真实 CDP 鼠标输入验证播放队列遮罩拦截背景双击、
+ *                                       收藏与导航点击、间隔点击，并验证队列内操作及关闭焦点。
  *   SYSTEM=1                            全局媒体键 / 系统托盘 / playerCommand 往返（Task 13）
  *   TASK_B=1                            Task B：收藏 / 历史 / 搜索三个新分区、
  *                                       侧边栏图标与搜索框、无限滚动取代「加载更多」。
@@ -36,6 +38,21 @@
  *                                       所以这个模式把行高 / 封面 / 内边距全部量出来。
  *                                       应用菜单长在主进程里，渲染进程的 CDP 看不到，
  *                                       因此额外开 `--inspect` 读 Menu.getApplicationMenu()。
+ *   AUTO_LOGIN=1                        「记住登录」：勾上之后凭据以密文落盘；关掉应用
+ *                                       再用同一个 profile 打开，不再出现登录表单、自己
+ *                                       进了主界面，且重启后那次登录用的访问码与口令哈希
+ *                                       与表单里逐字相同。这个模式会**重启被测应用**，
+ *                                       而且必须优雅退出（见 respawnApp 的注释）。
+ *   TRAY=1                              后台播放（收进托盘）：关窗（×）只把窗口藏起来，不销毁、
+ *                                       不退出，隐藏期间音频继续播、播放位置继续走；最小化则相反，
+ *                                       老实待在任务栏（不被藏、也不弹托盘提示）。托盘单击与菜单
+ *                                       「显示主窗口」都能还原，且回来时不是最小化态。
+ *                                       开 --inspect：窗口藏没藏只有主进程知道。
+ *   DETAIL=1                            详情与歌词：专辑 / 歌手卡片点得动（下钻到各自的
+ *                                       曲目列表）、播放栏能开全屏播放页、歌词按 LRC
+ *                                       正确解析/高亮/可点跳转。顺带在真实应用里验一次
+ *                                       详情端点的**参数名探测**（mock 把歌手的正确参数名
+ *                                       设成客户端候选表的最后一个，必须连拒两次才试中）。
  *
  * PLAYER 模式的要害是**拖动进度条必须另发一次 Range 请求**——那正是 Task 6 本地代理
  * 存在的理由。mock 的 /music/api/v1/track/stream 会按 §4.1 的契约回 206 + Accept-Ranges
@@ -87,8 +104,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 const CDP_PORT = 9223
 /** SYSTEM 模式：主进程的 V8 inspector 端口（托盘 / 媒体键都在主进程里） */
@@ -99,6 +117,8 @@ const ELECTRON = process.platform === 'win32'
 const FAKE_CODE = 'test-access-code'
 const FAKE_USER = 'testuser'
 const FAKE_PASS = 'test-password'
+/** 口令以 sha256 形态上线（客户端负责哈希）。AUTO_LOGIN 拿它对照重启前后两次登录。 */
+const PASS_SHA = createHash('sha256').update(FAKE_PASS).digest('hex')
 const TOKEN = 'test-token-0123456789abcdef0123'
 const SERVER_NAME = 'mock-nas'
 
@@ -175,6 +195,16 @@ const SELF_SIGNED = process.env.SELF_SIGNED === '1'
 const REDIRECT = process.env.REDIRECT === '1'
 
 /**
+ * TRAY=1：后台播放——关窗 / 最小化都收进托盘，音乐不能断。
+ *
+ * 这个功能唯一真正要证明的事是「窗口不在了，声音还在走」。所以每条断言都围着
+ * 同一个观察点：隐藏之后 <audio> 的 currentTime 有没有继续涨，以及用户能不能
+ * 再把它叫回来。窗口藏没藏只能问主进程（渲染进程看不见自己），所以这个模式
+ * 开 --inspect。
+ */
+const TRAY = process.env.TRAY === '1'
+
+/**
  * 设 TASK_B=1 时跑 Phase 2 前置 Task B：收藏 / 历史 / 搜索三个新分区、
  * 侧边栏图标与搜索框、以及「滚到底自动加载」（原来那个「加载更多」按钮已删除）。
  */
@@ -193,6 +223,32 @@ const TASK_B = process.env.TASK_B === '1'
  * 同时把吸顶提示条与无限滚动再验一遍——这一版动的是同一个 CSS 文件与同一个组件。
  */
 const TASK_C = process.env.TASK_C === '1'
+
+/**
+ * DETAIL=1：专辑 / 歌手下钻 + 全屏播放页（歌词）。
+ *
+ * 这两件事在改动之前**根本不存在**：专辑与歌手卡片是纯展示的 <div>（没有 onClick），
+ * 而歌词端点虽然早就登记在 endpoints.ts 里，却没有任何代码调过它。所以这一块
+ * 验的不是「没坏」，而是「新长出来的那条路真的通」。
+ *
+ * 顺带在真实应用里验一次**参数名探测**：mock 把歌手详情的正确参数名设成
+ * 客户端的最后一个候选，必须连着被拒两次才试中（见 mock 里的说明）。
+ */
+const DETAIL = process.env.DETAIL === '1'
+/** P2 回归：详情完整分页播放、取消/失败重试、账号切换清理与警告可见。 */
+const DETAIL_PLAY_ALL = process.env.DETAIL_PLAY_ALL === '1'
+const RESPONSIVE = process.env.RESPONSIVE === '1'
+const QUEUE_OVERLAY = process.env.QUEUE_OVERLAY === '1'
+
+/**
+ * AUTO_LOGIN=1：「记住登录」——关掉应用再打开，不该再看到登录表单。
+ *
+ * 这条断言的核心是**重启**：自动登录只在开机时发生一次，不重启就没有机会发生。
+ * 所以这个模式会杀掉应用、用同一个 profile 再拉起来，而且第二阶段**完全不碰表单**
+ * ——如果那时它自己进了主界面，那只可能是拿磁盘上的凭据登进去的。
+ * 磁盘上那份凭据还必须是密文：直接读 credentials.bin，明文口令/访问码不许出现。
+ */
+const AUTO_LOGIN = process.env.AUTO_LOGIN === '1'
 
 /**
  * Task B 的假数据规模。刻意都不是 PAGE_SIZE 的整数倍：
@@ -382,6 +438,13 @@ const FAKE_PNG = Buffer.from(
 const seen = {
   accessCode: 0, login: 0, sysConfig: 0, trackList: 0, cover: 0,
   cookie: null,
+  /**
+   * AUTO_LOGIN：每次 /access_code_verify 实际收到的访问码（已从 x-access-code
+   * 解开），以及每次登录请求的原始 body。
+   * 重启后必须看到「同一个访问码 + 同一个口令哈希」，否则「它自己登进去了」
+   * 就只是「它自己登进去了」，证明不了用的是存下来的那份凭据。
+   */
+  accessCodes: [], loginBodies: [],
   /** 每次 /track/list 实际收到的 page / size，以及成功时返回的行数 */
   trackPages: [], trackSizes: [], trackReturned: [],
   /** 上游按 coverId 回 404 的次数：证明 R4 的地址确实「解析成功但取不回来」 */
@@ -392,13 +455,23 @@ const seen = {
   albumList: 0, artistList: 0,
   albumPages: [], albumSizes: [], artistPages: [], artistSizes: [],
   /**
+   * DETAIL：详情（点开专辑 / 歌手）与歌词。
+   *
+   * `*Params` 记的是每个端点**实际收到过哪些参数名**：专辑 / 歌手详情的查询
+   * 参数名在这套 API 里没有文档，主进程是逐个候选试出来的（paramProbe.ts）。
+   * 只看返回值分不出「一次就中」和「试错两次才对」，所以把整条序列留证。
+   */
+  albumDetail: 0, albumDetailParams: [], albumDetailPages: [], albumDetailFailed: [],
+  artistDetail: 0, artistDetailParams: [], artistDetailPages: [], artistDetailSlowCompleted: false,
+  lyricList: 0, lyricParams: [],
+  /**
    * Task B：收藏 / 历史 / 搜索。
    *
    * searchQ / searchKeyword 是「参数名陷阱」的取证：真实服务端只认 `q`，
    * 写成 keyword 会返回 code 100002（HTTP 仍是 200），界面上表现为搜索页
    * 静默地什么都没有——极难从 UI 反推。这里把两个名字【都】记下来对照。
    */
-  favoriteList: 0, favoritePages: [], favoriteFailed: [],
+  favoriteList: 0, favoritePages: [], favoriteFailed: [], favoriteWrites: [],
   historyList: 0, historyPages: [], historyFailed: [],
   searchList: 0, searchQ: [], searchKeyword: [], searchPages: [], searchBadRequest: 0,
   /** R1(b)：慢失败的那次曲目请求「发出去了」几次、「失败响应落地了」几次 */
@@ -444,9 +517,16 @@ function fakeTrack(n) {
     audioSpec: {
       bitDepth: 16, sampleRate: 44100, channel: 2, bitrate: 900000,
       codec: 'flac', container: 'flac', duration: 258000, format: 'FLAC',
-      path: '/music/fake.flac', size: 1,
+      path: '/music/fake.flac',
+      // 真实一点的文件大小：界面上这一列写作「124 MB」，给 1 字节会渲染成「1 B」，
+      // 截图里那一列完全看不出是什么。断言要钉的是**格式化结果**，
+      // 所以这个值得是一个能体现「MB 档」的数。
+      size: 124 * 1024 * 1024,
     },
-    isFavorite: false,
+    // 每 3 首里有 1 首是已收藏（n=1 就是）。收藏列是**状态显示**——客户端没有
+    // 写收藏的接口——所以两种形态都得在界面上出现：否则「已收藏」那一支
+    // 既不会被截图看到，也不会被断言钉住。
+    isFavorite: n % 3 === 1,
   }
 }
 
@@ -465,6 +545,50 @@ const favTrack = (n) => relabel(fakeTrack(n), '收藏曲目', 'fav')
 const historyTrack = (n) => relabel(fakeTrack(n), '历史曲目', 'his')
 /** 搜索结果的标题带上查询词：既证明结果来自这次查询，也证明 q 真的传到了上游。 */
 const searchTrack = (n, q) => relabel(fakeTrack(n), `搜索[${q}]`, 'sea')
+
+/** 普通 DETAIL 模式保持小型歌词夹具；P2 模式模拟三页详情。 */
+const ALBUM_DETAIL_TRACKS = DETAIL_PLAY_ALL ? 205 : 3
+const ARTIST_DETAIL_TRACKS = DETAIL_PLAY_ALL ? 205 : 5
+let failNextAlbumDetailPage = DETAIL_PLAY_ALL
+let slowNextAlbumDetailPage = false
+let slowNextArtistDetailPage = false
+
+/**
+ * 详情列表里的曲目：标题与 guid 都带上**被点那个实体**的 guid 尾号。
+ * 于是「点的是第 3 张专辑」和「列出来的是哪张专辑的歌」在断言里能对上——
+ * 忘了传 guid、或者把 guid 传成常量，都会在标题上现形。
+ */
+function detailTrack(label, guid, k) {
+  const tail = String(guid).replace(/^.*?(\d+)$/, '$1')
+  return { ...fakeTrack(k), guid: `${label}-${guid}-${k}`, title: `${label}${tail} 曲目 ${k}` }
+}
+
+/**
+ * 歌词夹具。把 LRC 的几种真实写法**全塞进同一条**：解析器在真实运行中
+ * 只有这一份样本，漏掉哪一种写法都不会有第二次机会被发现。
+ *
+ *   [ar:]/[ti:]/[offset:]   → 元数据行，不能当歌词
+ *                             （当成了，界面上就会多出「测试歌手」这样一行）
+ *   [00:10.00][00:20.00]    → 一行挂两个时间戳，要展开成两行（副歌复用）
+ *   [00:15.00]              → 有时间戳但正文为空（间奏占位），要丢掉
+ *   没有时间戳的一行         → 对不上进度，要丢掉
+ *
+ * 7 行输入 → 5 行歌词，见 LYRIC_LINES。
+ */
+const LRC_FIXTURE = [
+  '[ar:测试歌手]',
+  '[ti:测试曲目]',
+  '[offset:0]',
+  '[00:00.00]第一句',
+  '[00:05.50]第二句',
+  '[00:10.00][00:20.00]副歌（复用）',
+  '[00:15.00]',
+  '这一行没有时间戳',
+  '[00:30.00]最后一句',
+].join('\n')
+
+/** 上面那份 LRC 解析后应有的歌词（顺序即界面顺序）。 */
+const LYRIC_LINES = ['第一句', '第二句', '副歌（复用）', '副歌（复用）', '最后一句']
 
 /** 造一张假专辑。字段形状对齐 @shared/types 的 Album。 */
 function fakeAlbum(n) {
@@ -527,6 +651,15 @@ async function startMockNas(cdnOrigin = null) {
 
     if (url.pathname === '/access_code_verify') {
       seen.accessCode += 1
+      // 访问码走请求头 x-access-code（base64 的 UTF-8），不是 query。
+      // 把它解出来留证：AUTO_LOGIN 要证明**重启之后**用的就是表单里那一个，
+      // 而不是「反正登录成功了」——mock 对任何访问码都回 204，光看成功分不出来。
+      const raw = req.headers['x-access-code']
+      if (typeof raw === 'string') {
+        try { seen.accessCodes.push(Buffer.from(raw, 'base64').toString('utf8')) } catch { seen.accessCodes.push('(解码失败)') }
+      } else {
+        seen.accessCodes.push(null)
+      }
       // 真实服务端：成功 204 且下发 os-access-code
       res.writeHead(204, { 'set-cookie': 'os-access-code=ac123; Path=/' })
       res.end()
@@ -534,13 +667,29 @@ async function startMockNas(cdnOrigin = null) {
     }
     if (url.pathname === '/music/api/v1/user/password-login') {
       seen.login += 1
-      json(res, 200, {
-        code: 0,
-        msg: '',
-        data: {
-          userToken: TOKEN,
-          user: { guid: 'g1', name: FAKE_USER, role: 'admin', lastAccessedAt: null, createdAt: 1, updatedAt: 2 },
-        },
+      // 这个路由要先把请求体听完才能回（其余路由不看 body，所以是同步回的）。
+      // body 里是 username + sha256(password)：AUTO_LOGIN 靠它证明「重启之后
+      // 用的就是表单里存下来的那个口令」，而不是 mock 恰好对谁都放行。
+      let raw = ''
+      req.on('data', (c) => { raw += String(c) })
+      req.on('end', () => {
+        seen.loginBodies.push(raw)
+        let accountName = FAKE_USER
+        if (DETAIL_PLAY_ALL) {
+          try { accountName = JSON.parse(raw).username || FAKE_USER } catch { /* use the stable default */ }
+        }
+        json(res, 200, {
+          code: 0,
+          msg: '',
+          data: {
+            userToken: TOKEN,
+            user: {
+              guid: DETAIL_PLAY_ALL ? accountName : 'g1',
+              name: accountName,
+              role: 'admin', lastAccessedAt: null, createdAt: 1, updatedAt: 2,
+            },
+          },
+        })
       })
       return
     }
@@ -637,6 +786,90 @@ async function startMockNas(cdnOrigin = null) {
       json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_ARTISTS } })
       return
     }
+    // ---- DETAIL：详情（点开专辑 / 歌手之后下钻到的曲目列表）----
+    //
+    // 两个端点的**正确参数名故意不一样**。真实服务端上 album/artist 详情的查询
+    // 参数名没有文档（docs/api-contract.md 只记了 lyric 的 trackGUID 与 search 的 q），
+    // 主进程是逐个候选试出来的（src/main/api/paramProbe.ts）：
+    //   · 专辑只认 albumGUID —— 客户端候选表的**第一个**，走「一次就中」的快路径；
+    //   · 歌手只认 guid      —— 客户端候选表的**最后一个**，必须连着被拒两次才试中。
+    // 参数名写错时回 code 100002 且 HTTP 200，与真实服务端一致：界面上既没有
+    // 错误也没有提示，只是「这张专辑一首歌都没有」——这类静默失败正是它难查的原因。
+    if (url.pathname === '/music/api/v1/track/album-detail/list') {
+      seen.albumDetail += 1
+      seen.albumDetailParams.push([...url.searchParams.keys()].join(','))
+      const guid = url.searchParams.get('albumGUID')
+      if (guid === null) {
+        json(res, 200, { code: 100002, msg: 'invalid arguments', data: null })
+        return
+      }
+      const page = Number(url.searchParams.get('page') ?? '1')
+      const size = Number(url.searchParams.get('size') ?? '0')
+      seen.albumDetailPages.push(page)
+      if (DETAIL_PLAY_ALL && page === 2 && failNextAlbumDetailPage) {
+        failNextAlbumDetailPage = false
+        seen.albumDetailFailed.push(page)
+        // 100002 means "parameter name rejected" to the real endpoint probe, so a
+        // transient 100002 would deliberately trigger another candidate and could heal
+        // itself. Use an HTTP server failure to exercise the playlist retry UI instead.
+        const fail = () => json(res, 503, { code: 500, msg: 'mock 专辑第 2 页瞬断', data: null })
+        if (slowNextAlbumDetailPage) {
+          slowNextAlbumDetailPage = false
+          setTimeout(fail, 700)
+        } else fail()
+        return
+      }
+      const start = (page - 1) * size
+      const list = []
+      for (let k = start + 1; k <= Math.min(start + size, ALBUM_DETAIL_TRACKS); k++) list.push(detailTrack('专辑', guid, k))
+      json(res, 200, { code: 0, msg: '', data: { list, total: ALBUM_DETAIL_TRACKS } })
+      return
+    }
+    if (url.pathname === '/music/api/v1/track/artist-detail/list') {
+      seen.artistDetail += 1
+      seen.artistDetailParams.push([...url.searchParams.keys()].join(','))
+      const guid = url.searchParams.get('guid')
+      if (guid === null) {
+        json(res, 200, { code: 100002, msg: 'invalid arguments', data: null })
+        return
+      }
+      const page = Number(url.searchParams.get('page') ?? '1')
+      const size = Number(url.searchParams.get('size') ?? '0')
+      seen.artistDetailPages.push(page)
+      const start = (page - 1) * size
+      const list = []
+      for (let k = start + 1; k <= Math.min(start + size, ARTIST_DETAIL_TRACKS); k++) list.push(detailTrack('歌手', guid, k))
+      const respond = () => json(res, 200, { code: 0, msg: '', data: { list, total: ARTIST_DETAIL_TRACKS } })
+      if (DETAIL_PLAY_ALL && page === 2 && slowNextArtistDetailPage) {
+        slowNextArtistDetailPage = false
+        setTimeout(() => {
+          seen.artistDetailSlowCompleted = true
+          respond()
+        }, 1500)
+      } else respond()
+      return
+    }
+    // 歌词：参数名是 trackGUID（不是 guid），与 docs/api-contract.md §3.4 一致
+    if (url.pathname === '/music/api/v1/lyric/list') {
+      seen.lyricList += 1
+      seen.lyricParams.push([...url.searchParams.keys()].join(','))
+      if (url.searchParams.get('trackGUID') === null) {
+        json(res, 200, { code: 100002, msg: 'invalid arguments', data: null })
+        return
+      }
+      json(res, 200, {
+        code: 0,
+        msg: '',
+        data: {
+          list: [{
+            guid: 'lyric-1', source: 2, content: LRC_FIXTURE,
+            createdAt: 1, updatedAt: 2, isLRC: true, offset: 0,
+          }],
+          preferred: 'lyric-1',
+        },
+      })
+      return
+    }
     // ---- Task B：收藏 / 播放历史 / 搜索 ----
     if (url.pathname === '/music/api/v1/favorite-track/list') {
       seen.favoriteList += 1
@@ -653,6 +886,12 @@ async function startMockNas(cdnOrigin = null) {
       const list = []
       for (let n = start + 1; n <= Math.min(start + size, TOTAL_FAVORITES); n++) list.push(favTrack(n))
       json(res, 200, { code: 0, msg: '', data: { list, total: TOTAL_FAVORITES } })
+      return
+    }
+    if (url.pathname === '/music/api/v1/favorite-track/create'
+      || url.pathname === '/music/api/v1/favorite-track/delete') {
+      seen.favoriteWrites.push({ method: req.method, path: url.pathname })
+      json(res, 200, { code: 0, msg: '', data: null })
       return
     }
     if (url.pathname === '/music/api/v1/play-history/list') {
@@ -883,6 +1122,45 @@ async function evaluate(wsUrl, expression, { awaitPromise = false, timeoutMs = 2
   return r?.result?.value
 }
 
+/**
+ * 把渲染进程的 window.Audio 包一层，把造出来的元素收进 window.__audioEls。
+ *
+ * 为什么需要：引擎的 <audio> 是 `new Audio()` 造出来的，**不在 DOM 里**，
+ * 所以 `document.querySelector('audio')` 永远返回 null。音量、currentTime、
+ * 「元素到底停了没」这些都没有别的观察点。
+ *
+ * 必须在**播放开始之前**装——patch 之后才 new 出来的元素才会被收进去。
+ * DETAIL 模式第一次写播放页拖动断言时就栽在这里：它在起播之后才去读元素，
+ * 读到的是 null，于是「引擎真的跳了吗」这条断言没有依据可判。
+ *
+ * 顺带记下 HTMLMediaElement.prototype.load 的调用（引擎每次换源必经此处）：
+ * mock 那一侧看不到重复请求时（同一地址、响应可缓存），这是唯一能证明
+ * 「又走了一遍 取地址 → load → play」的地方（R1 里错误态的 ▶ 重试靠它）。
+ *
+ * 幂等：重复调用不会叠第二层包装。
+ */
+async function patchAudioEls(wsUrl) {
+  return evaluate(wsUrl, `(() => {
+    if (window.__audioEls) return true
+    window.__audioEls = []
+    window.__loadCalls = []
+    const Orig = window.Audio
+    function Wrapped(...args) {
+      const el = new Orig(...args)
+      window.__audioEls.push(el)
+      return el
+    }
+    Wrapped.prototype = Orig.prototype
+    window.Audio = Wrapped
+    const origLoad = HTMLMediaElement.prototype.load
+    HTMLMediaElement.prototype.load = function (...args) {
+      window.__loadCalls.push(this.getAttribute('src'))
+      return origLoad.apply(this, args)
+    }
+    return true
+  })()`)
+}
+
 /** 等到渲染进程里的条件成立 */
 function waitFor(wsUrl, expr, ms = 15_000) {
   return evaluate(wsUrl, `(async () => {
@@ -980,12 +1258,17 @@ const SNAPSHOT = `(() => {
       artist: text(rows[0].querySelector('.col-artist')),
       album: text(rows[0].querySelector('.col-album')),
       duration: text(rows[0].querySelector('.col-duration')),
+      // 官方那张表还有三列：大小 / 格式 / 收藏（收藏是只读的状态显示）
+      size: text(rows[0].querySelector('.col-size')),
+      format: text(rows[0].querySelector('.col-format')),
+      favOn: rows[0].querySelector('.col-fav')?.classList.contains('col-fav--on') ?? null,
     } : null,
     second: rows.length > 1 ? {
       index: text(rows[1].querySelector('.col-index')),
       title: text(rows[1].querySelector('.track-title-text')),
       artist: text(rows[1].querySelector('.col-artist')),
       duration: text(rows[1].querySelector('.col-duration')),
+      favOn: rows[1].querySelector('.col-fav')?.classList.contains('col-fav--on') ?? null,
     } : null,
     lastTitle: rows.length ? text(rows[rows.length - 1].querySelector('.track-title-text')) : null,
     coverImgs: document.querySelectorAll('img.cover').length,
@@ -1151,11 +1434,62 @@ async function findPage() {
     await sleep(500)
     try {
       const res = await fetch(`http://127.0.0.1:${CDP_PORT}/json`)
-      const page = (await res.json()).find((t) => t.type === 'page' && t.webSocketDebuggerUrl)
-      if (page) return page
+      // Electron announces its initial about:blank target before loadFile completes.
+      // Attaching during that navigation destroys the Runtime.evaluate context.
+      const page = (await res.json()).find((t) => t.type === 'page'
+        && t.webSocketDebuggerUrl && typeof t.url === 'string' && t.url.startsWith('file://'))
+      if (page) {
+        // The file URL can become visible before Chromium finishes its first navigation.
+        // Wait for a stable document before handing its debugger target to the flow.
+        try {
+          if (await evaluate(page.webSocketDebuggerUrl, 'document.readyState === "complete"', { timeoutMs: 3000 })) return page
+        } catch { /* 仍在首次导航中，下一轮重新读取目标 */ }
+      }
     } catch { /* 还没起来 */ }
   }
   return null
+}
+
+/**
+ * 把被测应用杀掉再用**同一个 profile** 拉起来，返回新页面的 ws 地址。
+ *
+ * 只有 AUTO_LOGIN 用得上：那条断言的全部意义就是「关掉再打开」。
+ * 两处细节不能省：
+ *   ① 等 CDP 端口彻底安静。上一个进程的调试目标会残留一小会儿，直接 findPage
+ *      会拿到**已经死掉**那个页面，后面每次 evaluate 都只会超时。
+ *   ② 重新挂 stdout 收集（媒体键那类自报信息只从 stdout 出来）。
+ */
+async function respawnApp(mws) {
+  const dying = app
+  app = null
+  if (dying && dying.exitCode === null) {
+    // 必须**优雅退出**，而且必须走 app.quit()——也就是托盘菜单「退出」/
+    // 应用菜单「文件 ▸ 退出」最终走的那一句。
+    //
+    // 不能用 kill()。硬杀会让 Chromium 来不及把 profile 里的 `Local State` 落盘，
+    // 而 safeStorage（Windows 走 DPAPI 包装的 OSCrypt 密钥）的密钥就存在那个文件里 ——
+    // 于是刚写下的 credentials.bin 从此再也解不开。这不是猜的，是独立探针复现过的：
+    //   优雅退出 → decryptString 正常；同一个 profile 硬杀 → 同一个 146 字节的文件
+    //   decryptString 直接报 "Error while decrypting the ciphertext"。
+    // 也不能用 window.close()：那已经是「收进托盘继续放」（后台播放），窗口藏起来、
+    // 进程照旧活着——正是这个功能要的行为，于是它不再是退出路径。
+    await evalMain(mws, `require('electron').app.quit(); true`).catch(() => { /* 已经在退 */ })
+    const exited = await Promise.race([
+      new Promise((r) => dying.once('exit', () => r(true))),
+      sleep(10_000).then(() => false),
+    ])
+    // 兜底：万一它没退（例如某个 before-quit 处理器拦下了），至少别把端口占着
+    if (!exited) { try { dying.kill() } catch { /* 已经没了 */ } }
+  }
+  for (let i = 0; i < 40; i++) {
+    await sleep(250)
+    try { await fetch(`http://127.0.0.1:${CDP_PORT}/json`) } catch { break }
+  }
+  app = spawn(ELECTRON, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  app.stdout.on('data', (d) => { appStdout += String(d) })
+  const page = await findPage()
+  if (!page) throw new Error('重启后没找到页面目标')
+  return page.webSocketDebuggerUrl
 }
 
 // ---------- 主进程 inspector（SYSTEM 模式） ----------
@@ -1215,6 +1549,9 @@ const PROBE_INSTALL = `(() => {
   const fs = require('fs')
   const p = globalThis.__fnmusicProbe = {
     tooltips: [], menus: [], trayDestroyed: 0, unregistered: [], quit: null,
+    /* 收进托盘时的气泡。它只影响「用户还能不能找到这个应用」，关掉也不影响播放，
+       所以是记录而不是断言系统真的弹了。 */
+    balloons: [],
     /* R2：主进程的未捕获异常。渲染进程的畸形载荷若能把它顶出来，
        会在 EventEmitter 的监听器里抛——没有 try/catch 也没有 Result 兜底。 */
     errors: [],
@@ -1225,6 +1562,10 @@ const PROBE_INSTALL = `(() => {
   const origTip = Tray.prototype.setToolTip
   Tray.prototype.setToolTip = function (text) {
     p.tooltips.push(text)
+    /* 托盘实例在 Electron 里无法枚举（没有 Tray.getAllTrays 这类 API），
+       但每个原型方法里的 this 就是它。留一个引用出来，验证「单击托盘图标」
+       这条真实入口时才有东西可点——否则只能点菜单项，单击那条路没人走。 */
+    globalThis.__fnmusicTray = this
     return origTip.call(this, text)
   }
   const origMenu = Tray.prototype.setContextMenu
@@ -1237,6 +1578,13 @@ const PROBE_INSTALL = `(() => {
   Tray.prototype.destroy = function () {
     p.trayDestroyed += 1
     return origDestroy.call(this)
+  }
+  if (typeof Tray.prototype.displayBalloon === 'function') {
+    const origBalloon = Tray.prototype.displayBalloon
+    Tray.prototype.displayBalloon = function (options) {
+      p.balloons.push(options)
+      return origBalloon.call(this, options)
+    }
   }
   const origUnregister = globalShortcut.unregister
   globalShortcut.unregister = function (acc) {
@@ -1328,8 +1676,47 @@ if (SYSTEM) console.log(`媒体键占用进程: ${JSON.stringify(holderResult)}�
 
 const appArgs = ['.', `--remote-debugging-port=${CDP_PORT}`]
 // 托盘与媒体键在主进程里，渲染进程的 CDP 照不到——SYSTEM 模式额外开主进程 inspector
-if (SYSTEM || SELF_SIGNED || TASK_C) appArgs.push(`--inspect=${INSPECT_PORT}`)
-const app = spawn(ELECTRON, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+// TRAY 要问主进程「窗口藏了没」；AUTO_LOGIN 要一条真正的退出路径
+// （关窗已经变成「收进托盘」，不再是退出）。
+if (SYSTEM || SELF_SIGNED || TASK_C || TRAY || AUTO_LOGIN) appArgs.push(`--inspect=${INSPECT_PORT}`)
+// **必须**给被测应用一个隔离的 profile。
+//
+// 不给 --user-data-dir 时，app.getPath('userData') 就是真实的 %APPDATA%/fnmusic，
+// 于是每跑一次 e2e 都会：① 把用户已保存的 origin/username 覆盖成 mock 的
+// （登录成功即持久化，见 src/main/app.ts）；② 被登出流程清掉。
+// 这条真的踩过：13 个模式跑完之后，真实 profile 里的服务器地址与访问码没了。
+// 探针输出目录本来就整个是 gitignore 的，放这里正好一起清。
+const requestedUserData = process.env.FNMUSIC_E2E_USER_DATA
+const E2E_USER_DATA = requestedUserData ? resolve(requestedUserData) : join(PROBE_DIR, 'e2e-user-data')
+// 每次运行都从**空 profile** 开始。
+//
+// 「记住登录」之后 credentials.bin 会跨运行留在这个目录里，于是下一次运行
+// 连表单都不用填就进了主界面 —— 而各个模式的第一句断言恰恰是「登录卡片已渲染」。
+// 那条耦合不是被测代码的问题，是夹具不干净：一次运行的状态不该影响下一次。
+// （AUTO_LOGIN 模式要的「重启后还记得」发生在**同一次运行内部**，不受影响。）
+if (requestedUserData) {
+  const probeRoot = resolve(PROBE_DIR)
+  const profileName = basename(E2E_USER_DATA)
+  if (dirname(E2E_USER_DATA).toLowerCase() !== probeRoot.toLowerCase()
+    || !profileName.startsWith('e2e-ephemeral-')
+    || existsSync(E2E_USER_DATA)) {
+    throw new Error('FNMUSIC_E2E_USER_DATA must name a new e2e-ephemeral-* profile directly under probe-output')
+  }
+} else {
+  rmSync(E2E_USER_DATA, { recursive: true, force: true })
+}
+if (DETAIL_PLAY_ALL) {
+  if (!requestedUserData) {
+    throw new Error('DETAIL_PLAY_ALL requires a new FNMUSIC_E2E_USER_DATA path under probe-output')
+  }
+  // 让真实 Electron 凭据存储的临时文件 rename 命中一个目录：旧记录读取失败按空记录处理，
+  // 新记录保存失败后必须把固定 warning 展示在已登录与登出后的表单中。只在已通过
+  // e2e-ephemeral 路径校验的 profile 内创建，不触碰用户 profile。
+  mkdirSync(E2E_USER_DATA, { recursive: true })
+  mkdirSync(join(E2E_USER_DATA, 'credentials.bin'))
+}
+appArgs.push(`--user-data-dir=${E2E_USER_DATA}`)
+let app = spawn(ELECTRON, appArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
 
 /** 主进程的 stdout：应用会在这里报告媒体键的注册结果 */
 let appStdout = ''
@@ -1358,6 +1745,11 @@ async function finishMode(verdict) {
   }
   if (seen.albumList) console.log(`album/list 的 page 参数: ${JSON.stringify(seen.albumPages)} size: ${JSON.stringify(seen.albumSizes)}`)
   if (seen.artistList) console.log(`artist/list 的 page 参数: ${JSON.stringify(seen.artistPages)} size: ${JSON.stringify(seen.artistSizes)}`)
+  if (seen.albumDetail || seen.artistDetail || seen.lyricList) {
+    console.log(`详情端点收到的参数名序列（专辑）: ${JSON.stringify(seen.albumDetailParams)}`)
+    console.log(`详情端点收到的参数名序列（歌手）: ${JSON.stringify(seen.artistDetailParams)}`)
+    console.log(`lyric/list 调用 ${seen.lyricList} 次，收到的参数名: ${JSON.stringify(seen.lyricParams)}`)
+  }
   if (seen.streamRequests.length) {
     console.log('\nmock 收到的 /track/stream 请求序列（guid + 原样的 Range 头）:')
     seen.streamRequests.forEach((r, i) => {
@@ -1369,7 +1761,7 @@ async function finishMode(verdict) {
       console.log(`  #${i + 1} ${s.status} ${s.guid} bytes ${s.start}-${s.end}/${s.total}`)
     })
   }
-  try { app.kill() } catch { /* 已退出 */ }
+  try { app?.kill() } catch { /* 已退出 */ }
   killKeyHolder()
   await new Promise((r) => server.close(r))
   if (cdn) await new Promise((r) => cdn.server.close(r))
@@ -1380,6 +1772,7 @@ let ok = false
 try {
   const page = await findPage()
   if (!page) throw new Error('未找到页面目标')
+  console.log(`Electron 页面目标: ${page.url}`)
   const ws = page.webSocketDebuggerUrl
 
   // 等 React 挂载
@@ -1441,6 +1834,308 @@ try {
   // 等主界面出现
   const transitioned = await waitFor(ws, `!document.querySelector('.login-card')`, 12000)
   assert('登录后离开登录页', transitioned === true)
+
+  if (QUEUE_OVERLAY) {
+    await cdp(ws, 'Emulation.setDeviceMetricsOverride', {
+      width: 1440, height: 1200, deviceScaleFactor: 1, mobile: false,
+    })
+    const firstPage = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`队列遮罩检查前置：首屏曲目加载 ${PAGE_SIZE} 行`, firstPage === true)
+
+    const clickAt = async (x, y, clickCount = 1) => {
+      await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+      await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount })
+      await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount })
+    }
+    const doubleClickAt = async (x, y) => {
+      await clickAt(x, y, 1)
+      await sleep(90)
+      await clickAt(x, y, 2)
+    }
+    const rectOf = async (expression) => evaluate(ws, `(() => {
+      const el = ${expression}
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+    })()`)
+    const hit = async ({ x, y }) => evaluate(ws,
+      '(() => { const el = document.elementFromPoint(' + x + ', ' + y + '); return {' +
+      ' overlay: !!el?.closest(".queue-overlay"),' +
+      ' panel: !!el?.closest(".queue-panel"),' +
+      ' className: typeof el?.className === "string" ? el.className : el?.tagName ?? null' +
+      ' } })()')
+
+    const first = await evaluate(ws, `(() => {
+      const row = document.querySelectorAll('.track-row:not(.track-row--head)')[0]
+      const r = row?.getBoundingClientRect()
+      return row && r ? {
+        title: row.querySelector('.track-title-text')?.textContent.trim(),
+        x: r.left + 60,
+        y: r.top + r.height / 2,
+      } : null
+    })()`)
+    assert('曲库首行可见并能读取标题和鼠标坐标', first !== null, first)
+    if (!first) await finishMode('播放队列遮罩鼠标命中测试')
+
+    await doubleClickAt(first.x, first.y)
+    const started = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === ${JSON.stringify(first.title)}`, 10_000)
+    assert('通过真实鼠标双击首行开始播放', started === true, first.title)
+
+    const queueToggle = await rectOf('document.querySelector(".player-queue-toggle")')
+    assert('播放栏队列按钮可见', queueToggle !== null, queueToggle)
+    if (!queueToggle) await finishMode('播放队列遮罩鼠标命中测试')
+    await clickAt(queueToggle.x, queueToggle.y)
+    const queueOpened = await waitFor(ws, `document.querySelector('.queue-overlay') !== null && document.querySelector('.queue-panel') !== null`, 5_000)
+    assert('队列按钮打开模态遮罩和面板', queueOpened === true)
+
+    const before = await evaluate(ws, `(() => ({
+      title: document.querySelector('.player-title')?.textContent.trim() ?? null,
+      activeNav: document.querySelector('.sidebar-item--active')?.textContent.trim() ?? null,
+      rowCount: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+    }))()`)
+    const backgroundRow = await evaluate(ws, `(() => {
+      const row = document.querySelectorAll('.track-row:not(.track-row--head)')[2]
+      const r = row?.getBoundingClientRect()
+      return row && r ? { title: row.querySelector('.track-title-text')?.textContent.trim(), x: r.left + 60, y: r.top + r.height / 2 } : null
+    })()`)
+    assert('遮罩外有可见的另一首背景曲目', backgroundRow !== null && backgroundRow.title !== before.title, backgroundRow)
+    if (!backgroundRow) await finishMode('播放队列遮罩鼠标命中测试')
+
+    const rowHit = await hit(backgroundRow)
+    assert('浏览器 hit-test 显示背景双击坐标命中遮罩', rowHit.overlay === true && rowHit.panel === false, rowHit)
+    await doubleClickAt(backgroundRow.x, backgroundRow.y)
+    await sleep(150)
+    const afterDbl = await evaluate(ws, `(() => ({
+      open: !!document.querySelector('.queue-overlay'),
+      title: document.querySelector('.player-title')?.textContent.trim() ?? null,
+      activeNav: document.querySelector('.sidebar-item--active')?.textContent.trim() ?? null,
+    }))()`)
+    assert('遮罩模态期间双击背景曲目不关闭队列、不改变正在播放曲目',
+      afterDbl.open && afterDbl.title === before.title, afterDbl)
+    assert('遮罩模态期间双击背景曲目不切换导航', afterDbl.activeNav === before.activeNav, afterDbl.activeNav)
+
+    const favorite = await evaluate(ws, `(() => {
+      const row = document.querySelectorAll('.track-row:not(.track-row--head)')[0]
+      const el = row?.querySelector('.favorite-toggle')
+      const r = el?.getBoundingClientRect()
+      return el && r ? { pressed: el.getAttribute('aria-pressed'), x: r.left + r.width / 2, y: r.top + r.height / 2 } : null
+    })()`)
+    assert('背景收藏按钮坐标可见', favorite !== null, favorite)
+    if (!favorite) await finishMode('播放队列遮罩鼠标命中测试')
+    const favoriteHit = await hit(favorite)
+    assert('浏览器 hit-test 显示背景收藏按钮命中遮罩', favoriteHit.overlay === true && favoriteHit.panel === false, favoriteHit)
+    const favoriteWritesBefore = seen.favoriteWrites.length
+    await clickAt(favorite.x, favorite.y)
+    await sleep(200)
+    const favoriteAfter = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)')[0]?.querySelector('.favorite-toggle')?.getAttribute('aria-pressed') ?? null`)
+    assert('遮罩模态期间点击背景收藏不会变更状态或发收藏请求',
+      favoriteAfter === favorite.pressed && seen.favoriteWrites.length === favoriteWritesBefore,
+      { before: favorite.pressed, after: favoriteAfter, writes: seen.favoriteWrites.length - favoriteWritesBefore })
+
+    const albumNav = await rectOf('Array.from(document.querySelectorAll(".sidebar-item")).find((el) => el.textContent.trim() === "专辑")')
+    assert('侧栏专辑导航按钮可见', albumNav !== null, albumNav)
+    if (!albumNav) await finishMode('播放队列遮罩鼠标命中测试')
+    const navHit = await hit(albumNav)
+    assert('浏览器 hit-test 显示背景导航坐标命中遮罩', navHit.overlay === true && navHit.panel === false, navHit)
+    await clickAt(albumNav.x, albumNav.y)
+    await sleep(150)
+    const navAfter = await evaluate(ws, `({
+      open: !!document.querySelector('.queue-overlay'),
+      active: document.querySelector('.sidebar-item--active')?.textContent.trim() ?? null,
+    })`)
+    assert('遮罩模态期间点击背景导航不会关闭队列或切换分区',
+      navAfter.open && navAfter.active === before.activeNav, navAfter)
+
+    // 两次点击刻意相隔超过常见双击窗口，验证遮罩全程拦截指针事件。
+    await clickAt(backgroundRow.x, backgroundRow.y)
+    await sleep(700)
+    await clickAt(backgroundRow.x, backgroundRow.y)
+    await sleep(150)
+    const afterSpacedClicks = await evaluate(ws, `({
+      open: !!document.querySelector('.queue-overlay'),
+      title: document.querySelector('.player-title')?.textContent.trim() ?? null,
+      active: document.querySelector('.sidebar-item--active')?.textContent.trim() ?? null,
+    })`)
+    assert('间隔点击背景曲目仍被遮罩拦截',
+      afterSpacedClicks.open && afterSpacedClicks.title === before.title && afterSpacedClicks.active === before.activeNav,
+      afterSpacedClicks)
+
+    const queueItem = await rectOf('document.querySelectorAll(".queue-item-play")[1]')
+    const secondQueueTitle = await evaluate(ws, `document.querySelectorAll('.queue-item-title')[1]?.textContent.trim() ?? null`)
+    assert('队列有可播放的下一首', queueItem !== null && secondQueueTitle !== null, secondQueueTitle)
+    if (!queueItem) await finishMode('播放队列遮罩鼠标命中测试')
+    await clickAt(queueItem.x, queueItem.y)
+    const secondPlaying = await waitFor(ws, `document.querySelector('.player-title')?.textContent.trim() === ${JSON.stringify(secondQueueTitle)}`, 10_000)
+    const queueClosedAfterPlay = await waitFor(ws, `document.querySelector('.queue-overlay') === null`, 5_000)
+    assert('点击面板内歌曲切换为当前曲目，并按现有行为关闭队列',
+      secondPlaying && queueClosedAfterPlay, { title: secondQueueTitle, queueClosedAfterPlay })
+
+    const reopenForEditing = await rectOf('document.querySelector(".player-queue-toggle")')
+    if (!reopenForEditing) await finishMode('播放队列遮罩鼠标命中测试')
+    await clickAt(reopenForEditing.x, reopenForEditing.y)
+    const reopened = await waitFor(ws, `document.querySelector('.queue-overlay') !== null`, 5_000)
+    assert('重新打开队列后保留刚才的播放队列', reopened === true)
+
+    const beforeRemove = await evaluate(ws, `document.querySelectorAll('.queue-item').length`)
+    const removeNext = await rectOf('document.querySelector(".queue-item-remove")')
+    assert('下一首之后有待播曲目和移除按钮', removeNext !== null && beforeRemove > 2, { count: beforeRemove, removeNext })
+    if (!removeNext) await finishMode('播放队列遮罩鼠标命中测试')
+    await clickAt(removeNext.x, removeNext.y)
+    const afterRemove = await waitFor(ws, `document.querySelectorAll('.queue-item').length === ${beforeRemove - 1}`, 5_000)
+    assert('面板内移除待播曲目成功且不关闭队列',
+      afterRemove && await evaluate(ws, `!!document.querySelector('.queue-overlay')`), beforeRemove)
+
+    const clearUpcoming = await rectOf('document.querySelector(".queue-clear")')
+    assert('清空待播按钮可见', clearUpcoming !== null, clearUpcoming)
+    if (!clearUpcoming) await finishMode('播放队列遮罩鼠标命中测试')
+    await clickAt(clearUpcoming.x, clearUpcoming.y)
+    const cleared = await waitFor(ws, `document.querySelectorAll('.queue-item').length === 2 && document.querySelector('.queue-clear')?.disabled === true`, 5_000)
+    assert('面板内清空待播曲目成功且队列仍打开',
+      cleared && await evaluate(ws, `!!document.querySelector('.queue-overlay')`),
+      await evaluate(ws, `({ count: document.querySelectorAll('.queue-item').length, disabled: document.querySelector('.queue-clear')?.disabled ?? null })`))
+
+    const closeButton = await rectOf('document.querySelector(".queue-close")')
+    assert('队列关闭按钮可见', closeButton !== null, closeButton)
+    if (!closeButton) await finishMode('播放队列遮罩鼠标命中测试')
+    await clickAt(closeButton.x, closeButton.y)
+    const closedByButton = await waitFor(ws, `document.querySelector('.queue-overlay') === null`, 5_000)
+    const focusAfterButton = await evaluate(ws, `document.activeElement?.classList.contains('player-queue-toggle') ?? false`)
+    assert('点击关闭后遮罩立即卸载并恢复焦点到队列按钮',
+      closedByButton && focusAfterButton, { closedByButton, focusAfterButton })
+
+    const queueToggleAgain = await rectOf('document.querySelector(".player-queue-toggle")')
+    if (!queueToggleAgain) await finishMode('播放队列遮罩鼠标命中测试')
+    await clickAt(queueToggleAgain.x, queueToggleAgain.y)
+    await waitFor(ws, `document.querySelector('.queue-overlay') !== null`, 5_000)
+    await cdp(ws, 'Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+    })
+    await cdp(ws, 'Input.dispatchKeyEvent', {
+      type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+    })
+    const closedByEscape = await waitFor(ws, `document.querySelector('.queue-overlay') === null`, 5_000)
+    const focusAfterEscape = await evaluate(ws, `document.activeElement?.classList.contains('player-queue-toggle') ?? false`)
+    assert('Escape 关闭队列、移除遮罩并恢复焦点', closedByEscape && focusAfterEscape, { closedByEscape, focusAfterEscape })
+
+    await finishMode('播放队列模态遮罩真实鼠标 hit-test、队列操作及关闭焦点检查')
+  }
+
+  if (RESPONSIVE) {
+    const firstPage = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`响应式检查前置：首屏曲目加载 ${PAGE_SIZE} 行`, firstPage === true)
+    await evaluate(ws, `(() => {
+      document.querySelector('.track-row:not(.track-row--head)')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const playerReady = await waitFor(ws, `document.querySelector('.player-bar') !== null`, 5_000)
+    assert('双击曲目后播放栏出现', playerReady === true)
+    await evaluate(ws, `document.querySelector('.player-queue-toggle')?.click(); true`)
+    const queueReady = await waitFor(ws, `document.querySelector('.queue-panel') !== null`, 5_000)
+    assert('播放队列能打开', queueReady === true)
+
+    const viewports = [
+      [3840, 2160], [3072, 1728], [2560, 1440], [1920, 1080],
+      [1707, 960], [1280, 720], [940, 529], [1707, 680],
+    ]
+    console.log('\nCSS viewport 响应式检查（deviceScaleFactor=1 模拟；不代表真实 Windows DPI）：')
+    for (const [width, height] of viewports) {
+      await cdp(ws, 'Emulation.setDeviceMetricsOverride', {
+        width, height, deviceScaleFactor: 1, mobile: false,
+      })
+      await sleep(100)
+      const sample = await evaluate(ws, `(() => {
+        const box = (el) => {
+          if (!el) return null
+          const r = el.getBoundingClientRect()
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+        }
+        const names = ['col-index', 'col-title', 'col-album', 'col-fav', 'col-duration', 'col-size', 'col-format']
+        const head = document.querySelector('.track-row--head')
+        const row = document.querySelector('.track-row:not(.track-row--head)')
+        const alignment = names.map((name) => {
+          const h = head?.querySelector('.' + name)
+          const d = row?.querySelector('.' + name)
+          if (!h || !d) return { name, missing: true }
+          const hidden = getComputedStyle(h).display === 'none' && getComputedStyle(d).display === 'none'
+          const hr = h.getBoundingClientRect()
+          const dr = d.getBoundingClientRect()
+          return { name, hidden, leftDelta: Math.abs(hr.left - dr.left), widthDelta: Math.abs(hr.width - dr.width) }
+        })
+        const bar = document.querySelector('.player-bar')
+        const queue = document.querySelector('.queue-panel')
+        const area = document.querySelector('.content-area')
+        return {
+          viewport: { width: innerWidth, height: innerHeight },
+          documentWidth: document.documentElement.scrollWidth,
+          alignment,
+          player: box(bar),
+          queue: box(queue),
+          content: box(area),
+          trackRows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        }
+      })()`)
+      const aligned = sample.alignment.every((item) => item.missing === true
+        || item.hidden === true
+        || (item.leftDelta <= 1 && item.widthDelta <= 1))
+      const playerInside = sample.player !== null
+        && sample.player.left >= -1 && sample.player.right <= width + 1
+        && sample.player.top >= -1 && sample.player.bottom <= height + 1
+      const queueInside = sample.queue !== null
+        && sample.queue.left >= -1 && sample.queue.right <= width + 1
+        && sample.queue.top >= -1 && sample.queue.bottom <= height + 1
+        && sample.queue.bottom <= sample.player.top
+      console.log(`  ${width}×${height}: ${JSON.stringify(sample)}`)
+      assert(`${width}×${height} CSS viewport 实际生效`, sample.viewport.width === width && sample.viewport.height === height, sample.viewport)
+      assert(`${width}×${height} 文档无横向溢出`, sample.documentWidth <= width, sample.documentWidth)
+      assert(`${width}×${height} 表头与数据列对齐`, aligned, sample.alignment)
+      assert(`${width}×${height} 播放栏在视口内`, playerInside, sample.player)
+      assert(`${width}×${height} 队列在视口内且位于播放栏上方`, queueInside, { queue: sample.queue, player: sample.player })
+
+      if ((width === 3840 && height === 2160) || (width === 1280 && height === 720)) {
+        const screenshotDir = process.env.FNMUSIC_RESPONSIVE_SCREENSHOT_DIR || 'probe-output'
+        mkdirSync(screenshotDir, { recursive: true })
+        const screenshot = await cdp(ws, 'Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
+        writeFileSync(join(screenshotDir, `responsive-${width}x${height}.png`), Buffer.from(screenshot.data, 'base64'))
+      }
+    }
+
+    await evaluate(ws, `document.querySelector('.player-queue-toggle')?.click(); true`)
+    const currentRows = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
+    const totalRows = TOTAL_TRACKS
+    console.log(`\n滚动到曲库末行并检查播放器遮挡：初始行数 ${currentRows}，总数 ${totalRows}`)
+    for (let guard = 0; guard < Math.ceil(totalRows / PAGE_SIZE) + 2; guard++) {
+      const before = await evaluate(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length`)
+      if (before >= totalRows) break
+      await evaluate(ws, `(() => { const area = document.querySelector('.content-area'); area.scrollTop = area.scrollHeight; return area.scrollTop })()`)
+      await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length > ${before}`, 5_000)
+    }
+    await evaluate(ws, `(() => { const area = document.querySelector('.content-area'); area.scrollTop = area.scrollHeight; return area.scrollTop })()`)
+    await sleep(100)
+    const bottom = await evaluate(ws, `(() => {
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const last = rows[rows.length - 1]
+      const area = document.querySelector('.content-area')
+      const player = document.querySelector('.player-bar')
+      const lastRect = last?.getBoundingClientRect()
+      const areaRect = area?.getBoundingClientRect()
+      const playerRect = player?.getBoundingClientRect()
+      return {
+        count: rows.length,
+        scrollTop: area?.scrollTop ?? 0,
+        scrollHeight: area?.scrollHeight ?? 0,
+        clientHeight: area?.clientHeight ?? 0,
+        lastBottom: lastRect?.bottom ?? null,
+        areaBottom: areaRect?.bottom ?? null,
+        playerTop: playerRect?.top ?? null,
+      }
+    })()`)
+    console.log(`末行现场: ${JSON.stringify(bottom)}`)
+    assert(`滚动加载到曲库末行（${totalRows} 首）`, bottom.count === totalRows, bottom.count)
+    assert('内容区底部可以到达', bottom.scrollTop > 0 && bottom.scrollHeight > bottom.clientHeight, bottom)
+    assert('末行滚到底后仍完整露在播放器上方', typeof bottom.lastBottom === 'number'
+      && typeof bottom.playerTop === 'number' && bottom.lastBottom <= bottom.playerTop - 4, bottom)
+    await finishMode('响应式 CSS viewport 检查：3840 至 940 无文档横向溢出，列对齐，播放栏/队列可见，末行不被播放器遮挡')
+  }
 
   // ---- 自签 HTTPS（终审 Critical 的回归网）----
   if (SELF_SIGNED) {
@@ -1566,7 +2261,8 @@ try {
     assert('R5：aria-current 与视觉的 active 类同步',
       shell.sidebarItems.every((i) => i.active === (i.ariaCurrent === 'page')),
       shell.sidebarItems)
-    assert('侧边栏宽 200px', shell.barBox?.w === 200, shell.barBox)
+    // 官方导航栏 240px（Semi navigation 的默认宽度）。上一版是 200px。
+    assert('侧边栏宽 240px（官方 Semi navigation 宽度）', shell.barBox?.w === 240, shell.barBox)
     assert('侧边栏底部显示「testuser @ mock-nas」', shell.server === `${FAKE_USER} @ ${SERVER_NAME}`, shell.server)
     assert('服务器文案的 title 为服务器名（截断时仍可读）', shell.serverTitle === SERVER_NAME, shell.serverTitle)
     assert('存在「退出登录」控件', shell.logoutText === '退出登录', shell.logoutText)
@@ -1611,6 +2307,10 @@ try {
           meta: text(cards[0].querySelector('.album-meta')),
           imgSrc: cards[0].querySelector('img.cover')?.getAttribute('src') ?? null,
           imgBox: (() => { const r = cards[0].querySelector('img.cover').getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } })(),
+          // 封面是 fluid 的（按列宽铺满卡片），所以「多大」这件事得连着
+          // 卡片宽度一起看：断言要求封面宽度 == 卡片宽度，即真的填满了。
+          cardBox: (() => { const r = cards[0].getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } })(),
+          artBox: (() => { const r = cards[0].querySelector('.album-card-art').getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } })(),
         } : null,
         lastCardName: cards.length ? text(cards[cards.length - 1].querySelector('.album-name')) : null,
         coverImgs: document.querySelectorAll('img.cover').length,
@@ -1643,7 +2343,15 @@ try {
     assert('曲目数来自 trackCount（首张 3 首）', albums.firstCard?.meta === '3 首', albums.firstCard?.meta)
     assert(`有封面的 ${albumCovers} 张渲染为缩略图且真的加载成功`, albums.coverImgs === albumCovers && albums.brokenImgs === 0, `${albums.coverImgs} broken=${albums.brokenImgs}`)
     assert(`无封面的 ${NO_COVER_ALBUMS} 张渲染为占位块`, albums.coverPlaceholders === NO_COVER_ALBUMS, albums.coverPlaceholders)
-    assert('封面为 160×160', albums.firstCard?.imgBox?.w === 160 && albums.firstCard?.imgBox?.h === 160, albums.firstCard?.imgBox)
+    // 封面是 **fluid** 的：卡片宽度由栅格决定（auto-fill + minmax(150px, 1fr)），
+    // 封面按 1:1 铺满卡片。所以「尺寸」这条要连着卡片宽度一起断：
+    // 封面必须与卡片同宽（真的填满），必须是正方形，且不小于 150px 的下限。
+    // 上一版钉的是死值 160/150——那个数在 fluid 布局里没有再出现的理由。
+    assert('封面铺满卡片且是正方形（≥150px 下限）',
+      albums.firstCard?.imgBox?.w === albums.firstCard?.cardBox?.w
+      && albums.firstCard?.imgBox?.w === albums.firstCard?.imgBox?.h
+      && (albums.firstCard?.imgBox?.w ?? 0) >= 150,
+      `img=${JSON.stringify(albums.firstCard?.imgBox)} card=${JSON.stringify(albums.firstCard?.cardBox)}`)
     assert('封面地址走本地代理（127.0.0.1，不是 mock 服务端）',
       (() => { const s = albums.firstCard?.imgSrc; if (!s) return false; const u = new URL(s); return u.hostname === '127.0.0.1' && u.origin !== mockOrigin })() === true,
       albums.firstCard?.imgSrc)
@@ -2064,6 +2772,12 @@ try {
         searchBoxPresent: !!box,
         searchBoxTop: top(box),
         navTop: top(nav),
+        // 搜索框现在长在**内容列的顶栏**里（官方那样），不在侧边栏里。
+        // 这两项直接问「它的祖先是谁」，不靠坐标推断。
+        searchBoxInSidebar: !!box?.closest('.sidebar'),
+        searchBoxInTopbar: !!box?.closest('.topbar'),
+        sidebarRight: Math.round(document.querySelector('.sidebar').getBoundingClientRect().right),
+        searchBoxLeft: box ? Math.round(box.getBoundingClientRect().left) : null,
         searchPlaceholder: document.querySelector('.search-input')?.getAttribute('placeholder') ?? null,
         searchAriaLabel: document.querySelector('.search-input')?.getAttribute('aria-label') ?? null,
         server: document.querySelector('.sidebar-server')?.textContent.trim() ?? null,
@@ -2079,10 +2793,17 @@ try {
       JSON.stringify(shellB.labels) === JSON.stringify(['全部曲目', '专辑', '艺术家', '我的收藏', '播放历史']), shellB.labels)
     assert('每一栏都带内联 SVG 图标（没有引入图标依赖）', shellB.iconCount === 5, shellB.iconCount)
     assert('图标不进 textContent（按文案定位侧边栏项仍然可行）', !shellB.labels.some(l => l.includes('svg')), shellB.labels)
-    assert('侧边栏顶部是搜索框，且在五栏之上', shellB.searchBoxPresent === true && shellB.searchBoxTop < shellB.navTop, `${shellB.searchBoxTop} < ${shellB.navTop}`)
+    // 官方把搜索做成内容列顶部的胶囊，不在侧边栏里；侧边栏顶部只有品牌。
+    // 所以这里改问「它在不在顶栏、在不在侧边栏的右边」，而不是「在不在侧边栏顶部」。
+    assert('搜索框在内容列顶栏里、不在侧边栏里（官方布局）',
+      shellB.searchBoxPresent === true && shellB.searchBoxInTopbar === true && shellB.searchBoxInSidebar === false,
+      `${shellB.searchBoxInTopbar}/${shellB.searchBoxInSidebar}`)
+    assert('搜索框在侧边栏右侧（两个区域没有重叠）',
+      shellB.searchBoxLeft !== null && shellB.searchBoxLeft >= shellB.sidebarRight,
+      `${shellB.searchBoxLeft} >= ${shellB.sidebarRight}`)
     assert('搜索框有 placeholder 与 aria-label', shellB.searchPlaceholder === '搜索曲目…' && shellB.searchAriaLabel === '搜索曲目', `${shellB.searchPlaceholder}/${shellB.searchAriaLabel}`)
     assert('底部仍是「用户 @ 服务器」与「退出登录」', shellB.server === `${FAKE_USER} @ ${SERVER_NAME}` && shellB.logoutText === '退出登录', `${shellB.server} / ${shellB.logoutText}`)
-    assert('侧边栏宽度仍是 200px（搜索框没有被撑开）', shellB.sidebarWidth === 200, shellB.sidebarWidth)
+    assert('侧边栏宽度是 240px（官方导航宽度，搜索框搬走后没有被撑开）', shellB.sidebarWidth === 240, shellB.sidebarWidth)
     assert('渲染进程 localStorage / sessionStorage 为空', shellB.storageKeys === 0, shellB.storageKeys)
 
     // ---- 2. 我的收藏：自己的列表 + 滚到底自动翻页 ----
@@ -2339,6 +3060,705 @@ try {
   }
 
   // ======================================================================
+  // DETAIL_PLAY_ALL：真实 Electron 页面里的三页完整播放、错误重试、取消、
+  // 会话切换清理与凭据 warning。所有服务端响应来自本文件的 loopback mock。
+  // ======================================================================
+  if (DETAIL_PLAY_ALL) {
+    const rowsReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert(`前置：mock 曲库首屏渲染 ${PAGE_SIZE} 首`, rowsReady === true)
+    const loggedInWarning = await waitFor(ws, `document.querySelector('.credential-warning[role="alert"]') !== null`, 8000)
+    const warningText = await evaluate(ws, `document.querySelector('.credential-warning[role="alert"]')?.textContent.trim() ?? null`)
+    assert('第一次 mock 登录后，保存失败 warning 在已登录界面可见且不暴露原始系统错误',
+      loggedInWarning === true && typeof warningText === 'string' && warningText.includes('登录偏好未能保存'), warningText)
+
+    const readQueue = async () => {
+      await evaluate(ws, `(() => {
+        if (!document.querySelector('.queue-panel')) document.querySelector('.player-queue-toggle')?.click()
+        return true
+      })()`)
+      const panelReady = await waitFor(ws, `document.querySelector('.queue-panel') !== null`, 5000)
+      if (!panelReady) return null
+      return evaluate(ws, `(() => {
+        const titles = [...document.querySelectorAll('.queue-item-title')].map((el) => el.textContent.trim())
+        return {
+          count: document.querySelectorAll('.queue-item').length,
+          header: document.querySelector('.queue-panel-header span')?.textContent.trim() ?? null,
+          titles,
+          current: document.querySelector('.queue-item--current .queue-item-title')?.textContent.trim() ?? null,
+        }
+      })()`)
+    }
+    const closeQueue = async () => {
+      await evaluate(ws, `document.querySelector('.queue-close')?.click(); true`)
+      await waitFor(ws, `document.querySelector('.queue-panel') === null`, 5000)
+    }
+
+    // ---- 专辑：page 2 失败后从失败页重试，按顺序补足 205 首 ----
+    await clickNav(ws, '专辑')
+    const albumGrid = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS}`, 12_000)
+    assert(`前置：专辑网格渲染 ${TOTAL_ALBUMS} 张`, albumGrid === true)
+    await evaluate(ws, `document.querySelectorAll('.album-card')[2].click(); true`)
+    const albumPageOne = await waitFor(ws, `
+      document.querySelector('.view-header--detail h2')?.textContent.trim() === '测试专辑 03'
+      && document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}
+      && document.querySelector('.view-count')?.textContent.trim() === '205 首'`, 15_000)
+    assert('专辑详情首屏只载入 100 首，且总数显示 205 首', albumPageOne === true)
+    const albumBeforePlayAll = await evaluate(ws, `(() => {
+      const root = document.querySelector('.content-area')
+      const sentinel = document.querySelector('.list-sentinel')
+      const box = sentinel?.getBoundingClientRect()
+      const view = root?.getBoundingClientRect()
+      return {
+        detailPlay: document.querySelector('.detail-play')?.textContent.trim() ?? null,
+        pageError: document.querySelector('.view-error-banner[role="alert"]')?.textContent.trim() ?? null,
+        rows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        scrollTop: root?.scrollTop ?? null,
+        scrollHeight: root?.scrollHeight ?? null,
+        rootBox: view ? { top: Math.round(view.top), bottom: Math.round(view.bottom) } : null,
+        sentinelBox: box ? { top: Math.round(box.top), bottom: Math.round(box.bottom) } : null,
+      }
+    })()`)
+    console.log(`[P2] Play All 前的详情列表状态: ${JSON.stringify(albumBeforePlayAll)}；mock pages=${JSON.stringify(seen.albumDetailPages)}`)
+
+    await evaluate(ws, `document.querySelector('.detail-play').click(); true`)
+    const albumFailureShown = await waitFor(ws, `
+      document.querySelector('.detail-play')?.textContent.trim() === '重试播放全部'
+      && document.querySelector('.view-error-banner[role="alert"]') !== null`, 12_000)
+    const albumFailureObserved = await waitForMock(() => seen.albumDetailFailed.includes(2), 5000)
+    if (!albumFailureShown) {
+      const afterExpectedFailure = await evaluate(ws, `({
+        detailPlay: document.querySelector('.detail-play')?.textContent.trim() ?? null,
+        pageError: document.querySelector('.view-error-banner[role="alert"]')?.textContent.trim() ?? null,
+        rows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+      })`)
+      console.log(`[P2] 失败预期未命中，当前详情状态=${JSON.stringify(afterExpectedFailure)}；mock pages=${JSON.stringify(seen.albumDetailPages)} failed=${JSON.stringify(seen.albumDetailFailed)}`)
+    }
+    assert('专辑播放全部遇到第 2 页失败时显示错误与重试入口', albumFailureShown === true && albumFailureObserved === true)
+    const albumPartialQueue = await readQueue()
+    assert('页错误后队列保留已播放首批的 100 首和顺序',
+      albumPartialQueue?.count === 100
+      && albumPartialQueue.header === '100 首'
+      && albumPartialQueue.current === '专辑3 曲目 1'
+      && albumPartialQueue.titles[99] === '专辑3 曲目 100',
+      albumPartialQueue && `${albumPartialQueue.count} / ${albumPartialQueue.current} … ${albumPartialQueue.titles.at(-1)}`)
+    await closeQueue()
+
+    await evaluate(ws, `document.querySelector('.detail-play').click(); true`)
+    const albumRetryPages = await waitForMock(() =>
+      seen.albumDetailPages.filter((page) => page === 2).length >= 2 && seen.albumDetailPages.includes(3), 12_000)
+    const albumRetryFinished = await waitFor(ws, `document.querySelector('.detail-play')?.textContent.trim() === '播放全部'`, 12_000)
+    const albumFullQueue = await readQueue()
+    const expectedAlbumTitles = Array.from({ length: 205 }, (_, index) => `专辑3 曲目 ${index + 1}`)
+    assert('专辑重试只重发失败的第 2 页，然后加载第 3 页',
+      albumRetryPages === true && JSON.stringify(seen.albumDetailPages) === JSON.stringify([1, 2, 2, 3]), seen.albumDetailPages)
+    assert('专辑播放全部最终按原顺序追加完整 205 首，首曲目继续播放',
+      albumRetryFinished === true
+      && albumFullQueue?.count === 205
+      && albumFullQueue.header === '205 首'
+      && albumFullQueue.current === expectedAlbumTitles[0]
+      && JSON.stringify(albumFullQueue.titles) === JSON.stringify(expectedAlbumTitles),
+      albumFullQueue && `${albumFullQueue.count} / ${albumFullQueue.current} … ${albumFullQueue.titles.at(-1)}`)
+    await closeQueue()
+
+    // ---- 歌手：取消期间 page 2 延迟返回，不得覆写队列；重新点击续载 ----
+    await evaluate(ws, `document.querySelector('.detail-back').click(); true`)
+    const albumBack = await waitFor(ws, `document.querySelector('.album-grid') !== null && document.querySelector('.view-header--detail') === null`, 8000)
+    assert('专辑详情返回后回到专辑网格', albumBack === true)
+    await clickNav(ws, '艺术家')
+    const artistGrid = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ARTISTS}`, 12_000)
+    assert(`前置：艺术家网格渲染 ${TOTAL_ARTISTS} 位`, artistGrid === true)
+    await evaluate(ws, `document.querySelectorAll('.album-card')[1].click(); true`)
+    const artistPageOne = await waitFor(ws, `
+      document.querySelector('.view-header--detail h2')?.textContent.trim() === '测试艺术家 2'
+      && document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}
+      && document.querySelector('.view-count')?.textContent.trim() === '205 首'`, 15_000)
+    assert('艺术家详情首屏只载入 100 首，且总数显示 205 首', artistPageOne === true)
+
+    seen.artistDetailSlowCompleted = false
+    slowNextArtistDetailPage = true
+    const artistPagesBefore = seen.artistDetailPages.length
+    await evaluate(ws, `document.querySelector('.detail-play').click(); true`)
+    const artistPageTwoStarted = await waitForMock(() => seen.artistDetailPages.length > artistPagesBefore
+      && seen.artistDetailPages.at(-1) === 2, 10_000)
+    const artistProgress = await waitFor(ws, `document.querySelector('.detail-play')?.textContent.trim().startsWith('已载入 100 首')`, 8000)
+    assert('艺术家播放全部立即起播首批并开始请求第 2 页', artistPageTwoStarted === true && artistProgress === true)
+
+    await evaluate(ws, `document.querySelector('.detail-play').click(); true`)
+    const artistCancelled = await waitFor(ws, `document.querySelector('.detail-play')?.textContent.trim() === '播放全部'`, 5000)
+    const delayedResponseFinished = await waitForMock(() => seen.artistDetailSlowCompleted, 6000)
+    await sleep(100)
+    const artistCancelledQueue = await readQueue()
+    assert('取消后迟到的第 2 页响应已返回，但队列仍只有原来的 100 首',
+      artistCancelled === true && delayedResponseFinished === true
+      && artistCancelledQueue?.count === 100
+      && artistCancelledQueue.header === '100 首'
+      && artistCancelledQueue.current === '歌手2 曲目 1'
+      && artistCancelledQueue.titles.at(-1) === '歌手2 曲目 100',
+      artistCancelledQueue && `${artistCancelledQueue.count} / ${artistCancelledQueue.current} … ${artistCancelledQueue.titles.at(-1)}`)
+    await closeQueue()
+
+    const artistRetryStart = seen.artistDetailPages.length
+    await evaluate(ws, `document.querySelector('.detail-play').click(); true`)
+    const artistRetryPages = await waitForMock(() =>
+      seen.artistDetailPages.length >= artistRetryStart + 2
+      && seen.artistDetailPages.at(-2) === 2 && seen.artistDetailPages.at(-1) === 3, 12_000)
+    const artistRetryFinished = await waitFor(ws, `document.querySelector('.detail-play')?.textContent.trim() === '播放全部'`, 12_000)
+    const artistFullQueue = await readQueue()
+    const expectedArtistTitles = Array.from({ length: 205 }, (_, index) => `歌手2 曲目 ${index + 1}`)
+    assert('取消后重新播放只从第 2 页继续，并再取第 3 页', artistRetryPages === true, seen.artistDetailPages)
+    assert('艺术家播放全部最终按原顺序追加完整 205 首，首曲目继续播放',
+      artistRetryFinished === true
+      && artistFullQueue?.count === 205
+      && artistFullQueue.header === '205 首'
+      && artistFullQueue.current === expectedArtistTitles[0]
+      && JSON.stringify(artistFullQueue.titles) === JSON.stringify(expectedArtistTitles),
+      artistFullQueue && `${artistFullQueue.count} / ${artistFullQueue.current} … ${artistFullQueue.titles.at(-1)}`)
+    await closeQueue()
+
+    // ---- 登出/换账号：详情和详情分页不可跨会话残留，warning 留在两处 UI ----
+    const detailPageCountBeforeLogout = seen.albumDetailPages.length + seen.artistDetailPages.length
+    await evaluate(ws, `document.querySelector('.sidebar-logout').click(); true`)
+    const loginAgain = await waitFor(ws, `document.querySelector('.login-card') !== null && document.querySelector('.view-header--detail') === null`, 10_000)
+    const logoutWarning = await evaluate(ws, `document.querySelector('.credential-warning[role="alert"]')?.textContent.trim() ?? null`)
+    assert('登出后详情导航被清除，固定凭据保存 warning 在登录表单仍可见',
+      loginAgain === true && typeof logoutWarning === 'string' && logoutWarning.includes('登录偏好未能保存'), logoutWarning)
+
+    const switchForm = await evaluate(ws, `(() => {
+      const inputs = [...document.querySelectorAll('.login-card input')]
+      if (inputs.length < 4) return null
+      const set = (el, value) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value)
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      set(inputs[0], ${JSON.stringify(mockOrigin)})
+      set(inputs[1], ${JSON.stringify(FAKE_CODE)})
+      set(inputs[2], 'other-account')
+      set(inputs[3], ${JSON.stringify(FAKE_PASS)})
+      const remember = document.querySelector('.login-checkbox input')
+      if (remember?.checked) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').set.call(remember, false)
+        remember.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+      return { username: inputs[2].value, remember: remember?.checked ?? null }
+    })()`)
+    assert('换账号表单填入 other-account 且取消记住登录',
+      switchForm?.username === 'other-account' && switchForm.remember === false, switchForm)
+    await evaluate(ws, `document.querySelector('.login-card button[type="submit"]').click(); true`)
+    const accountBReady = await waitFor(ws, `
+      document.querySelector('.app-shell') !== null
+      && document.querySelector('.sidebar-server')?.textContent.trim() === 'other-account @ ${SERVER_NAME}'
+      && document.querySelectorAll('.album-card').length === ${TOTAL_ARTISTS}`, 15_000)
+    const afterSwitch = await evaluate(ws, `({
+      user: document.querySelector('.sidebar-server')?.textContent.trim() ?? null,
+      detailHeader: document.querySelector('.view-header--detail') !== null,
+      artistGrid: document.querySelectorAll('.album-card').length,
+      warning: document.querySelector('.credential-warning[role="alert"]')?.textContent.trim() ?? null,
+    })`)
+    assert('账号切换后显示新身份与艺术家网格，不残留旧详情标题/曲目',
+      accountBReady === true
+      && afterSwitch.user === `other-account @ ${SERVER_NAME}`
+      && afterSwitch.detailHeader === false
+      && afterSwitch.artistGrid === TOTAL_ARTISTS,
+      JSON.stringify(afterSwitch))
+    assert('第二个账号的登录凭据保存 warning 仍在已登录界面可见',
+      typeof afterSwitch.warning === 'string' && afterSwitch.warning.includes('登录偏好未能保存'), afterSwitch.warning)
+    assert('换账号后没有为旧专辑或歌手详情发起迟到请求',
+      seen.albumDetailPages.length + seen.artistDetailPages.length === detailPageCountBeforeLogout,
+      `${detailPageCountBeforeLogout} → ${seen.albumDetailPages.length + seen.artistDetailPages.length}`)
+
+    await finishMode('AC10：mock Electron/CDP 验证专辑和艺术家各 205 首分页播放、错误重试、取消后迟到响应作废、换账号清详情及凭据 warning 在登录/登出界面可见')
+  }
+
+  // ======================================================================
+  // DETAIL：专辑 / 歌手下钻 + 全屏播放页（歌词）
+  //
+  // 顺序是有讲究的：先起播一首（歌词页要有「正在播放」才打得开），
+  // 再走专辑详情 → 返回 → 歌手详情 → 返回，最后开播放页验歌词。
+  // ======================================================================
+  if (DETAIL) {
+    const rowsReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert('前置：曲目表渲染完成（下面要靠它起播一首）', rowsReady === true)
+
+    // 必须在起播【之前】装：引擎的 <audio> 是 new Audio() 造的、不在 DOM 里，
+    // 只有 patch 之后造出来的才会被收进 __audioEls。本模式要用它来量
+    // 「拖动播放页进度条之后媒体时间到底跳没跳」——那是这条断言唯一的硬证据
+    // （store 的 seek 会乐观地先写 position，所以光看时间读数证明不了引擎动了）。
+    assert('前置：能把渲染进程的 window.Audio 包一层（否则引擎跳没跳看不出来）',
+      (await patchAudioEls(ws)) === true)
+
+    // 双击第一行起播。走的是与用户完全相同的入口。
+    await evaluate(ws, `(() => {
+      document.querySelector('.track-row:not(.track-row--head)')
+        .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const playing = await waitFor(ws, `document.querySelector('.player-bar') !== null && document.querySelector('.player-track-open') !== null`, 15_000)
+    assert('前置：双击起播后播放栏出现（且曲目信息是可点的按钮）', playing === true)
+
+    // ---- 1. 专辑卡片：真的能点进详情 ----
+    await clickNav(ws, '专辑')
+    const albumsUp = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS}`, 15_000)
+    assert(`前置：专辑网格渲染 ${TOTAL_ALBUMS} 张`, albumsUp === true)
+
+    // 「能不能点」在 DOM 上看不出来（onClick 不产生属性），所以这里真的点下去，
+    // 只看内容区变成了什么。元素形态单独断言，是因为它同时决定键盘可达性。
+    const cardShape = await evaluate(ws, `(() => {
+      const c = document.querySelector('.album-card')
+      return { tag: c.tagName, label: c.getAttribute('aria-label'), gridCards: document.querySelectorAll('.album-card').length }
+    })()`)
+    console.log(`\n[DETAIL] 专辑卡片的元素形态: ${JSON.stringify(cardShape)}`)
+    assert('专辑卡片是 <button>（Tab 可达、读屏认得出是按钮），不是纯 <div>', cardShape.tag === 'BUTTON', cardShape.tag)
+    assert('专辑卡片有无障碍名（「打开专辑 …」）', typeof cardShape.label === 'string' && cardShape.label.startsWith('打开专辑'), cardShape.label)
+
+    // 点第 3 张：详情里的曲目标题带着这张专辑的 guid 尾号，下钻错了会立刻现形。
+    await evaluate(ws, `document.querySelectorAll('.album-card')[2].click(); true`)
+    const detailUp = await waitFor(
+      ws,
+      `document.querySelector('.view-header--detail') !== null
+       && document.querySelectorAll('.track-row:not(.track-row--head)').length === ${ALBUM_DETAIL_TRACKS}`,
+      15_000,
+    )
+    const detail = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      const art = document.querySelector('.detail-art')
+      const box = (el) => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) } }
+      return {
+        title: text(document.querySelector('.view-header--detail h2')),
+        detailPresent: document.querySelector('.view-header--detail') !== null,
+        count: text(document.querySelector('.view-count')),
+        subtitle: text(document.querySelector('.view-subtitle')),
+        rowTitles: rows.map(r => r.querySelector('.track-title-text').textContent.trim()),
+        rowCovers: rows.map(r => !!r.querySelector('img.cover, .cover-placeholder')).every(Boolean),
+        hasBack: document.querySelector('.detail-back') !== null,
+        backLabel: document.querySelector('.detail-back')?.getAttribute('aria-label') ?? null,
+        playAll: text(document.querySelector('.detail-play')),
+        playAllDisabled: document.querySelector('.detail-play')?.disabled ?? null,
+        artBox: art ? box(art) : null,
+        sidebarActive: [...document.querySelectorAll('.sidebar-item--active')].map(e => e.textContent.trim()),
+        gridGone: document.querySelector('.album-grid') === null,
+        rowsBox: rows[0] ? box(rows[0]) : null,
+        /* 没渲染出详情时的现场：内容区里究竟放着什么 */
+        contentText: (document.querySelector('.content-area')?.innerText ?? '').slice(0, 200),
+        errorBox: text(document.querySelector('.view-error')) ?? text(document.querySelector('.view-error-banner')),
+        empty: text(document.querySelector('.view-empty')),
+        loading: text(document.querySelector('.view-loading')),
+      }
+    })()`)
+    console.log(`[DETAIL] 专辑详情: ${JSON.stringify(detail, null, 2)}`)
+    assert('详情页头渲染出来（.view-header--detail）', detailUp === true)
+    assert('详情标题 = 被点的那张专辑（测试专辑 03）', detail.title === '测试专辑 03', detail.title)
+    assert('详情里是这张专辑的曲目（标题带专辑尾号 3）',
+      JSON.stringify(detail.rowTitles) === JSON.stringify([1, 2, 3].map((k) => `专辑3 曲目 ${k}`)), detail.rowTitles)
+    assert(`详情里的「N 首」= ${ALBUM_DETAIL_TRACKS}`, detail.count === `${ALBUM_DETAIL_TRACKS} 首`, detail.count)
+    assert('副标题显示艺术家', detail.subtitle === '测试艺术家 1', detail.subtitle)
+    assert('详情行仍然是标准的曲目行（每行都有封面元素）', detail.rowCovers === true)
+    assert('有返回键，且带无障碍名', detail.hasBack === true && detail.backLabel === '返回', detail.backLabel)
+    assert('有「播放全部」，且有曲目时是可用的', detail.playAll === '播放全部' && detail.playAllDisabled === false, `${detail.playAll} disabled=${detail.playAllDisabled}`)
+    assert('详情页头的大封面是 120×120 的正方', detail.artBox?.w === 120 && detail.artBox?.h === 120, JSON.stringify(detail.artBox))
+    assert('详情行高仍是 48（用的还是同一张表）', detail.rowsBox?.h === 48, JSON.stringify(detail.rowsBox))
+    assert('点进详情后侧边栏高亮仍在「专辑」（不是换了一个分区）',
+      JSON.stringify(detail.sidebarActive) === JSON.stringify(['专辑']), detail.sidebarActive)
+    assert('详情态下专辑网格不再渲染（详情压在网格之上）', detail.gridGone === true)
+    assert('专辑详情只发了一次请求，参数名一次就中（albumGUID）',
+      seen.albumDetail === 1 && seen.albumDetailParams[0] === 'albumGUID,page,size',
+      `${seen.albumDetail} 次 ${JSON.stringify(seen.albumDetailParams)}`)
+
+    const shotDetail = await cdp(ws, 'Page.captureScreenshot', { format: 'png' }, 60_000)
+    writeFileSync('probe-output/detail-album.png', Buffer.from(shotDetail.data, 'base64'))
+    console.log('截图: probe-output/detail-album.png')
+
+    // ---- 2. 返回键回到网格 ----
+    await evaluate(ws, `document.querySelector('.detail-back').click(); true`)
+    const backOk = await waitFor(
+      ws,
+      `document.querySelectorAll('.album-card').length === ${TOTAL_ALBUMS} && document.querySelector('.view-header--detail') === null`,
+      12_000,
+    )
+    assert('点返回键回到专辑网格（详情页头消失）', backOk === true)
+
+    // ---- 3. 歌手卡片：同样能点进详情 ----
+    // 侧边栏上这一栏叫「艺术家」（见 Sidebar 的 GROUPS），别写成「歌手」——
+    // find() 找不到会返回 undefined，报出来的是「reading 'click'」，看不出真正的原因。
+    await clickNav(ws, '艺术家')
+    const artistsUp = await waitFor(ws, `document.querySelectorAll('.album-card').length === ${TOTAL_ARTISTS}`, 15_000)
+    assert(`前置：歌手网格渲染 ${TOTAL_ARTISTS} 位`, artistsUp === true)
+    await evaluate(ws, `document.querySelectorAll('.album-card')[1].click(); true`)
+    const artistUp = await waitFor(
+      ws,
+      `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${ARTIST_DETAIL_TRACKS}`,
+      15_000,
+    )
+    const artistDetail = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const rows = [...document.querySelectorAll('.track-row:not(.track-row--head)')]
+      return {
+        title: text(document.querySelector('.view-header--detail h2')),
+        subtitle: text(document.querySelector('.view-subtitle')),
+        count: text(document.querySelector('.view-count')),
+        firstTitle: rows[0]?.querySelector('.track-title-text').textContent.trim() ?? null,
+        lastTitle: rows[rows.length - 1]?.querySelector('.track-title-text').textContent.trim() ?? null,
+      }
+    })()`)
+    console.log(`[DETAIL] 歌手详情: ${JSON.stringify(artistDetail)}`)
+    assert('歌手详情渲染出来', artistUp === true)
+    assert('详情标题 = 被点的那位歌手（测试艺术家 2）', artistDetail.title === '测试艺术家 2', artistDetail.title)
+    assert('歌手详情的副标题是专辑数（2 张专辑）', artistDetail.subtitle === '2 张专辑', artistDetail.subtitle)
+    assert(`歌手详情列出的是这位歌手的曲目（首尾都对）`,
+      artistDetail.firstTitle === '歌手2 曲目 1' && artistDetail.lastTitle === `歌手2 曲目 ${ARTIST_DETAIL_TRACKS}`,
+      `${artistDetail.firstTitle} … ${artistDetail.lastTitle}`)
+    assert(`歌手详情的「N 首」= ${ARTIST_DETAIL_TRACKS}`, artistDetail.count === `${ARTIST_DETAIL_TRACKS} 首`, artistDetail.count)
+    // 这是参数名探测在**真实应用里**的唯一取证：歌手的正确名字是最后一个候选，
+    // 所以必须看到 artistGUID、artistGuid 都被拒过，最后才用 guid 拿到数据。
+    assert('歌手详情最终用了 guid，且前面两个候选都被真实拒过（探测在跑，不是摆设）',
+      seen.artistDetailParams.some((p) => p.startsWith('artistGUID,'))
+      && seen.artistDetailParams.some((p) => p.startsWith('artistGuid,'))
+      && seen.artistDetailParams[seen.artistDetailParams.length - 1] === 'guid,page,size',
+      JSON.stringify(seen.artistDetailParams))
+
+    await evaluate(ws, `document.querySelector('.detail-back').click(); true`)
+    await sleep(300)
+
+    // ---- 4. 全屏播放页（歌词）----
+    //
+    // 入口是播放栏里的曲目信息——与用户点的地方是同一个。
+    await evaluate(ws, `document.querySelector('.player-track-open').click(); true`)
+    const npUp = await waitFor(
+      ws,
+      `document.querySelector('.now-playing') !== null
+       && document.querySelectorAll('.lyric-line').length === ${LYRIC_LINES.length}`,
+      20_000,
+    )
+    const np = await evaluate(ws, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      const lines = [...document.querySelectorAll('.lyric-line')]
+      const box = document.querySelector('.now-playing').getBoundingClientRect()
+      const play = document.querySelector('.now-playing-play')
+      const cover = document.querySelector('.now-playing-cover')
+      const cb = cover ? cover.getBoundingClientRect() : null
+      return {
+        lines: lines.map(l => l.textContent.trim()),
+        activeCount: document.querySelectorAll('.lyric-line--active').length,
+        active: text(document.querySelector('.lyric-line--active')),
+        label: text(document.querySelector('.now-playing-label')),
+        title: text(document.querySelector('.now-playing-title')),
+        artist: text(document.querySelector('.now-playing-artist')),
+        album: text(document.querySelector('.now-playing-album')),
+        times: [...document.querySelectorAll('.now-playing-time')].map(e => e.textContent.trim()),
+        closeLabel: document.querySelector('.now-playing-close')?.getAttribute('aria-label') ?? null,
+        controlLabels: [...document.querySelectorAll('.now-playing-controls button')].map(b => b.getAttribute('aria-label')),
+        playBg: play ? getComputedStyle(play).backgroundColor : null,
+        coverBox: cb ? { w: Math.round(cb.width), h: Math.round(cb.height) } : null,
+        area: { w: Math.round(box.width), h: Math.round(box.height) },
+        viewport: { w: window.innerWidth, h: window.innerHeight },
+        bgBlur: getComputedStyle(document.querySelector('.now-playing-bg')).filter,
+        bodyScrollTop: Math.round(document.querySelector('.content-area').scrollTop),
+      }
+    })()`)
+    console.log(`[DETAIL] 全屏播放页: ${JSON.stringify(np, null, 2)}`)
+    assert('播放页渲染出来，且歌词行数 = LRC 里真正有正文的 5 行', npUp === true)
+    assert('歌词文案与顺序完全正确（元数据行/空行/无时间戳行都没混进来）',
+      JSON.stringify(np.lines) === JSON.stringify(LYRIC_LINES), JSON.stringify(np.lines))
+    assert('任何时刻只有一行是「当前行」', np.activeCount === 1, np.activeCount)
+    assert('当前行是歌词里的一句（不是空字符串）', LYRIC_LINES.includes(np.active), np.active)
+    assert('页头有「正在播放」与收起键', np.label === '正在播放' && np.closeLabel === '收起播放页', `${np.label} / ${np.closeLabel}`)
+    assert('播放页显示的是正在播的那首（标题/艺术家/专辑三段都在）',
+      np.title === '测试曲目 0001' && np.artist === '歌手丙' && np.album === '测试专辑 1',
+      `${np.title} / ${np.artist} / ${np.album}`)
+    assert('播放页有当前时间与总时长两个读数', np.times.length === 2 && np.times[0].includes(':'), JSON.stringify(np.times))
+    assert('播控三个键都在（上一首/播放暂停/下一首）',
+      np.controlLabels[0] === '上一首' && np.controlLabels[2] === '下一首',
+      JSON.stringify(np.controlLabels))
+    assert('主播放键是白底（与登录按钮同一套主按钮语言）', np.playBg === 'rgb(255, 255, 255)', np.playBg)
+    assert('大封面是正方', np.coverBox?.w === np.coverBox?.h, JSON.stringify(np.coverBox))
+    assert('播放页铺满整个窗口（不是嵌在内容区里的一个块）',
+      np.area.w === np.viewport.w && np.area.h === np.viewport.h, `${JSON.stringify(np.area)} vs ${JSON.stringify(np.viewport)}`)
+    assert('背景层确实做了模糊（不只是一块纯色）', typeof np.bgBlur === 'string' && np.bgBlur.includes('blur'), np.bgBlur)
+    assert('歌词走的是 trackGUID 参数（不是 guid）',
+      seen.lyricList >= 1 && seen.lyricParams.every((p) => p === 'trackGUID'),
+      `${seen.lyricList} 次 ${JSON.stringify(seen.lyricParams)}`)
+
+    const shotNp = await cdp(ws, 'Page.captureScreenshot', { format: 'png' }, 60_000)
+    writeFileSync('probe-output/now-playing.png', Buffer.from(shotNp.data, 'base64'))
+    console.log('截图: probe-output/now-playing.png')
+
+    // 点歌词跳转：这是「歌词页 + 播放进度」真正接起来的证据。
+    // 末句在 30s，第二句在 5.5s——两次点击的方向相反，能排除「碰巧就是那一行」。
+    await evaluate(ws, `document.querySelectorAll('.lyric-line')[${LYRIC_LINES.length - 1}].click(); true`)
+    const jumpedLast = await waitFor(ws, `document.querySelector('.lyric-line--active')?.textContent.trim() === ${JSON.stringify(LYRIC_LINES[LYRIC_LINES.length - 1])}`, 8000)
+    assert('点最后一句歌词会跳到那一句（当前行跟着变）', jumpedLast === true,
+      await evaluate(ws, `document.querySelector('.lyric-line--active')?.textContent.trim() ?? null`))
+
+    await evaluate(ws, `document.querySelectorAll('.lyric-line')[1].click(); true`)
+    const jumpedBack = await waitFor(ws, `document.querySelector('.lyric-line--active')?.textContent.trim() === ${JSON.stringify(LYRIC_LINES[1])}`, 8000)
+    assert('再点第二句会跳回去（不是只能往后）', jumpedBack === true,
+      await evaluate(ws, `document.querySelector('.lyric-line--active')?.textContent.trim() ?? null`))
+
+// ---- 4b. 播放页**自己**的进度条必须真的能拖 ----
+    //
+    // 这条是补的，补的是一个真实缺口：播放页最初把进度画成了一条纯展示的
+    // div（还带着 aria-hidden），于是它看得见、拖不动。底栏那条能拖，
+    // 「进度条能拖」看起来像是已经验过了——但那是**另一个元素**。
+    // 所以下面量的是 `.seekbar--page`，并且用真实的指针事件拖它。
+    const npRail = await evaluate(ws, `(() => {
+      const r = document.querySelector('.seekbar--page')
+      if (!r) return null
+      const b = r.getBoundingClientRect()
+      const f = r.querySelector('.seekbar-fill')
+      return {
+        left: b.left, width: b.width, y: b.top + b.height / 2,
+        fillPct: f ? parseFloat(f.style.width) : null,
+        role: r.getAttribute('role'), tabIndex: r.tabIndex, label: r.getAttribute('aria-label'),
+        count: document.querySelectorAll('.seekbar').length,
+        inFooter: !!r.closest('.now-playing-progress'),
+      }
+    })()`)
+    console.log(`\n[DETAIL] 播放页进度条: ${JSON.stringify(npRail)}`)
+    assert('播放页里有一枚可拖的进度滑块，不是纯展示的 div',
+      npRail !== null && npRail.role === 'slider' && npRail.inFooter === true, JSON.stringify(npRail))
+    assert('播放页进度条键盘可达、有无障碍名',
+      npRail?.tabIndex === 0 && npRail?.label === '播放进度', `${npRail?.tabIndex} / ${npRail?.label}`)
+    // 两枚滑块 = 底栏一枚 + 播放页一枚。数量写死是为了挡住「播放页自己又实现了一套」
+    assert('播放页与底栏各一枚滑块（同一组 class，不是第二套实现）', npRail?.count === 2, npRail?.count)
+
+    const NP_READ = `(() => {
+      const a = window.__audioEls && window.__audioEls[0]
+      const f = document.querySelector('.seekbar--page .seekbar-fill')
+      const times = [...document.querySelectorAll('.now-playing-time')].map(e => e.textContent.trim())
+      const toSec = (t) => { const m = /^(\\d+):(\\d{2})$/.exec(t || ''); return m ? Number(m[1]) * 60 + Number(m[2]) : null }
+      return {
+        currentTime: a ? a.currentTime : null,
+        duration: a ? a.duration : null,
+        fillPct: f ? parseFloat(f.style.width) : null,
+        times, leftSec: toSec(times[0]),
+      }
+    })()`
+    const beforeDrag = await evaluate(ws, NP_READ)
+    // 拖到 75%：30 分钟的曲子里约 22:30，而拖动前刚点过第二句歌词（5.5s），
+    // 两者差着两个数量级，不存在「碰巧看着像跳了」的余地。
+    const npFromX = npRail.left + npRail.width * 0.15
+    const npToX = npRail.left + npRail.width * 0.75
+    console.log(`[DETAIL] 拖动播放页进度条: x=${Math.round(npFromX)} → ${Math.round(npToX)}（轨道 ${Math.round(npRail.left)}..${Math.round(npRail.left + npRail.width)}）`)
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: npFromX, y: npRail.y, button: 'left', buttons: 1, clickCount: 1 })
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: npFromX + (npToX - npFromX) / 3, y: npRail.y, button: 'left', buttons: 1 })
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: npToX, y: npRail.y, button: 'left', buttons: 1 })
+    await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: npToX, y: npRail.y, button: 'left', buttons: 0, clickCount: 1 })
+
+    await waitFor(ws, `(() => {
+      const a = document.querySelector('audio')
+      return !!a && a.duration > 0 && a.currentTime / a.duration > 0.6
+    })()`, 12_000)
+    await sleep(300)
+    const afterDrag = await evaluate(ws, NP_READ)
+    console.log(`[DETAIL] 拖动后: ${JSON.stringify(afterDrag)}`)
+    // 三条证据分别对应「引擎真的跳了」「轨道画的是新位置」「用户看到的时间也变了」。
+    // 只断言其中一条都可能被别的因素蒙对：位置对但轨道没重绘、轨道对但时间没更新……
+    assert('拖动播放页进度条真的让引擎跳到了落点（媒体时间 ≈ 75% × 总长）',
+      afterDrag.duration > 0
+      && Math.abs(afterDrag.currentTime / afterDrag.duration - 0.75) < 0.05
+      && afterDrag.currentTime > beforeDrag.currentTime + 600,
+      `${beforeDrag.currentTime?.toFixed(1)}s → ${afterDrag.currentTime?.toFixed(1)}s / ${afterDrag.duration?.toFixed(0)}s`)
+    assert('拖动后播放页的轨道填充画到了落点（不是只有引擎跳了）',
+      Math.abs((afterDrag.fillPct ?? -1) - 75) < 3, `${beforeDrag.fillPct}% → ${afterDrag.fillPct}%`)
+    assert('拖动后播放页左侧时间读数跟着变了（用户看得见）',
+      afterDrag.leftSec !== null && Math.abs(afterDrag.leftSec - 1350) < 120,
+      `${beforeDrag.times?.[0]} → ${afterDrag.times?.[0]}`)
+
+    // ---- 5. Esc 收起，且不影响正在播放 ----
+    await evaluate(ws, `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); true`)
+    const closed = await waitFor(ws, `document.querySelector('.now-playing') === null`, 8000)
+    assert('按 Esc 收起播放页', closed === true)
+    const stillPlaying = await evaluate(ws, `(() => {
+      const bar = document.querySelector('.player-bar')
+      const t = (el) => el ? el.textContent.trim() : null
+      return { bar: bar !== null, title: t(document.querySelector('.player-title')) }
+    })()`)
+    assert('收起后播放栏还在、曲目没变（收起不等于停止播放）',
+      stillPlaying.bar === true && stillPlaying.title === '测试曲目 0001', JSON.stringify(stillPlaying))
+
+    await finishMode('DETAIL：专辑/歌手卡片可点击并下钻到各自详情（标题/计数/副标题/播放全部/返回键都对）、详情端点参数名探测在真实应用里生效、播放栏可打开全屏播放页且歌词按 LRC 正确解析与高亮、点歌词可跳转、播放页**自己**的进度条可拖动（引擎位置/轨道填充/时间读数三者同步）、Esc 可收起')
+  }
+
+// ======================================================================
+  // AUTO_LOGIN：「记住登录」——关掉再打开，不该再看到登录表单
+  //
+  // 这条断言的核心是**重启**。自动登录只在开机时发生一次，不重启就没有机会发生；
+  // 而第二阶段**完全不碰表单**——如果那时它自己进了主界面，那只可能是拿磁盘上的
+  // 凭据登进去的。光有「进去了」还不够：mock 对任何访问码/口令都放行，
+  // 所以还要对着请求头与请求体，证明用的是**同一个**访问码与同一个口令哈希。
+  // ======================================================================
+  if (AUTO_LOGIN) {
+    const CRED_FILE = join(E2E_USER_DATA, 'credentials.bin')
+
+    const rowsReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert('前置：曲目表渲染完成（证明主流程确实登录成功了）', rowsReady === true)
+
+    // ---- 1. 退出登录：表单应当已经预填好地址与用户名 ----
+    await evaluate(ws, `document.querySelector('.sidebar-logout').click(); true`)
+    const formBack = await waitFor(ws, `document.querySelector('.login-card') !== null`, 10_000)
+    assert('退出登录后回到登录表单', formBack === true)
+
+    // 预填跟着 boot 里那次异步 status 一起来，所以再等一次条件（而不是立刻读）。
+    await waitFor(ws, `(() => {
+      const i = [...document.querySelectorAll('.login-card input')]
+      return i.length >= 4 && i[0].value !== '' && i[2].value === ${JSON.stringify(FAKE_USER)}
+    })()`, 8000)
+    const prefilled = await evaluate(ws, `(() => {
+      const i = [...document.querySelectorAll('.login-card input')]
+      return {
+        origin: i[0].value, accessCode: i[1].value, username: i[2].value, password: i[3].value,
+        remember: i[4].checked,
+        rememberLabel: document.querySelector('.login-checkbox')?.textContent.trim() ?? null,
+        submit: document.querySelector('.login-card button[type=submit]')?.textContent.trim() ?? null,
+      }
+    })()`)
+    console.log(`\n[AUTO_LOGIN] 退出登录后表单的预填: ${JSON.stringify(prefilled)}`)
+    // 这一条就是用户要的「别再让我手打这么多信息」里最烦的那一项
+    assert('退出后表单预填了服务器地址', prefilled.origin === mockOrigin, prefilled.origin)
+    assert('退出后表单预填了用户名', prefilled.username === FAKE_USER, prefilled.username)
+    // 秘密不回渲染进程：这两个框必须是空的（口令由主进程自己用）
+    assert('预填不含访问码（秘密不进渲染进程）', prefilled.accessCode === '', JSON.stringify(prefilled.accessCode))
+    assert('预填不含口令（秘密不进渲染进程）', prefilled.password === '', JSON.stringify(prefilled.password))
+    // 主流程没勾过「记住登录」，所以此刻不该是勾上的
+    assert('没勾过记住登录时勾选框未勾选', prefilled.remember === false, prefilled.remember)
+    assert('勾选框文案已改成「记住登录」并说清了会自动登录',
+      typeof prefilled.rememberLabel === 'string' && prefilled.rememberLabel.startsWith('记住登录') && prefilled.rememberLabel.includes('自动登录'),
+      prefilled.rememberLabel)
+
+    // ---- 2. 这次勾上「记住登录」再登一次 ----
+    await evaluate(ws, `(() => {
+      const i = [...document.querySelectorAll('.login-card input')]
+      const set = (el, v) => {
+        const p = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+        Object.getOwnPropertyDescriptor(p, 'value').set.call(el, v)
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      set(i[0], ${JSON.stringify(mockOrigin)})
+      set(i[1], ${JSON.stringify(FAKE_CODE)})
+      set(i[2], ${JSON.stringify(FAKE_USER)})
+      set(i[3], ${JSON.stringify(FAKE_PASS)})
+      if (!i[4].checked) i[4].click()
+      return i[4].checked
+    })()`)
+    await evaluate(ws, `document.querySelector('.login-card button[type=submit]').click(); true`)
+    const backIn = await waitFor(
+      ws,
+      `document.querySelector('.app-shell') !== null && document.querySelectorAll('.track-row:not(.track-row--head)').length > 0`,
+      20_000,
+    )
+    assert('勾上「记住登录」后登录成功、回到主界面', backIn === true)
+
+    // 落盘的凭据：必须存在、且是密文
+    const raw = existsSync(CRED_FILE) ? readFileSync(CRED_FILE) : null
+    assert('凭据已落盘（credentials.bin 存在且非空）', raw !== null && raw.length > 0, raw ? `${raw.length} 字节` : '文件不存在')
+    const asText = raw ? raw.toString('latin1') : ''
+    assert('凭据是密文：明文口令不在文件里', !asText.includes(FAKE_PASS))
+    assert('凭据是密文：明文访问码不在文件里', !asText.includes(FAKE_CODE))
+    // 连字段名都不该出现：safeStorage 出来的是不透明密文，能看到 'password'
+    // 就说明某处退化成了明文 JSON。
+    assert('凭据是密文：连字段名 password / accessCode 都看不到',
+      !asText.includes('password') && !asText.includes('accessCode'))
+    console.log(`[AUTO_LOGIN] credentials.bin: ${raw ? raw.length : 0} 字节，明文检查通过`)
+
+    // 第一次登录用掉的凭据（下面要拿它跟重启后的那次对照）
+    const firstCode = seen.accessCodes.at(-1)
+    const firstLogin = JSON.parse(seen.loginBodies.at(-1) ?? '{}')
+    console.log(`[AUTO_LOGIN] 表单登录: accessCode=${firstCode} username=${firstLogin.username} sha256=${String(firstLogin.password).slice(0, 16)}…`)
+
+    // ---- 3. 关掉再打开：同一个 profile，全程不碰表单 ----
+    const beforeRestart = {
+      accessCode: seen.accessCode, login: seen.login,
+      codes: seen.accessCodes.length, bodies: seen.loginBodies.length,
+    }
+    // 退出路径改成主进程的 app.quit() 之后，要先拿到主进程的调试目标。
+    // 它在**另一个端口**上；只退这一次，所以重启后不必再找。
+    const quitTarget = (await findMainTarget())?.webSocketDebuggerUrl ?? null
+    assert('前置：主进程 inspector 可用（关窗已经不等于退出，得走真正的退出路径）', quitTarget !== null)
+    const ws2 = await respawnApp(quitTarget)
+
+    let sawLoginCard = false
+    let sawBoot = false
+    let landed = false
+    let rows = 0
+    for (let i = 0; i < 400; i++) {
+      let st
+      try {
+        st = await evaluate(ws2, `(() => ({
+          login: document.querySelector('.login-card') !== null,
+          boot: document.querySelector('.boot-screen') !== null,
+          shell: document.querySelector('.app-shell') !== null,
+          rows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        }))()`)
+      } catch {
+        // 页面还没接手（导航/上下文重建）：继续采样就好，这里不是失败
+        await sleep(50)
+        continue
+      }
+      if (st.login) sawLoginCard = true
+      if (st.boot) sawBoot = true
+      rows = Math.max(rows, st.rows)
+      if (st.shell && st.rows > 0) { landed = true; break }
+      await sleep(50)
+    }
+
+    // 诊断：重启后主进程眼里的登录状态。canAutoLogin 为 false 就说明
+    // 「渲染进程压根没去试」——那是状态判定问题，不是自动登录本身失败。
+    const bootStatus = await evaluate(ws2, `window.fnmusic.auth.status().then((s) => JSON.stringify(s))`, { awaitPromise: true })
+    console.log(`[AUTO_LOGIN] 重启后 auth.status(): ${bootStatus}`)
+
+    const after = await evaluate(ws2, `(() => {
+      const text = (el) => el ? el.textContent.trim() : null
+      return {
+        shell: document.querySelector('.app-shell') !== null,
+        loginCard: document.querySelector('.login-card') !== null,
+        boot: document.querySelector('.boot-screen') !== null,
+        server: text(document.querySelector('.sidebar-server')),
+        rows: document.querySelectorAll('.track-row:not(.track-row--head)').length,
+        firstTitle: text(document.querySelector('.track-row:not(.track-row--head) .track-title-text')),
+        count: text(document.querySelector('.view-count')),
+      }
+    })()`)
+    console.log(`\n[AUTO_LOGIN] 重启后: ${JSON.stringify(after)}`)
+    console.log(`[AUTO_LOGIN] 采样: 见到登录表单=${sawLoginCard} 见到开机页=${sawBoot} 登录请求 ${beforeRestart.login} → ${seen.login}，访问码校验 ${beforeRestart.accessCode} → ${seen.accessCode}`)
+
+    assert('重启后**从未**出现登录表单（没有一闪而过的空表单）', sawLoginCard === false)
+    assert('重启后自己进了主界面并列出曲目', landed === true && after.rows > 0, `${JSON.stringify(after)}`)
+    assert('重启后这一屏就是正常的主界面（曲目表 + 侧边栏服务器名都在）',
+      after.shell === true && after.loginCard === false && after.count === `${TOTAL_TRACKS} 首` && after.server === `${FAKE_USER} @ ${SERVER_NAME}`,
+      `${after.count} / ${after.server}`)
+    // 开机页是「有凭据 → 自动登录」这条路的必经之地。它很短，采样未必抓得到，
+    // 所以只报告不判死；判死的是上面那条「从未出现登录表单」。
+    console.log(`[AUTO_LOGIN] 开机页是否被采样到: ${sawBoot}（仅报告：本地 mock 很快，可能整段都在两次采样之间）`)
+
+    // 决定性证据：重启后确实又登了一次，且用的是**同一套**凭据
+    assert('重启后确实又发起了登录（不是复用了内存里的会话）',
+      seen.login === beforeRestart.login + 1 && seen.accessCode === beforeRestart.accessCode + 1,
+      `login ${beforeRestart.login}→${seen.login} / access ${beforeRestart.accessCode}→${seen.accessCode}`)
+    // 用「重启之后新增的那一条」，而不是 .at(-1)：一旦自动登录静默地不再发请求，
+    // .at(-1) 会拿到**上一次**运行留下的那条，这两条断言就会自己变绿 ——
+    // 那是最坏的一种测试：它替失败作证。
+    assert('重启后新增且只新增一次访问码校验', seen.accessCodes.length === beforeRestart.codes + 1,
+      `${beforeRestart.codes} → ${seen.accessCodes.length}`)
+    assert('重启后新增且只新增一次登录请求', seen.loginBodies.length === beforeRestart.bodies + 1,
+      `${beforeRestart.bodies} → ${seen.loginBodies.length}`)
+    assert('重启后用的是存下来的访问码（与表单里那个逐字相同）',
+      seen.accessCodes[beforeRestart.codes] === firstCode && firstCode === FAKE_CODE,
+      `${JSON.stringify(seen.accessCodes[beforeRestart.codes])} vs ${JSON.stringify(firstCode)}`)
+    const secondLogin = JSON.parse(seen.loginBodies[beforeRestart.bodies] ?? '{}')
+    assert('重启后用的是存下来的用户名',
+      secondLogin.username === firstLogin.username && secondLogin.username === FAKE_USER, secondLogin.username)
+    assert('重启后用的是存下来的口令（sha256 逐字相同）',
+      secondLogin.password === firstLogin.password && secondLogin.password === PASS_SHA,
+      `${String(secondLogin.password).slice(0, 16)}… vs ${String(firstLogin.password).slice(0, 16)}…`)
+
+    const shotAuto = await cdp(ws2, 'Page.captureScreenshot', { format: 'png' }, 60_000)
+    writeFileSync('probe-output/auto-login-after-restart.png', Buffer.from(shotAuto.data, 'base64'))
+    console.log('截图: probe-output/auto-login-after-restart.png')
+
+    await finishMode('AUTO_LOGIN：勾「记住登录」后凭据以密文落盘；关掉应用再用同一 profile 打开，不再出现登录表单、自己进了主界面，且重启后的登录用的是与表单逐字相同的访问码与口令哈希；退出登录时表单预填地址与用户名、但不回传任何秘密')
+  }
+
+  // ======================================================================
   // Task C：汉化（应用菜单 + 原始网络错误码）与「宽松大封面」
   //
   // 这一版动的全是表现层，而表现层恰恰最容易悄悄弄坏别的东西：行被撑高之后，
@@ -2523,7 +3943,9 @@ try {
         rowCount: rows.length,
         rowHeight: row ? Math.round(row.getBoundingClientRect().height) : null,
         rowGap: rs ? rs.rowGap : null,
-        rowPadding: rs ? rs.paddingTop + ' ' + rs.paddingBottom : null,
+        // 官方那张表是**固定行高**（48px）而不是靠上下内边距撑开，
+        // 所以这里量横向内边距：它决定行内容离行首/行尾有多远。
+        rowPadding: rs ? rs.paddingLeft + ' ' + rs.paddingRight : null,
         coverBox: cover ? box(cover) : null,
         coverRadius: cover ? getComputedStyle(cover).borderRadius : null,
         coverFit: cover ? getComputedStyle(cover).objectFit : null,
@@ -2544,13 +3966,15 @@ try {
     })()`)
     console.log(`\n[C] 曲目表 / 侧边栏的实测尺寸:\n${JSON.stringify(metrics, null, 2)}`)
 
-    assert(`行高从 48px 提到 ${metrics.rowHeight}px（宽松）`, metrics.rowHeight !== null && metrics.rowHeight >= 64, metrics.rowHeight)
-    assert('封面是 48–56px 的方形（上一版 36px）',
+    // 行高钉 48px、封面钉 40px —— 这是**官方值**。Task C 那一版是 72px / 52px
+    // 的「宽松大封面」，向官方看齐就是回到紧凑密度：官方靠列（收藏/时长/大小/格式）
+    // 与「歌曲」格里的两行文字承载信息，不靠加大行高。
+    assert('行高 48px（官方密度）', metrics.rowHeight === 48, metrics.rowHeight)
+    assert('封面是 40×40 的方形（官方尺寸）',
       metrics.coverBox !== null && metrics.coverBox.w === metrics.coverBox.h
-      && metrics.coverBox.w >= 48 && metrics.coverBox.w <= 56, metrics.coverBox)
-    assert('行内边距放宽（上下各 ≥ 8px）',
-      metrics.rowPadding === '10px 10px' || metrics.rowPadding === '12px 12px' || /^(8|9|1[0-9])px (8|9|1[0-9])px$/.test(metrics.rowPadding ?? ''),
-      metrics.rowPadding)
+      && metrics.coverBox.w === 40, metrics.coverBox)
+    assert('行横向内边距 16px（内容不贴边）',
+      metrics.rowPadding === '16px 16px', metrics.rowPadding)
     assert('表头吸顶（position: sticky, top: 0）',
       metrics.headPosition === 'sticky' && metrics.headTop === '0px', `${metrics.headPosition} ${metrics.headTop}`)
     assert('表头有不透明底色（否则吸顶会与下面的行叠字）',
@@ -2635,8 +4059,10 @@ try {
     console.log(`\n[C] 双击最右边的「时长」格之后: ${JSON.stringify(hitBox)}`)
     assert('整行都是双击热区（点最右边的「时长」格也能起播）',
       fromFarCell === true && hitBox.highlighted.length === 1 && hitBox.highlighted[0] === 7, hitBox.highlighted)
-    assert(`行热区是整行宽 × ${hitBox.h}px（上一版是 48px，热区跟着变大而不是变小）`,
-      hitBox.h >= 64 && hitBox.w > 400, `${hitBox.w}×${hitBox.h}`)
+    // 行高跟着官方回到 48px（Task C 那版是 72px）。这条钉的是「整行都是热区」
+    // 这件事本身：高度必须等于真实行高、宽度必须等于整行宽，点最右边的格子也算数。
+    assert(`行热区是整行宽 × ${hitBox.h}px（行高 48px，整行都是双击靶子）`,
+      hitBox.h === 48 && hitBox.w > 400, `${hitBox.w}×${hitBox.h}`)
 
     // ---- 3c. C1：高亮在「翻页追加」与「切走再切回」之后必须还在 ----
     //
@@ -2897,27 +4323,9 @@ try {
     // 引擎的 <audio> 元素不在 DOM 里（new Audio() 不挂载），从外面看不见它。
     // 包一层 window.Audio，把造出来的元素收进 __audioEls：音量、currentTime、
     // 以及「引擎是不是每次渲染都重建元素」都靠它来查。只在这条验证路径里包。
-    const patched = await evaluate(ws, `(() => {
-      window.__audioEls = []
-      const Orig = window.Audio
-      function Wrapped(...args) {
-        const el = new Orig(...args)
-        window.__audioEls.push(el)
-        return el
-      }
-      Wrapped.prototype = Orig.prototype
-      window.Audio = Wrapped
-      // 顺带把 load() 记下来：引擎每次「换源」都要经过它。mock 那一侧看不到
-      // 重复请求时（同一地址、响应可缓存），这是唯一能证明「又走了一遍
-      // 取地址 → load → play」的地方（R1 里错误态的 ▶ 重试就要靠它）。
-      window.__loadCalls = []
-      const origLoad = HTMLMediaElement.prototype.load
-      HTMLMediaElement.prototype.load = function (...args) {
-        window.__loadCalls.push(this.getAttribute('src'))
-        return origLoad.apply(this, args)
-      }
-      return window.Audio === Wrapped
-    })()`)
+    // 引擎的 <audio> 不在 DOM 里（new Audio() 不挂载），包一层 window.Audio
+    // 才看得见音量、currentTime 与「引擎是不是每次渲染都重建元素」。见 patchAudioEls。
+    const patched = await patchAudioEls(ws)
     assert('能把渲染进程的 window.Audio / HTMLMediaElement.load 包一层（否则元素与换源都无从观察）', patched === true, patched)
 
     // 播放中画面一直在重绘（进度条每 250ms 动一次），截图偶尔会超过 cdp() 默认的 20 秒。
@@ -3024,9 +4432,11 @@ try {
       && seen.streamServed[0]?.status === 206
       && seen.streamServed[0]?.range !== null,
       seen.streamServed[0])
-    // 边框宽度按设备像素取整：这台机器 1px 的边框实测算出 0.666667px
-    // （缩放 1.5），所以只断言「有边框」，不钉死 1px。
-    assert('播放栏高 72px、有上边框', p1.barHeight === 72 && parseFloat(p1.barBorderTop) > 0, `${p1.barHeight}/${p1.barBorderTop}`)
+    // 播放栏不再是通栏的实底条，而是**浮在内容上方的玻璃胶囊**（官方那样）：
+    // 高 68px、全圆角、blur。它仍然有边框（玻璃胶囊的描边），只是四条边都有，
+    // 所以这里只断言「有边框」，不再断言「有上边框」。
+    assert('播放栏是 68px 高的浮动玻璃胶囊、有描边',
+      p1.barHeight === 68 && parseFloat(p1.barBorderTop) > 0, `${p1.barHeight}/${p1.barBorderTop}`)
     assert('内容区仍可滚动（播放栏没有把布局挤坏）', p1.contentOverflowY === 'auto' && p1.horizontalOverflow === false, p1.contentOverflowY)
     assert('引擎只有一个 <audio> 元素（没有被 React 渲染反复重建）', p1.audioCount === 1, p1.audioCount)
     assert('渲染进程 localStorage / sessionStorage 为空', p1.storageKeys === 0, p1.storageKeys)
@@ -3329,10 +4739,15 @@ try {
     await evaluate(ws, `(() => { window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true })); return true })()`)
     await sleep(300)
     const afterCancel = await evaluate(ws, PLAYER_SNAPSHOT)
+    // 取消那一刻收到的请求数：用来切开「取消窗口」与「松手窗口」两段，
+    // 见下面两条断言的注释。
+    const afterCancelRequestCount = seen.streamRequests.length
     // 取消之后再松手：即使指针回来了，这次拖动也已经作废，不该补一次 seek。
     await cdp(ws, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: cTo, y: railBox2.y, button: 'left', buttons: 0, clickCount: 1 })
     await sleep(300)
     const afterRelease = await evaluate(ws, PLAYER_SNAPSHOT)
+    const requestsAfterCancel = seen.streamRequests.slice(beforeCancelRequests, afterCancelRequestCount)
+    const requestsAfterRelease = seen.streamRequests.slice(afterCancelRequestCount)
     const livePct = pctOf(afterCancel.fillPct)
     console.log(`\n[T12] 拖动取消: 拖动中 fill=${duringDrag.fillPct}（预览）→ 取消后 fill=${afterCancel.fillPct}（应为实时位置）→ 松手后 fill=${afterRelease.fillPct}`)
     console.log(`[T12] 播放头: 拖动前 ${beforeCancel.audio?.currentTime}s → 取消后 ${afterCancel.audio?.currentTime}s（15% 落点约 ${Math.round(0.15 * (afterCancel.audio?.duration ?? 0))}s）`)
@@ -3374,14 +4789,23 @@ try {
       `第 3 节落点≈${expectedStart} 字节，窗口=${JSON.stringify(seekRequests.map((r) => r.range))}`)
     assert('R7：pointercancel 之后轨道回到实时位置（dragging 没有卡在 true）',
       livePct !== null && Math.abs(livePct - 15) > 3, `${duringDrag.fillPct} → ${afterCancel.fillPct}`)
-    assert('R7：取消不提交落点（播放头没有跳到 15% 处，也没有为此发新的 Range 请求）',
+    // 这两条**不能**用「流请求总数没变」当判据。播放本身在缓冲耗尽时会再发一条
+    // Range 请求——那是正常播放，不是 seek。旧写法要求窗口内一条新请求都没有，
+    // 于是它只在这 600ms 恰好没有缓冲请求时才绿：实测抖动过一次
+    // （同一段代码两次跑，一次 6→6、一次 6→7，而两次播放头都还停在几秒处）。
+    //
+    // 承重的判据是「有没有一条请求是奔着**落点**去的」：落点在 270 秒处，
+    // 播放本身永远不会去要一个离当前播放头 264 秒远的位置，只有 seek 会。
+    // 这条判据的判别力由上面那条自检保证——同一套判据在第 3 节真的提交了
+    // seek 的拖动上必须判成 true。
+    assert('R7：取消不提交落点（播放头没有跳到 15% 处，也没有为这个落点发过 Range 请求）',
       (afterCancel.audio?.currentTime ?? 0) < 0.05 * (afterCancel.audio?.duration ?? 0)
-      && seen.streamRequests.length === beforeCancelRequests,
-      `t=${afterCancel.audio?.currentTime} 请求数 ${beforeCancelRequests} → ${seen.streamRequests.length}`)
+      && soughtTo(requestsAfterCancel, landingByte) === false,
+      `t=${afterCancel.audio?.currentTime} 落点≈${Math.round(dragLandingSec)}s 取消后新请求=${JSON.stringify(requestsAfterCancel.map((r) => r.range))}`)
     assert('R7：取消之后即使指针回来（松手），也不会补一次 seek',
-      seen.streamRequests.length === beforeCancelRequests
+      soughtTo(requestsAfterRelease, landingByte) === false
       && Math.abs((afterRelease.audio?.currentTime ?? 0) - (afterCancel.audio?.currentTime ?? 0)) < 1.5,
-      `${afterCancel.audio?.currentTime} → ${afterRelease.audio?.currentTime}`)
+      `松手后新请求=${JSON.stringify(requestsAfterRelease.map((r) => r.range))} 播放头 ${afterCancel.audio?.currentTime} → ${afterRelease.audio?.currentTime}`)
 
     // ---- 9. R2：队尾按 ⏭ 必须真的把音轨停下来 ----
     // 一路 ⏭ 到最后一首。连点时每次 playAt 都在 await 之前同步写 currentIndex，
@@ -3573,18 +4997,7 @@ try {
 
     // 引擎的 <audio> 元素不在 DOM 里（new Audio() 不挂载），包一层才看得见
     // 「元素到底停没停」——只改 store 不改元素是这一路反复修过的缺陷形态。
-    const audioPatched = await evaluate(ws, `(() => {
-      window.__audioEls = []
-      const Orig = window.Audio
-      function Wrapped(...args) {
-        const el = new Orig(...args)
-        window.__audioEls.push(el)
-        return el
-      }
-      Wrapped.prototype = Orig.prototype
-      window.Audio = Wrapped
-      return true
-    })()`)
+    const audioPatched = await patchAudioEls(ws)
     assert('能把渲染进程的 window.Audio 包一层（否则「真的暂停了」无从判断）', audioPatched === true, audioPatched)
 
     /** 播放栏 + 音频元素的状态快照 */
@@ -3896,7 +5309,7 @@ try {
     assert('before-quit 注销了本进程注册过的媒体键（且只注销拿到的那些）',
       JSON.stringify([...(dump?.unregistered ?? [])].sort()) === JSON.stringify(['MediaNextTrack', 'MediaPreviousTrack']),
       dump?.unregistered)
-    assert('R3：用户路径（托盘菜单「退出」→ 关窗 → window-all-closed → app.quit → before-quit）只销毁托盘一次',
+    assert('R3：用户路径（托盘菜单「退出」→ app.quit → before-quit）只销毁托盘一次；关窗那条路已经改成「收进托盘」，不再是退出',
       dump?.trayDestroyed === 1, dump?.trayDestroyed)
     assert('退出时四个候选媒体键都已是未注册状态（没有把快捷键漏给下一个进程）',
       JSON.stringify(dump?.quit?.isRegistered) === JSON.stringify(
@@ -3904,6 +5317,203 @@ try {
       dump?.quit?.isRegistered)
 
     await finishMode('媒体键注册结果可查（拿不到的键不影响启动）、托盘图标非空且带 @2x、system:nowPlaying 更新托盘工具提示与菜单、畸形载荷进不了主进程、空队列的指令不发散、playerCommand 往返真的改变了音频元素、用户点「退出」只销毁托盘一次并注销快捷键')
+  }
+
+// ======================================================================
+  // TRAY：后台播放——关窗 / 最小化收进托盘，音乐不能断
+  //
+  // 这个功能唯一真正要证明的事是「窗口不在了，声音还在走」。所以下面每条断言
+  // 都围着同一个观察点转：隐藏之后 <audio> 的 currentTime 有没有继续涨。
+  //
+  // 三个刻意的取证选择：
+  //   - 「窗口藏了没」只能问主进程（渲染进程看不见自己的可见性）；
+  //   - 「还在放吗」读真实的媒体元素，而不是 store 里的 position——
+  //     后者就算音频停了也可能被别的东西写进去；
+  //   - 「叫得回来吗」走两个真实入口：托盘单击、托盘菜单的「显示主窗口」。
+  // ======================================================================
+  if (TRAY) {
+    const rowsReady = await waitFor(ws, `document.querySelectorAll('.track-row:not(.track-row--head)').length === ${PAGE_SIZE}`, 15_000)
+    assert('前置：曲目表渲染完成', rowsReady === true)
+    // 引擎的 <audio> 不在 DOM 里，patch 必须在起播【之前】装（见 patchAudioEls）
+    assert('前置：能把渲染进程的 window.Audio 包一层（否则「还在放吗」无从判断）',
+      (await patchAudioEls(ws)) === true)
+
+    // findMainTarget 返回的是调试**目标对象**，ws 地址在它的 webSocketDebuggerUrl 上
+    // （直接把它塞给 cdp() 会得到 "Invalid URL"，与 inspector 有没有起来无关）
+    const mws = (await findMainTarget())?.webSocketDebuggerUrl ?? null
+    assert('前置：主进程 inspector 可用（窗口可见性只能在主进程问）', mws !== null)
+    const installed = await evalMain(mws, PROBE_INSTALL)
+    assert('前置：托盘探针已装进主进程', installed === 'installed', installed)
+
+    await evaluate(ws, `(() => {
+      document.querySelector('.track-row:not(.track-row--head)')
+        .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      return true
+    })()`)
+    const started = await waitFor(
+      ws,
+      `window.__audioEls[0] && !window.__audioEls[0].paused && window.__audioEls[0].currentTime > 0.3`,
+      20_000,
+    )
+    assert('前置：双击起播、音频在走', started === true)
+    // 后面要反复「等一会儿再量」，出声会持续几十秒；和 PLAYER 模式一样静音跑
+    await evaluate(ws, `window.__audioEls[0].volume = 0; true`)
+
+    const WIN = `(() => {
+      const { BrowserWindow } = require('electron')
+      const all = BrowserWindow.getAllWindows()
+      const w = all[0]
+      if (!w) return { windows: 0 }
+      return {
+        windows: all.length,
+        visible: w.isVisible(),
+        minimized: w.isMinimized(),
+        destroyed: w.isDestroyed(),
+      }
+    })()`
+    const AUDIO = `(() => {
+      const el = window.__audioEls && window.__audioEls[0]
+      return {
+        elements: window.__audioEls ? window.__audioEls.length : -1,
+        currentTime: el ? el.currentTime : null,
+        paused: el ? el.paused : null,
+        title: document.querySelector('.player-title')?.textContent.trim() ?? null,
+        playLabel: document.querySelector('.player-play')?.getAttribute('aria-label') ?? null,
+      }
+    })()`
+
+    const beforeHide = { win: await evalMain(mws, WIN), audio: await evaluate(ws, AUDIO) }
+    console.log(`\n[TRAY] 收起之前: ${JSON.stringify(beforeHide)}`)
+    assert('前置：窗口可见、只有一个窗口、正在放', beforeHide.win.visible === true && beforeHide.audio.paused === false)
+
+    // ---- 1. 关窗（×）→ 收进托盘，音乐继续 ----
+    //
+    // 走真实入口：`win.close()` 就是点标题栏 × 时系统发 WM_CLOSE 之后走的那一步，
+    // 会发出窗口的 'close' 事件——被测代码正是靠这个事件把窗口收进托盘的。
+    //
+    // 这里**不用**渲染进程的 window.close()：它一样会发出 close 事件，但 CDP 的
+    // 求值调用会连着自己那条连接一起断掉（目标随关闭流程被摘掉），于是后面
+    // 所有 evaluate 都会以「CDP 连接失败」告终——而窗口其实好好地藏在托盘里。
+    await evalMain(mws, `(() => {
+      require('electron').BrowserWindow.getAllWindows()[0].close()
+      return true
+    })()`)
+    const hidden = await waitForMain(mws, `require('electron').BrowserWindow.getAllWindows()[0]?.isVisible() === false`, 8000)
+    await sleep(1200)
+    const afterClose = { win: await evalMain(mws, WIN), audio: await evaluate(ws, AUDIO) }
+    console.log(`[TRAY] 关窗之后: ${JSON.stringify(afterClose)}`)
+    assert('关窗后窗口只是藏起来，没有被销毁', hidden === true
+      && afterClose.win.destroyed === false && afterClose.win.windows === 1, JSON.stringify(afterClose.win))
+    assert('关窗后没有退出应用：进程还活着、页面还能求值、音频元素还在',
+      afterClose.audio.elements === 1, JSON.stringify(afterClose.audio))
+    assert('关窗后仍然是播放状态（这是「后台播放」四个字的全部意思）',
+      afterClose.audio.paused === false && afterClose.audio.playLabel === '暂停',
+      `paused=${afterClose.audio.paused} 按钮=${afterClose.audio.playLabel}`)
+
+    // 隐藏期间位置必须继续前进。这一条才是关键：窗口藏起来了，
+    // 但渲染进程没有被节流、音频也没有被挂起。
+    await sleep(2000)
+    const whileHidden = await evaluate(ws, AUDIO)
+    console.log(`[TRAY] 隐藏 2 秒后: currentTime ${afterClose.audio.currentTime?.toFixed(2)} → ${whileHidden.currentTime?.toFixed(2)}`)
+    assert('隐藏期间播放位置继续前进（后台播放的关键证据）',
+      whileHidden.currentTime > afterClose.audio.currentTime + 1,
+      `${afterClose.audio.currentTime?.toFixed(2)} → ${whileHidden.currentTime?.toFixed(2)}`)
+
+    // ---- 2. 托盘单击把窗口叫回来 ----
+    const clickedTray = await evalMain(mws, `(() => {
+      const t = globalThis.__fnmusicTray
+      if (!t) return '没有托盘实例'
+      t.emit('click')
+      return 'clicked'
+    })()`)
+    const shownAgain = await waitForMain(mws, `require('electron').BrowserWindow.getAllWindows()[0]?.isVisible() === true`, 8000)
+    const afterRestore = { win: await evalMain(mws, WIN), audio: await evaluate(ws, AUDIO) }
+    console.log(`[TRAY] 托盘单击后: ${JSON.stringify(afterRestore)}`)
+    assert('单击托盘图标把窗口叫回来（用户找得到它）',
+      clickedTray === 'clicked' && shownAgain === true, clickedTray)
+    assert('回来之后窗口是正常状态（不是最小化着回来）',
+      afterRestore.win.minimized === false && afterRestore.win.visible === true, JSON.stringify(afterRestore.win))
+    assert('回来之后还是那首、还在放、位置接着往前走',
+      afterRestore.audio.title === beforeHide.audio.title
+      && afterRestore.audio.paused === false
+      && afterRestore.audio.currentTime >= whileHidden.currentTime,
+      `${afterRestore.audio.title} / paused=${afterRestore.audio.paused}`)
+
+    // ---- 3. 最小化 → 【不进托盘】，老实待在任务栏 ----
+    //
+    // 这是刻意的分工：关窗 = 收进托盘继续放，最小化 = 任务栏里待着。
+    // 所以这里要证明的正好是上一步的反面：窗口最小化了，但**没有**被藏起来、
+    // 也**没有**弹「已收进托盘」的提示。
+    const balloonsBeforeMin = await evalMain(mws, `globalThis.__fnmusicProbe.balloons.length`)
+    await evalMain(mws, `(() => {
+      require('electron').BrowserWindow.getAllWindows()[0].minimize()
+      return true
+    })()`)
+    const minState = await waitForMain(mws, `require('electron').BrowserWindow.getAllWindows()[0]?.isMinimized() === true`, 8000)
+    await sleep(1500)
+    const afterMin = {
+      win: await evalMain(mws, WIN),
+      audio: await evaluate(ws, AUDIO),
+      balloons: await evalMain(mws, `globalThis.__fnmusicProbe.balloons.length`),
+    }
+    console.log(`[TRAY] 最小化之后: ${JSON.stringify(afterMin)}`)
+    assert('最小化真的最小化（不是被藏起来）—— 任务栏里还留着它',
+      minState === true && afterMin.win.minimized === true && afterMin.win.destroyed === false,
+      JSON.stringify(afterMin.win))
+    // 托盘那条路没被走到：气泡只在关窗时弹过一次，最小化不该再弹
+    assert('最小化没有走托盘那条路（没有再弹「已收进托盘」的提示）',
+      afterMin.balloons === balloonsBeforeMin, `${balloonsBeforeMin} → ${afterMin.balloons}`)
+    assert('最小化之后音乐照旧在放',
+      afterMin.audio.paused === false && afterMin.audio.currentTime > afterRestore.audio.currentTime,
+      `${afterRestore.audio.currentTime?.toFixed(2)} → ${afterMin.audio.currentTime?.toFixed(2)}`)
+
+    // ---- 4. 托盘菜单能把**最小化的**窗口也叫回来（要求先 restore 再 show）----
+    const clickMenu = (label) => evalMain(mws, `(() => {
+      const menu = globalThis.__fnmusicTrayMenu
+      if (!menu) return '还没有菜单'
+      const item = menu.items.find((i) => i.label === ${JSON.stringify(label)})
+      if (!item) return '没有这一项'
+      item.click()
+      return 'clicked'
+    })()`)
+    const clickedShow = await clickMenu('显示主窗口')
+    const shown2 = await waitForMain(mws, `require('electron').BrowserWindow.getAllWindows()[0]?.isVisible() === true`, 8000)
+    const afterMenu = await evalMain(mws, WIN)
+    console.log(`[TRAY] 菜单「显示主窗口」之后: ${JSON.stringify(afterMenu)}`)
+    assert('托盘菜单的「显示主窗口」也能还原', clickedShow === 'clicked' && shown2 === true, clickedShow)
+    // 最小化的窗口若不先 restore() 就被 show()，会以最小化形态回来——
+    // 「点了没反应」的经典写法。这条就是挡它的。
+    assert('从最小化还原时窗口不是最小化状态（先 restore 再 show）',
+      afterMenu.minimized === false, JSON.stringify(afterMenu))
+
+    // ---- 5. 托盘上的曲目信息 + 收进托盘时的提示 + 主进程没有异常 ----
+    const trayState = await evalMain(mws, `(() => {
+      const p = globalThis.__fnmusicProbe
+      return {
+        tip: p.tooltips[p.tooltips.length - 1] ?? null,
+        balloonCount: p.balloons.length,
+        balloonTitle: p.balloons[0]?.title ?? null,
+        menuFirst: (globalThis.__fnmusicTrayMenu?.items[0]?.label) ?? null,
+        errors: p.errors,
+      }
+    })()`)
+    console.log(`[TRAY] 托盘状态: ${JSON.stringify(trayState)}`)
+    assert('托盘工具提示跟上了正在播放的曲目',
+      typeof trayState.tip === 'string' && trayState.tip.includes('测试曲目'), trayState.tip)
+    assert('托盘菜单首行也是正在播放的曲目', String(trayState.menuFirst).includes('测试曲目'), trayState.menuFirst)
+    // 只提示一次：这个模式里只有关窗该弹它（最小化第 3 步已经验过不弹）
+    assert('收进托盘给了用户一次提示（且只给一次）',
+      trayState.balloonCount === 1, trayState.balloonCount)
+    assert('整段过程主进程没有未捕获异常（隐藏/还原都不该抛）',
+      JSON.stringify(trayState.errors) === '[]', JSON.stringify(trayState.errors))
+
+    // 最后把窗口叫回来截图，留一张「从托盘还原后界面完好」的现场
+    await sleep(300)
+    const shotTray = await cdp(ws, 'Page.captureScreenshot', { format: 'png' }, 60_000)
+    writeFileSync('probe-output/tray-restored.png', Buffer.from(shotTray.data, 'base64'))
+    console.log('截图: probe-output/tray-restored.png')
+
+    await finishMode('TRAY：关窗 = 收进托盘（窗口藏起来、不销毁、不退出，隐藏期间音频继续播、位置继续走）；最小化 = 留在任务栏（没被藏起来、也没弹托盘提示），音乐照旧在放；托盘单击与菜单「显示主窗口」都能把它叫回来（且回来时不是最小化状态）；托盘工具提示/菜单跟着正在播的曲目，收进托盘只提示一次，全程主进程无未捕获异常')
   }
 
   // 失败分支：曲目接口返回业务错误码时，界面必须给出可见的错误框而不是白屏，
@@ -4288,7 +5898,13 @@ try {
   console.log('\n第一页断言:')
   assert('标题为「全部曲目」', p1.heading === '全部曲目', p1.heading)
   assert(`总数显示 ${TOTAL_TRACKS} 首`, p1.count === `${TOTAL_TRACKS} 首`, p1.count)
-  assert('表头列为 #/标题/艺术家/专辑/时长', JSON.stringify(p1.headCols) === JSON.stringify(['#', '标题', '艺术家', '专辑', '时长']), p1.headCols)
+  // 列序**照官方**：官方那张表是 # | 歌曲 | 专辑 | 收藏 | 时长 | 大小 | 格式，
+      // 其中「歌曲」一格是曲名 + 艺术家上下两行（艺术家不再是独立一列）。
+      // Task C 那版是 #/标题/艺术家/专辑/时长——这条断言钉的是列序本身，
+      // 改版时必须跟着改，不能删。
+      assert('表头列为 #/歌曲/专辑/收藏/时长/大小/格式',
+        JSON.stringify(p1.headCols) === JSON.stringify(['#', '歌曲', '专辑', '收藏', '时长', '大小', '格式']),
+        p1.headCols)
   assert(`首页正好 ${PAGE_SIZE} 行（分页生效，没有拉全量）`, p1.rowCount === PAGE_SIZE, p1.rowCount)
   assert('第 1 行序号为 1', p1.first?.index === '1', p1.first?.index)
   assert('第 1 行标题正确', p1.first?.title === '测试曲目 0001', p1.first?.title)
@@ -4310,11 +5926,16 @@ try {
       && coverSrc.pathname.startsWith('/cover/')
       && coverSrc.searchParams.get('t') !== null,
     p1.coverSrcSample)
-  // Task C：「宽松大封面」把行封面从 36px 提到 52px（见 TrackList 的 COVER_SIZE）。
-  // 这条断言原来钉的是 36，改版时必须同步——它钉的是尺寸本身，
-  // 不是某一次改动的结果；下面仍然要求封面是正方形。
-  assert('缩略图为 52×52 圆角（Task C 放宽到 48–56 区间）',
-    p1.thumbBox?.w === 52 && p1.thumbBox?.h === 52, p1.thumbBox)
+  // 尺寸钉的是**官方值** 40px（行高 48px）。Task C 那版是 52px「宽松大封面」，
+  // 向官方看齐就是反过来一档——这条断言跟着官方走，见 TrackList 的 COVER_SIZE。
+  assert('缩略图为 40×40（官方尺寸，行高 48px）',
+    p1.thumbBox?.w === 40 && p1.thumbBox?.h === 40, p1.thumbBox)
+  // 官方那三列的内容：大小是「124 MB」这种格式化结果，格式取 audioSpec.format，
+  // 收藏列是只读状态（第 1 首已收藏、第 2 首未收藏，两种形态各钉一次）。
+  assert('大小列为「124 MB」（字节数已格式化，不是原始 size）', p1.first?.size === '124 MB', p1.first?.size)
+  assert('格式列取自 audioSpec.format（FLAC）', p1.first?.format === 'FLAC', p1.first?.format)
+  assert('收藏列反映 isFavorite（第 1 首已收藏 → col-fav--on）',
+    p1.first?.favOn === true && p1.second?.favOn === false, `${p1.first?.favOn}/${p1.second?.favOn}`)
   assert('无错误框 / 无 loading 残留', p1.errorBox === null && p1.loading === null)
   // Task B：翻页控件由「加载更多」按钮换成了无限滚动的哨兵。
   // 这里**必须**同时钉住「哨兵在」与「按钮没了」：只断言后者的话，
@@ -4506,7 +6127,7 @@ try {
   console.error('\n验证失败:', err.message)
   process.exitCode = 1
 } finally {
-  try { app.kill() } catch { /* 已退出 */ }
+  try { app?.kill() } catch { /* 已退出 */ }
   killKeyHolder()
   await new Promise((r) => server.close(r))
   if (cdn) await new Promise((r) => cdn.server.close(r))

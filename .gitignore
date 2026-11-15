@@ -7,3 +7,5 @@ probe-output/
 implementation/
 .superpowers/
 *.tsbuildinfo
+release/
+build/icon-*.png
