@@ -23,6 +23,11 @@ describe('parseEnvelope', () => {
     expect(r).toEqual({ n: 7 })
   })
 
+  it('接受其它 2xx 成功状态', () => {
+    const r = parseEnvelope<{ n: number }>(201, { code: 0, msg: '', data: { n: 8 } })
+    expect(r).toEqual({ n: 8 })
+  })
+
   it('code 100002 抛出，且 kind 映射为 bad-request、code 被保留', () => {
     const err = captureError(() => parseEnvelope(200, { code: 100002, msg: 'invalid arguments', data: null }))
     expect(err.kind).toBe('bad-request')
@@ -43,6 +48,20 @@ describe('parseEnvelope', () => {
     const err = captureError(() => parseEnvelope(401, { code: 500, msg: 'boom', data: null }))
     expect(err.kind).toBe('unauthorized')
     expect(err.status).toBe(401)
+  })
+
+  it('HTTP 401 + code 0 仍优先判定 unauthorized', () => {
+    const err = captureError(() => parseEnvelope(401, { code: 0, msg: '', data: null }))
+    expect(err.kind).toBe('unauthorized')
+    expect(err.code).toBe(0)
+    expect(err.status).toBe(401)
+  })
+
+  it('HTTP 500 + code 0 不能作为成功信封返回', () => {
+    const err = captureError(() => parseEnvelope(500, { code: 0, msg: '', data: null }))
+    expect(err.kind).toBe('server')
+    expect(err.code).toBe(0)
+    expect(err.status).toBe(500)
   })
 
   it('隔离 code 分支：HTTP 200 + code 99999 即判定 unauthorized', () => {

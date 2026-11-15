@@ -1,10 +1,11 @@
 import { app, safeStorage } from 'electron'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   createCredentialStore,
   type CredentialStore,
 } from './credentials'
+import { writeFileAtomically } from './atomicWrite'
 
 /** 生产环境的凭据存储：用 safeStorage（Windows 走 DPAPI）加密 */
 export function createElectronCredentialStore(): CredentialStore {
@@ -21,9 +22,9 @@ export function createElectronCredentialStore(): CredentialStore {
       }
     },
     write: (p, b) => {
-      mkdirSync(dirname(p), { recursive: true })
-      // 0o600：凭据密文不该是 world-readable
-      writeFileSync(p, b, { mode: 0o600 })
+      // 临时密文与正式文件同目录，rename 在同一卷内原子替换；旧凭据在新文件
+      // 完整写好以前保持原样。0o600：凭据密文不该是 world-readable。
+      writeFileAtomically(p, b, 0o600)
     },
     remove: (p) => {
       try {

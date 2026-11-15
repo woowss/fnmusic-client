@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { createApp, type AppState } from '../src/main/app'
+import { createSessionTokenWriter } from '../src/main/sessionCookie'
 import { FETCH_BLOCKED_PORTS, header, startMockServer, json, type MockRoute } from './helpers/mockServer'
 import type { CredentialStore, StoredCredentials } from '../src/main/credentials'
 import type { RelayDeps, RelayHandle } from '../src/main/relay'
@@ -9,7 +10,10 @@ import type { RelayDeps, RelayHandle } from '../src/main/relay'
 // 只记录 startStreamRelay 建出来的 handle，实现仍然走真的。
 // 「并发登录泄漏了一个监听端口」这件事在测试里没有别的观察点：
 // 那个孤儿代理的地址从未被返回给任何人，只能从建过几个 handle 入手查。
-const relaySpy = vi.hoisted(() => ({ started: [] as Array<{ port: number }> }))
+const relaySpy = vi.hoisted(() => ({
+  started: [] as Array<{ port: number; close: () => Promise<void> }>,
+  closeControl: null as null | { port: number | null; gate: Promise<void>; started: () => void },
+}))
 
 vi.mock('../src/main/relay', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/relay')>()
@@ -17,8 +21,22 @@ vi.mock('../src/main/relay', async (importOriginal) => {
     ...actual,
     startStreamRelay: async (deps: RelayDeps): Promise<RelayHandle> => {
       const handle = await actual.startStreamRelay(deps)
-      relaySpy.started.push(handle)
-      return handle
+      const tracked: RelayHandle = {
+        port: handle.port,
+        url: handle.url.bind(handle),
+        coverUrl: handle.coverUrl.bind(handle),
+        close: async () => {
+          const control = relaySpy.closeControl
+          if (control && (control.port === null || control.port === handle.port)) {
+            control.port = handle.port
+            control.started()
+            await control.gate
+          }
+          await handle.close()
+        },
+      }
+      relaySpy.started.push(tracked)
+      return tracked
     },
   }
 })
@@ -44,15 +62,22 @@ const TRACK = {
 let cleanup: (() => Promise<void>) | null = null
 afterEach(async () => {
   if (cleanup) { await cleanup(); cleanup = null }
+  relaySpy.closeControl = null
 })
 
 /** mock 服务端实际收到的请求。mock 只按 pathname 匹配，query 与 Cookie 必须自己留证。 */
-type RequestLog = { url: string; cookie: string | undefined }
+type RequestLog = { url: string; method: string | undefined; cookie: string | undefined; body: string }
 /** 记录 login 请求体的容器，用来断言口令只以 sha256 形态上线 */
 type Capture = { loginBody?: string; requests: RequestLog[] }
 
 function newCapture(): Capture {
   return { requests: [] }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
 }
 
 /** 除 track/stream 以外的全部路由；302 用例要自己换掉 stream 那一条 */
@@ -89,10 +114,18 @@ function baseRoutes(capture?: Capture): MockRoute[] {
       json(res, 200, { code: 0, msg: '', data: { list: [{ guid: 'ar1', name: '歌手', coverId: null, createdAt: 1, updatedAt: 1, trackCount: 3, albumCount: 1 }], total: 1 } }) },
     { method: 'GET', path: '/music/api/v1/favorite-track/list', handler: (_r, res) =>
       json(res, 200, { code: 0, msg: '', data: { list: [TRACK], total: 1 } }) },
+    { method: 'POST', path: '/music/api/v1/favorite-track/create', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: null }) },
+    { method: 'POST', path: '/music/api/v1/favorite-track/delete', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: null }) },
     { method: 'GET', path: '/music/api/v1/play-history/list', handler: (_r, res) =>
       json(res, 200, { code: 0, msg: '', data: { list: [TRACK], total: 1 } }) },
     { method: 'GET', path: '/music/api/v1/search/track', handler: (_r, res) =>
       json(res, 200, { code: 0, msg: '', data: { list: [TRACK], total: 1 } }) },
+    { method: 'GET', path: '/music/api/v1/search/album', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: { list: [], total: 0 } }) },
+    { method: 'GET', path: '/music/api/v1/search/artist', handler: (_r, res) =>
+      json(res, 200, { code: 0, msg: '', data: { list: [], total: 0 } }) },
     { method: 'GET', path: '/music/api/v1/static/cover', handler: (_r, res) => {
       res.writeHead(200, { 'content-type': 'image/jpeg' })
       res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))
@@ -120,7 +153,7 @@ function record(capture: Capture, list: MockRoute[]): MockRoute[] {
   return list.map((r) => ({
     ...r,
     handler: (req, res, body) => {
-      capture.requests.push({ url: req.url ?? '', cookie: header(req, 'cookie') })
+      capture.requests.push({ url: req.url ?? '', method: req.method, cookie: header(req, 'cookie'), body })
       r.handler(req, res, body)
     },
   }))
@@ -510,10 +543,14 @@ describe('凭据不外泄', () => {
     await app.login({ origin, accessCode: ACCESS, username: USER, password: SECRET_PW, rememberPassword: true })
 
     const st = app.status()
-    // 字段集固定：多出 token / password 之类的字段必须让用例变红
+    // 字段集固定：多出 token / password 之类的字段必须让用例变红。
+    // savedOrigin / canAutoLogin 是「记住登录」新加的两个**非秘密**字段：
+    // 服务器地址本来就要预填（用户就是不想每次手打它），canAutoLogin 是个布尔位。
+    // 秘密仍然是秘密，下面照旧逐条钉住。
     expect(Object.keys(st).sort()).toEqual(
-      ['loggedIn', 'rememberPassword', 'savedUsername', 'serverName', 'userName']
+      ['canAutoLogin', 'credentialWarning', 'loggedIn', 'rememberPassword', 'savedOrigin', 'savedUsername', 'serverName', 'sessionId', 'userName']
     )
+    expect(st.sessionId).toMatch(/^[0-9a-f]{64}$/)
     const serialized = JSON.stringify(st)
     expect(serialized).not.toContain(TOKEN)
     expect(serialized).not.toContain(SECRET_PW)
@@ -725,7 +762,7 @@ describe('已存凭据的回填（R3）', () => {
     }
   }
 
-  it('createApp 即回填 savedUsername / rememberPassword，且不夹带口令与访问码', async () => {
+  it('createApp 即回填 savedUsername / savedOrigin / rememberPassword，且不夹带口令与访问码', async () => {
     const app = createApp({
       credentialStore: storeWith({
         origin: 'https://nas.local:5666',
@@ -739,19 +776,24 @@ describe('已存凭据的回填（R3）', () => {
     const st = app.status()
     expect(st.savedUsername).toBe('saved-user')
     expect(st.rememberPassword).toBe(true)
-    // 回填不等于已登录：磁盘上有凭据也要用户点一次登录
+    // 四样俱全，所以开机可以自动登录
+    expect(st.canAutoLogin).toBe(true)
+    // 回填不等于已登录：磁盘上有凭据也要等自动登录那次调用（或用户点登录）才成会话
     expect(st.loggedIn).toBe(false)
     expect(st.userName).toBeNull()
 
-    // 跨出主进程的只有用户名与一个布尔位
+    // 跨出主进程的只有服务器地址、用户名和两个布尔位 —— 两个秘密一个都不出去。
+    //
+    // 「连 source 都不出去」这条旧约定在这里**被有意放宽**：用户要的正是
+    // 「别再让我手打服务器地址」。地址不是秘密——它由用户自己填、还印在侧边栏上；
+    // 而口令与访问码仍然只存在于主进程的加密存储里。
     expect(Object.keys(st).sort()).toEqual(
-      ['loggedIn', 'rememberPassword', 'savedUsername', 'serverName', 'userName']
+      ['canAutoLogin', 'credentialWarning', 'loggedIn', 'rememberPassword', 'savedOrigin', 'savedUsername', 'serverName', 'sessionId', 'userName']
     )
+    expect(st.savedOrigin).toBe('https://nas.local:5666')
     const serialized = JSON.stringify(st)
     expect(serialized).not.toContain('saved-pw-1234')
     expect(serialized).not.toContain('saved-ac-9000')
-    // 连源都不出去：渲染进程只需要用户名，origin 由用户在表单里填
-    expect(serialized).not.toContain('nas.local')
   })
 
   it('存了用户名但没存口令时 rememberPassword 为 false', async () => {
@@ -891,20 +933,112 @@ describe('列表与封面的查询参数（R6）', () => {
     // 参数名是 q：写 keyword 会得到 code 100002（HTTP 仍是 200，极易漏）。
     const search = await app.searchTracks('love', 1, 25)
     expect(search.ok).toBe(true)
+    expect((await app.searchAlbums('love', 2, 15)).ok).toBe(true)
+    expect((await app.searchArtists('love', 3, 10)).ok).toBe(true)
 
     const urls = capture.requests.map((q) => q.url)
     expect(urls).toContain('/music/api/v1/favorite-track/list?page=2&size=30')
     expect(urls).toContain('/music/api/v1/play-history/list?page=3&size=40')
     expect(urls).toContain('/music/api/v1/search/track?q=love&page=1&size=25')
+    expect(urls).toContain('/music/api/v1/search/album?q=love&page=2&size=15')
+    expect(urls).toContain('/music/api/v1/search/artist?q=love&page=3&size=10')
     // 搜索请求绝不允许出现 keyword（那是写反参数的信号）
     expect(urls.some((u) => u.includes('keyword'))).toBe(false)
+  })
+
+  it('收藏写入只打官方 create/delete 路径，并原样透传 trackGUID', async () => {
+    const { app, origin, capture } = await makeApp(null, routes())
+    await loginOnFetchableRelay(app, origin)
+
+    const guid = 'online:track:nm:00123'
+    expect((await app.setFavorite(guid, true)).ok).toBe(true)
+    expect((await app.setFavorite(guid, false)).ok).toBe(true)
+
+    const writes = capture.requests.filter((request) => request.method === 'POST'
+      && request.url.startsWith('/music/api/v1/favorite-track/'))
+    expect(writes.map(({ url, body }) => [url, JSON.parse(body)])).toEqual([
+      ['/music/api/v1/favorite-track/create', { trackGUID: guid }],
+      ['/music/api/v1/favorite-track/delete', { trackGUID: guid }],
+    ])
+  })
+
+  it('服务端拒绝收藏时返回失败，不尝试任何推测路由', async () => {
+    const rejectedRoutes = routes().filter((route) => route.path !== '/music/api/v1/favorite-track/create')
+    rejectedRoutes.push({
+      method: 'POST', path: '/music/api/v1/favorite-track/create',
+      handler: (_request, res) => json(res, 200, { code: 100002, msg: '在线曲目不支持收藏', data: null }),
+    })
+    const { app, origin, capture } = await makeApp(null, rejectedRoutes)
+    await loginOnFetchableRelay(app, origin)
+
+    const result = await app.setFavorite('online:track:nm:denied', true)
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.message).toBe('在线曲目不支持收藏')
+    const writes = capture.requests.filter((request) => request.method === 'POST'
+      && request.url.startsWith('/music/api/v1/favorite-track/'))
+    expect(writes.map((request) => request.url)).toEqual(['/music/api/v1/favorite-track/create'])
+  })
+
+  it.each([
+    { status: 401, kind: 'unauthorized' },
+    { status: 500, kind: 'server' },
+  ])('HTTP $status + code 0 收藏响应返回失败', async ({ status, kind }) => {
+    const failingRoutes = routes().filter((route) => route.path !== '/music/api/v1/favorite-track/create')
+    failingRoutes.push({
+      method: 'POST', path: '/music/api/v1/favorite-track/create',
+      handler: (_request, res) => json(res, status, { code: 0, msg: '', data: null }),
+    })
+    const { app, origin } = await makeApp(null, failingRoutes)
+    await loginOnFetchableRelay(app, origin)
+
+    const result = await app.setFavorite('online:track:nm:http-error', true)
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error.kind).toBe(kind)
+      expect(result.error.status).toBe(status)
+      expect(result.error.code).toBe(0)
+    }
+  })
+
+  it('旧登录会话里的收藏响应不能被报告为新会话成功', async () => {
+    let releaseResponse!: () => void
+    const responseGate = new Promise<void>((resolve) => { releaseResponse = resolve })
+    const delayedRoutes = routes().filter((route) => route.path !== '/music/api/v1/favorite-track/create')
+    delayedRoutes.push({
+      method: 'POST', path: '/music/api/v1/favorite-track/create',
+      handler: async (_request, res) => {
+        await responseGate
+        json(res, 200, { code: 0, msg: '', data: null })
+      },
+    })
+    const { app, origin, capture } = await makeApp(null, delayedRoutes)
+    await loginOnFetchableRelay(app, origin)
+
+    const oldWrite = app.setFavorite('online:track:nm:stale', true)
+    for (let attempt = 0; attempt < 100 && !capture.requests.some((request) => request.url === '/music/api/v1/favorite-track/create'); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(capture.requests.some((request) => request.url === '/music/api/v1/favorite-track/create')).toBe(true)
+
+    const replacementLogin = await app.login({
+      origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: false,
+    })
+    expect(replacementLogin.ok).toBe(true)
+    releaseResponse()
+
+    const staleResult = await oldWrite
+    expect(staleResult.ok).toBe(false)
+    if (!staleResult.ok) expect(staleResult.error.kind).toBe('unauthorized')
+    expect(app.status().loggedIn).toBe(true)
   })
 })
 
 describe('收藏 / 历史 / 搜索：未登录一律 unauthorized', () => {
   it('三个新端点未登录时都返回 kind=unauthorized', async () => {
     const { app } = await makeApp()
-    for (const call of [() => app.listFavorites(1, 10), () => app.listHistory(1, 10), () => app.searchTracks('x', 1, 10)]) {
+    for (const call of [() => app.listFavorites(1, 10), () => app.setFavorite('t1', true), () => app.listHistory(1, 10), () => app.searchTracks('x', 1, 10), () => app.searchAlbums('x', 1, 10), () => app.searchArtists('x', 1, 10)]) {
       const r = await call()
       expect(r.ok).toBe(false)
       if (!r.ok) expect(r.error.kind).toBe('unauthorized')
@@ -933,9 +1067,10 @@ describe('并发登录（R7）', () => {
     expect(app.status().loggedIn).toBe(true)
 
     // 两次登录各建了一个代理（都真的走到了 startStreamRelay），
-    // 因此「多余的有没有被关掉」才有内容可查。
+    // 但代次可能已让败者提前退出；若它已经建出代理，则必须已关闭。
     const started = relaySpy.started.slice(baseline)
-    expect(started).toHaveLength(2)
+    expect(started.length).toBeGreaterThanOrEqual(1)
+    expect(started.length).toBeLessThanOrEqual(2)
 
     const su = await app.streamUrl('t1')
     if (!su.ok) throw new Error('streamUrl failed')
@@ -962,9 +1097,534 @@ describe('并发登录（R7）', () => {
     expect(app.status().loggedIn).toBe(false)
     expect(app.currentOrigin()).toBeNull()
 
-    // 它中途建出来的代理必须自己关掉，不能留成孤儿
+    // 若请求推进到代理创建阶段，代理必须自己关掉；更早被代次拦住时则不应创建。
+    const started = relaySpy.started.slice(baseline)
+    expect(started.length).toBeLessThanOrEqual(1)
+    for (const handle of started) expect(await portIsClosed(handle.port)).toBe(true)
+  })
+
+  it('Cookie set pending 时对外仍未登录，logout 排队清除迟到 token 并关闭代理', async () => {
+    const firstSetGate = deferred<void>()
+    const setStarted = deferred<void>()
+    const removalFinished = deferred<void>()
+    let cookie: string | null = null
+    const writer = createSessionTokenWriter({
+      set: async ({ value }) => {
+        setStarted.resolve()
+        await firstSetGate.promise
+        cookie = value
+      },
+      remove: async () => {
+        cookie = null
+        removalFinished.resolve()
+      },
+    })
+    const baseline = relaySpy.started.length
+    const srv = await startMockServer(routes())
+    const save = vi.fn()
+    const app = createApp({
+      credentialStore: { load: () => null, save, clear: () => undefined },
+      onSessionToken: writer,
+    })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    const pendingLogin = app.login({
+      origin: srv.baseUrl, accessCode: 'c', username: USER, password: PASS, rememberPassword: true,
+    })
+    await setStarted.promise
+    expect(app.status().loggedIn).toBe(false)
+    expect((await app.listTracks(1, 10))).toMatchObject({ ok: false, error: { kind: 'unauthorized' } })
+
+    app.logout()
+    firstSetGate.resolve()
+    const result = await pendingLogin
+    await removalFinished.promise
+
+    expect(result.ok).toBe(false)
+    expect(app.status().loggedIn).toBe(false)
+    expect(cookie).toBeNull()
+    expect(save).not.toHaveBeenCalled()
     const started = relaySpy.started.slice(baseline)
     expect(started).toHaveLength(1)
     expect(await portIsClosed(started[0].port)).toBe(true)
+  })
+
+  it('同源并发登录时胜者 token 与身份最终一致，输家 relay 被关闭', async () => {
+    const firstSetGate = deferred<void>()
+    const firstSetStarted = deferred<void>()
+    const winnerCleanupQueued = deferred<void>()
+    let cookie: string | null = null
+    const cookieEvents: string[] = []
+    const writer = createSessionTokenWriter({
+      set: async ({ value }) => {
+        cookieEvents.push(`set:start:${value}`)
+        if (value === 'loser-token') {
+          firstSetStarted.resolve()
+          await firstSetGate.promise
+        }
+        cookie = value
+        cookieEvents.push(`set:end:${value}`)
+      },
+      remove: async () => { cookieEvents.push('remove'); cookie = null },
+    })
+    const loginPath = '/music/api/v1/user/password-login'
+    const customRoutes = routes().map((route) => route.path !== loginPath ? route : ({
+      ...route,
+      handler: (_request: Parameters<MockRoute['handler']>[0], response: Parameters<MockRoute['handler']>[1], body: string) => {
+        const username = (JSON.parse(body) as { username: string }).username
+        const isWinner = username === 'winner'
+        json(response, 200, {
+          code: 0, msg: '',
+          data: {
+            userToken: isWinner ? 'winner-token' : 'loser-token',
+            user: { guid: username, name: `${username}-user`, role: 'admin', lastAccessedAt: null, createdAt: 1, updatedAt: 1 },
+          },
+        })
+      },
+    }))
+    const baseline = relaySpy.started.length
+    const srv = await startMockServer(customRoutes)
+    const onSessionToken = (origin: string, token: string | null): Promise<void> => {
+      // A same-origin replacement first queues removal of the pending origin's cookie.
+      // The replacement cannot reach its own set until that removal finishes, so this is the
+      // deterministic boundary proving login B has joined the FIFO behind login A's pending set.
+      if (token === null) winnerCleanupQueued.resolve()
+      return writer(origin, token)
+    }
+    const app = createApp({ credentialStore: null, onSessionToken })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    const loser = app.login({ origin: srv.baseUrl, accessCode: 'c', username: 'loser', password: PASS, rememberPassword: false })
+    await firstSetStarted.promise
+    const winner = app.login({ origin: srv.baseUrl, accessCode: 'c', username: 'winner', password: PASS, rememberPassword: false })
+    await winnerCleanupQueued.promise
+    expect(app.status().loggedIn).toBe(false)
+
+    firstSetGate.resolve()
+    const [loserResult, winnerResult] = await Promise.all([loser, winner])
+    expect(loserResult.ok).toBe(false)
+    expect(winnerResult.ok).toBe(true)
+    expect(cookieEvents).toEqual([
+      'set:start:loser-token',
+      'set:end:loser-token',
+      'remove',
+      'set:start:winner-token',
+      'set:end:winner-token',
+    ])
+    expect(cookie).toBe('winner-token')
+    expect(app.status()).toMatchObject({ loggedIn: true, userName: 'winner-user' })
+    expect((await app.listTracks(1, 10)).ok).toBe(true)
+
+    const started = relaySpy.started.slice(baseline)
+    expect(started).toHaveLength(2)
+    const stream = await app.streamUrl('t1')
+    if (!stream.ok) throw new Error('streamUrl failed')
+    const winnerPort = Number(new URL(stream.value).port)
+    expect(await portIsClosed(winnerPort)).toBe(false)
+    expect(await portIsClosed(started.find((relay) => relay.port !== winnerPort)!.port)).toBe(true)
+  })
+
+  it('失败登录清理等待 relay.close 时若新登录已成功，不得移除胜者 cookie', async () => {
+    const closeGate = deferred<void>()
+    const closeStarted = deferred<void>()
+    relaySpy.closeControl = { port: null, gate: closeGate.promise, started: () => closeStarted.resolve() }
+    const baseline = relaySpy.started.length
+    const cookieEvents: string[] = []
+    let cookie: string | null = null
+    const writer = createSessionTokenWriter({
+      set: async ({ value }) => {
+        cookieEvents.push(`set:${value}`)
+        if (value === 'loser-token') throw new Error('simulated cookie failure')
+        cookie = value
+      },
+      remove: async () => {
+        cookieEvents.push('remove')
+        cookie = null
+      },
+    })
+    const loginPath = '/music/api/v1/user/password-login'
+    const customRoutes = routes().map((route) => route.path !== loginPath ? route : ({
+      ...route,
+      handler: (_request: Parameters<MockRoute['handler']>[0], response: Parameters<MockRoute['handler']>[1], body: string) => {
+        const username = (JSON.parse(body) as { username: string }).username
+        const isWinner = username === 'winner'
+        json(response, 200, {
+          code: 0, msg: '',
+          data: {
+            userToken: isWinner ? 'winner-token' : 'loser-token',
+            user: { guid: username, name: `${username}-user`, role: 'admin', lastAccessedAt: null, createdAt: 1, updatedAt: 1 },
+          },
+        })
+      },
+    }))
+    const srv = await startMockServer(customRoutes)
+    const app = createApp({ credentialStore: null, onSessionToken: writer })
+    let loser: Promise<unknown> | null = null
+    cleanup = async () => {
+      closeGate.resolve()
+      if (loser) await loser
+      await app.close()
+      for (const handle of relaySpy.started.slice(baseline)) await handle.close()
+      await srv.close()
+    }
+
+    loser = app.login({ origin: srv.baseUrl, accessCode: 'c', username: 'loser', password: PASS, rememberPassword: false })
+    await closeStarted.promise
+    const losingRelayPort = relaySpy.closeControl.port
+    expect(losingRelayPort).not.toBeNull()
+
+    const winner = await app.login({ origin: srv.baseUrl, accessCode: 'c', username: 'winner', password: PASS, rememberPassword: false })
+    expect(winner.ok).toBe(true)
+    expect(app.status()).toMatchObject({ loggedIn: true, userName: 'winner-user' })
+    expect(cookie).toBe('winner-token')
+
+    closeGate.resolve()
+    const loserResult = await loser
+    expect(loserResult).toMatchObject({ ok: false })
+    expect(cookieEvents).toEqual(['set:loser-token', 'set:winner-token'])
+    expect(cookie).toBe('winner-token')
+    expect(app.status()).toMatchObject({ loggedIn: true, userName: 'winner-user' })
+    expect((await app.listTracks(1, 10)).ok).toBe(true)
+    const stream = await app.streamUrl('t1')
+    if (!stream.ok) throw new Error('winner streamUrl failed')
+    const winnerPort = Number(new URL(stream.value).port)
+    expect(await portIsClosed(winnerPort)).toBe(false)
+    expect(await portIsClosed(losingRelayPort!)).toBe(true)
+  })
+
+  it.each([
+    { label: 'null', origin: null },
+    { label: 'object', origin: {} },
+    { label: 'malformed string', origin: 'http://%' },
+  ])('换服务器时 $label origin 也会可靠关闭旧 relay', async ({ origin: invalidOrigin }) => {
+    const srv = await startMockServer(routes())
+    const app = createApp({ credentialStore: null })
+    const baseline = relaySpy.started.length
+    cleanup = async () => {
+      await app.close()
+      for (const handle of relaySpy.started.slice(baseline)) await handle.close()
+      await srv.close()
+    }
+    const initial = await app.login({
+      origin: srv.baseUrl, accessCode: 'c', username: USER, password: PASS, rememberPassword: false,
+    })
+    expect(initial.ok).toBe(true)
+    const oldRelay = relaySpy.started[relaySpy.started.length - 1]
+    expect(await portIsClosed(oldRelay.port)).toBe(false)
+
+    const failed = await app.login({
+      origin: invalidOrigin as string, accessCode: 'c', username: USER, password: PASS, rememberPassword: false,
+    })
+    expect(failed.ok).toBe(false)
+    expect(await portIsClosed(oldRelay.port)).toBe(true)
+    await app.close()
+    expect(await portIsClosed(oldRelay.port)).toBe(true)
+  })
+})
+
+// ======================================================================
+// 开机自动登录（「记住登录」）
+//
+// 这一组要钉的是「记住登录」从「只记用户名」变成「下次打开不用输任何东西」
+// 之后的行为边界：什么时候能自动登录、凭据何时落盘、退出登录之后还算不算数，
+// 以及自动登录绝不能变成一条绕过访问码校验、或由渲染进程塞凭据进来的路。
+// ======================================================================
+describe('开机自动登录（记住登录）', () => {
+  /** 一个带「内存磁盘」的凭据存储：既能看落盘了几次，也能看落盘的**内容**。 */
+  function memStore(initial: StoredCredentials | null) {
+    let current = initial
+    const saves: StoredCredentials[] = []
+    const clears: number[] = []
+    const store: CredentialStore = {
+      load: () => current,
+      save: (c) => { saves.push(c); current = c },
+      clear: () => { clears.push(1); current = null },
+    }
+    return { store, saves, clears, current: () => current }
+  }
+
+  /** 起一台 mock NAS —— 自动登录用的凭据必须指向一个真实存在的服务端。 */
+  async function serverWith(capture: Capture, mk: MockRoute[] = routes(capture)) {
+    return startMockServer(record(capture, mk))
+  }
+
+  it('四样俱全时 autoLogin 走完整条链路：校验访问码 → 登录 → 下发令牌 → 起代理', async () => {
+    const capture = newCapture()
+    const srv = await serverWith(capture)
+    const mem = memStore({
+      origin: srv.baseUrl, username: USER, password: SECRET_PW, accessCode: ACCESS,
+    })
+    const app = createApp({ credentialStore: mem.store })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    // 开机那一刻：磁盘上有凭据，但还没登录
+    expect(app.status().loggedIn).toBe(false)
+    expect(app.status().canAutoLogin).toBe(true)
+    expect(app.status().savedOrigin).toBe(srv.baseUrl)
+
+    const r = await app.autoLogin()
+    expect(r.ok).toBe(true)
+    if (!r.ok) throw new Error('unreachable')
+    expect(r.value.loggedIn).toBe(true)
+    expect(r.value.userName).toBe(USER)
+    // 服务器名来自 /sys/config，证明那一步也真的跑了
+    expect(r.value.serverName).toBe('kotomi')
+
+    // 访问码真的送到了上游，而不是被跳过
+    expect(capture.requests.some((q) => q.url.startsWith('/access_code_verify'))).toBe(true)
+    // 口令以 sha256 形态上线（与手填登录同一条链路）
+    expect(capture.loginBody).toBeTruthy()
+    expect(JSON.parse(capture.loginBody!).password).toBe(createHash('sha256').update(SECRET_PW).digest('hex'))
+
+    // 代理起来了：能拿到播放地址（startStreamRelay 真的跑过）
+    expect((await app.streamUrl('t1')).ok).toBe(true)
+
+    // 自动登录**不重复落盘**：磁盘上那份就是它自己读来的，没有新信息可写
+    expect(mem.saves).toHaveLength(0)
+  })
+
+  it('磁盘上没有凭据：明确失败、不建会话、一个网络请求都不发', async () => {
+    const capture = newCapture()
+    const srv = await serverWith(capture)
+    const mem = memStore(null)
+    const app = createApp({ credentialStore: mem.store })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    const r = await app.autoLogin()
+    expect(r.ok).toBe(false)
+    if (r.ok) throw new Error('unreachable')
+    // 给的是明确的 kind，渲染进程据此安静地回落到表单
+    expect(r.error.kind).toBe('unauthorized')
+    expect(app.status().loggedIn).toBe(false)
+    expect(capture.requests).toHaveLength(0)
+  })
+
+  it('少了访问码（旧版 credentials.bin 的形状）就不能自动登录', async () => {
+    const capture = newCapture()
+    const srv = await serverWith(capture)
+    // C3 那一版落盘的就是这个形状：有 origin/username/password，没有 accessCode
+    const mem = memStore({ origin: srv.baseUrl, username: USER, password: SECRET_PW })
+    const app = createApp({ credentialStore: mem.store })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    // canAutoLogin 交给界面：为 false 时渲染进程根本不会去试
+    expect(app.status().canAutoLogin).toBe(false)
+    expect(app.status().rememberPassword).toBe(true)
+
+    const r = await app.autoLogin()
+    expect(r.ok).toBe(false)
+    // 一次网络请求都没发：没有访问码，连第一步都过不去
+    expect(capture.requests).toHaveLength(0)
+  })
+
+  it('自动登录失败（口令已失效）时不建会话、也不把令牌留在 cookie 里', async () => {
+    const capture = newCapture()
+    // 这台 NAS 拒绝登录
+    const srv = await serverWith(capture, [
+      ...baseRoutes(capture).filter((x) => x.path !== '/music/api/v1/user/password-login'),
+      {
+        method: 'POST',
+        path: '/music/api/v1/user/password-login',
+        handler: (_r, res, body) => {
+          capture.loginBody = body
+          json(res, 200, { code: 100001, msg: '密码错误', data: null })
+        },
+      },
+    ])
+    const tokens: Array<string | null> = []
+    const mem = memStore({ origin: srv.baseUrl, username: USER, password: 'stale-pw', accessCode: ACCESS })
+    const app = createApp({
+      credentialStore: mem.store,
+      onSessionToken: (_o, t) => { tokens.push(t) },
+    })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    const r = await app.autoLogin()
+    expect(r.ok).toBe(false)
+    expect(app.status().loggedIn).toBe(false)
+    expect(app.status().userName).toBeNull()
+    // 失败路径也要把会话令牌清掉（C8）：否则磁盘上留着旧的 music-token，
+    // 而 client 已经没了 —— 成了一枚悬空凭据。
+    expect(tokens).toContain(null)
+    expect(tokens).not.toContain(TOKEN)
+    // 失败不动磁盘：口令错了是用户的事，删掉凭据会连「地址与用户名已预填」都失去
+    expect(mem.saves).toHaveLength(0)
+    expect(mem.current()?.password).toBe('stale-pw')
+  })
+
+  it('autoLogin 只认磁盘上的凭据，塞进来的参数一概不理会', async () => {
+    const capture = newCapture()
+    const srv = await serverWith(capture)
+    const mem = memStore({ origin: srv.baseUrl, username: USER, password: SECRET_PW, accessCode: ACCESS })
+    const app = createApp({ credentialStore: mem.store })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    // 类型上不接受参数；运行时即使有人塞了，也必须是「以磁盘为准」。
+    // 这一条挡的是「把自动登录做成一条能注入凭据 / 跳过访问码的 IPC」。
+    await (app.autoLogin as unknown as (x: unknown) => Promise<unknown>)({
+      origin: 'https://evil.example', accessCode: 'evil', username: 'evil', password: 'evil',
+    })
+
+    expect(capture.requests.filter((q) => q.url.includes('password-login'))).toHaveLength(1)
+    // 请求打到的是磁盘上那台服务器（mock），不是参数里那台
+    expect(capture.requests.some((q) => q.url.includes('evil.example'))).toBe(false)
+  })
+
+  it('勾了记住登录：origin / username / password / accessCode 四样都落盘', async () => {
+    const mem = memStore(null)
+    const { app, origin } = await makeApp(mem.store)
+    await app.login({ origin, accessCode: ACCESS, username: USER, password: SECRET_PW, rememberPassword: true })
+
+    expect(mem.saves).toHaveLength(1)
+    expect(mem.saves[0]).toEqual({ origin, username: USER, password: SECRET_PW, accessCode: ACCESS })
+    // 落盘成功后视图状态立刻跟上，不必等重启
+    expect(app.status().canAutoLogin).toBe(true)
+    expect(app.status().savedOrigin).toBe(origin)
+  })
+
+  it('没勾记住登录：只落盘 origin 与 username，两个秘密一个都不写', async () => {
+    const mem = memStore(null)
+    const { app, origin } = await makeApp(mem.store)
+    await app.login({ origin, accessCode: ACCESS, username: USER, password: SECRET_PW, rememberPassword: false })
+
+    expect(mem.saves).toHaveLength(1)
+    // 用键集合钉住：写成 {..., password: undefined} 也是一条泄漏路径，
+    // 任何一处「顺手」的展开都可能把 undefined 换成真值。
+    expect(Object.keys(mem.saves[0]).sort()).toEqual(['origin', 'username'])
+    expect(app.status().canAutoLogin).toBe(false)
+    // 但地址与用户名仍要预填：下次只剩两个秘密字段要打
+    expect(app.status().savedOrigin).toBe(origin)
+    expect(app.status().savedUsername).toBe(USER)
+  })
+
+  it('落盘失败（safeStorage 不可用）时不会谎报「下次能自动登录」', async () => {
+    const failing: CredentialStore = {
+      load: () => null,
+      save: () => { throw new Error('系统加密不可用') },
+      clear: () => { /* 无关 */ },
+    }
+    const { app, origin } = await makeApp(failing)
+    // 登录本身必须成功：落盘失败只意味着「下次还得手打」
+    const r = await app.login({ origin, accessCode: ACCESS, username: USER, password: SECRET_PW, rememberPassword: true })
+    expect(r.ok).toBe(true)
+    expect(app.status().loggedIn).toBe(true)
+    // 但界面不能被承诺一个并不存在的自动登录
+    expect(app.status().canAutoLogin).toBe(false)
+  })
+
+  it('取消记住登录但保存失败时保留旧账号四字段并显示固定警告，登出后警告仍可见', async () => {
+    const previous: StoredCredentials = {
+      origin: 'https://nas-a.local:5666', username: 'account-A', password: 'old-secret', accessCode: 'old-access',
+    }
+    const failing: CredentialStore = {
+      load: () => previous,
+      save: () => { throw new Error('private disk failure') },
+      clear: () => undefined,
+    }
+    const { app, origin } = await makeApp(failing)
+
+    const result = await app.login({ origin, accessCode: ACCESS, username: 'account-B', password: SECRET_PW, rememberPassword: false })
+
+    expect(result.ok).toBe(true)
+    expect(app.status()).toMatchObject({
+      loggedIn: true,
+      rememberPassword: true,
+      savedUsername: 'account-A',
+      savedOrigin: previous.origin,
+      canAutoLogin: true,
+    })
+    expect(app.status().credentialWarning).toContain('下次启动仍可能使用之前保存的账号自动登录')
+    expect(JSON.stringify(app.status())).not.toContain('private disk failure')
+    expect(JSON.stringify(app.status())).not.toContain('old-secret')
+
+    app.logout()
+    expect(app.status().loggedIn).toBe(false)
+    expect(app.status().credentialWarning).toContain('下次启动仍可能使用之前保存的账号自动登录')
+  })
+
+  it('旧账号凭据保存失败后，新账号后续保存成功会整体替换状态并清除警告', async () => {
+    const previous: StoredCredentials = {
+      origin: 'https://nas-a.local:5666', username: 'account-A', password: 'old-secret', accessCode: 'old-access',
+    }
+    let stored: StoredCredentials | null = previous
+    let failSave = true
+    const store: CredentialStore = {
+      load: () => stored,
+      save: (credentials) => {
+        if (failSave) throw new Error('private disk failure')
+        stored = credentials
+      },
+      clear: () => { stored = null },
+    }
+    const { app, origin } = await makeApp(store)
+
+    const failed = await app.login({ origin, accessCode: ACCESS, username: 'account-B', password: SECRET_PW, rememberPassword: false })
+    expect(failed.ok).toBe(true)
+    expect(app.status()).toMatchObject({
+      rememberPassword: true,
+      savedUsername: 'account-A',
+      savedOrigin: previous.origin,
+      canAutoLogin: true,
+    })
+    expect(app.status().credentialWarning).toContain('下次启动仍可能使用之前保存的账号自动登录')
+
+    failSave = false
+    const succeeded = await app.login({ origin, accessCode: ACCESS, username: 'account-B', password: SECRET_PW, rememberPassword: false })
+
+    expect(succeeded.ok).toBe(true)
+    expect(stored).toEqual({ origin, username: 'account-B' })
+    expect(app.status()).toMatchObject({
+      rememberPassword: false,
+      savedUsername: 'account-B',
+      savedOrigin: origin,
+      canAutoLogin: false,
+      credentialWarning: null,
+    })
+  })
+
+  it('Cookie set 失败时登录回滚，受保护 API 保持 unauthorized 且关闭候选代理', async () => {
+    const save = vi.fn()
+    const store: CredentialStore = { load: () => null, save, clear: () => undefined }
+    const baseline = relaySpy.started.length
+    const srv = await startMockServer(record(newCapture(), routes()))
+    const app = createApp({
+      credentialStore: store,
+      onSessionToken: async (_origin, token) => {
+        if (token !== null) throw new Error('private cookie failure')
+      },
+    })
+    cleanup = async () => { await app.close(); await srv.close() }
+    const origin = srv.baseUrl
+    const result = await app.login({ origin, accessCode: 'c', username: USER, password: PASS, rememberPassword: true })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.message).toBe('无法保存登录会话，请检查连接后重试登录。')
+    expect(app.status().loggedIn).toBe(false)
+    expect(app.currentOrigin()).toBeNull()
+    expect((await app.listTracks(1, 10))).toMatchObject({ ok: false, error: { kind: 'unauthorized' } })
+    expect(save).not.toHaveBeenCalled()
+    const candidateRelays = relaySpy.started.slice(baseline)
+    expect(candidateRelays).toHaveLength(1)
+    expect(await portIsClosed(candidateRelays[0].port)).toBe(true)
+  })
+
+  it('退出登录不抹掉已保存的凭据（下次开机仍然自动登录）', async () => {
+    const capture = newCapture()
+    const srv = await serverWith(capture)
+    const mem = memStore({ origin: srv.baseUrl, username: USER, password: SECRET_PW, accessCode: ACCESS })
+    const app = createApp({ credentialStore: mem.store })
+    cleanup = async () => { await app.close(); await srv.close() }
+
+    await app.autoLogin()
+    expect(app.status().loggedIn).toBe(true)
+    app.logout()
+
+    expect(app.status().loggedIn).toBe(false)
+    // 会话没了，凭据还在
+    expect(mem.clears).toHaveLength(0)
+    expect(mem.current()).toEqual({ origin: srv.baseUrl, username: USER, password: SECRET_PW, accessCode: ACCESS })
+    expect(app.status().canAutoLogin).toBe(true)
+    // 退出后立刻再自动登录仍然有效（真实触发时机由渲染进程保证只在开机跑一次）
+    expect((await app.autoLogin()).ok).toBe(true)
   })
 })

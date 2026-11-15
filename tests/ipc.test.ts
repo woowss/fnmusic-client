@@ -26,19 +26,29 @@ vi.mock('electron', () => ({
 import { registerIpc } from '../src/main/ipc'
 import type { NowPlayingInfo } from '../src/main/ipc'
 
-/** 被测的 11 条 handle 通道。 */
+/** 被测的 handle 通道。 */
 const HANDLED_CHANNELS = [
   IPC.authStatus,
   IPC.authLogin,
+  IPC.authAutoLogin,
   IPC.authLogout,
   IPC.libraryTracks,
   IPC.libraryAlbums,
   IPC.libraryArtists,
+  IPC.libraryPlaylists,
+  IPC.libraryPlaylistDetail,
+  IPC.libraryPlaylistTracks,
   IPC.libraryFavorites,
+  IPC.librarySetFavorite,
   IPC.libraryHistory,
   IPC.librarySearch,
+  IPC.librarySearchAlbums,
+  IPC.librarySearchArtists,
   IPC.libraryCover,
+  IPC.libraryAlbumTracks,
+  IPC.libraryArtistTracks,
   IPC.playerStream,
+  IPC.playerLyric,
 ]
 
 const LOGIN_INPUT: LoginInput = {
@@ -52,9 +62,10 @@ const LOGIN_INPUT: LoginInput = {
 /** 假的 AppState：每个方法各记一份调用实参，并返回一个可辨认的哨兵值。 */
 function stubApp() {
   const names = [
-    'status', 'login', 'logout', 'currentOrigin', 'close',
-    'listTracks', 'listAlbums', 'listArtists', 'listFavorites', 'listHistory', 'searchTracks',
-    'coverUrl', 'streamUrl',
+    'status', 'login', 'autoLogin', 'logout', 'currentOrigin', 'close',
+    'listTracks', 'listAlbums', 'listArtists', 'listFavorites', 'setFavorite', 'listHistory', 'searchTracks', 'searchAlbums', 'searchArtists',
+    'listPlaylists', 'playlistDetail', 'listPlaylistTracks',
+    'coverUrl', 'streamUrl', 'listAlbumTracks', 'listArtistTracks', 'lyric',
   ]
   const calls: Record<string, unknown[][]> = {}
   const results: Record<string, string> = {}
@@ -78,15 +89,25 @@ function stubApp() {
 const CASES: Array<{ channel: string; method: string; args: unknown[]; passesResult: boolean }> = [
   { channel: IPC.authStatus, method: 'status', args: [], passesResult: true },
   { channel: IPC.authLogin, method: 'login', args: [LOGIN_INPUT], passesResult: true },
+  { channel: IPC.authAutoLogin, method: 'autoLogin', args: [], passesResult: true },
   { channel: IPC.authLogout, method: 'logout', args: [], passesResult: false },
   { channel: IPC.libraryTracks, method: 'listTracks', args: [2, 25], passesResult: true },
   { channel: IPC.libraryAlbums, method: 'listAlbums', args: [3, 15], passesResult: true },
   { channel: IPC.libraryArtists, method: 'listArtists', args: [4, 5], passesResult: true },
+  { channel: IPC.libraryPlaylists, method: 'listPlaylists', args: [2, 25], passesResult: true },
+  { channel: IPC.libraryPlaylistDetail, method: 'playlistDetail', args: ['playlist_1'], passesResult: true },
+  { channel: IPC.libraryPlaylistTracks, method: 'listPlaylistTracks', args: ['playlist_1', 2, 25], passesResult: true },
   { channel: IPC.libraryFavorites, method: 'listFavorites', args: [1, 20], passesResult: true },
+  { channel: IPC.librarySetFavorite, method: 'setFavorite', args: ['raw:guid', true], passesResult: true },
   { channel: IPC.libraryHistory, method: 'listHistory', args: [2, 30], passesResult: true },
   { channel: IPC.librarySearch, method: 'searchTracks', args: ['love', 1, 40], passesResult: true },
+  { channel: IPC.librarySearchAlbums, method: 'searchAlbums', args: ['love', 2, 40], passesResult: true },
+  { channel: IPC.librarySearchArtists, method: 'searchArtists', args: ['love', 3, 40], passesResult: true },
   { channel: IPC.libraryCover, method: 'coverUrl', args: ['track_abc'], passesResult: true },
+  { channel: IPC.libraryAlbumTracks, method: 'listAlbumTracks', args: ['album_1', 2, 25], passesResult: true },
+  { channel: IPC.libraryArtistTracks, method: 'listArtistTracks', args: ['artist_1', 3, 15], passesResult: true },
   { channel: IPC.playerStream, method: 'streamUrl', args: ['t1'], passesResult: true },
+  { channel: IPC.playerLyric, method: 'lyric', args: ['t1'], passesResult: true },
 ]
 
 /** 渲染进程上报的一份「正在播放」信息（全是假数据） */
@@ -103,7 +124,7 @@ describe('registerIpc', () => {
     mocked.listeners.clear()
   })
 
-  it('注册的通道集合恰好是这 11 条', () => {
+  it('注册的通道集合恰好是 HANDLED_CHANNELS 里这些', () => {
     registerIpc(stubApp().app)
     expect([...mocked.handlers.keys()].sort()).toEqual([...HANDLED_CHANNELS].sort())
   })
@@ -194,15 +215,25 @@ describe('registerIpc', () => {
     expect(IPC).toEqual({
       authStatus: 'auth:status',
       authLogin: 'auth:login',
+      authAutoLogin: 'auth:auto-login',
       authLogout: 'auth:logout',
       libraryTracks: 'library:tracks',
       libraryAlbums: 'library:albums',
       libraryArtists: 'library:artists',
       libraryFavorites: 'library:favorites',
+      librarySetFavorite: 'library:set-favorite',
       libraryHistory: 'library:history',
+      libraryPlaylistDetail: 'library:playlist-detail',
+      libraryPlaylistTracks: 'library:playlist-tracks',
+      libraryPlaylists: 'library:playlists',
       librarySearch: 'library:search',
+      librarySearchAlbums: 'library:search-albums',
+      librarySearchArtists: 'library:search-artists',
       libraryCover: 'library:cover',
+      libraryAlbumTracks: 'library:album-tracks',
+      libraryArtistTracks: 'library:artist-tracks',
       playerStream: 'player:stream',
+      playerLyric: 'player:lyric',
       playerCommand: 'player:command',
       systemNowPlaying: 'system:nowPlaying',
     })

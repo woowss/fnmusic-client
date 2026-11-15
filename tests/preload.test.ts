@@ -85,28 +85,35 @@ describe('preload 桥面', () => {
   })
 
   it('桥面上每一个叶子都是我们包装出来的函数', () => {
-    // 只数叶子（非对象值）：4 组共 13 个方法。
+    // 只数叶子（非对象值）：4 组共 23 个方法。
     // 数量写死是为了挡住「把某个内部对象/模块整块挂上来」这类改动。
     const leaves = valuesDeep(bridge).filter((v) => typeof v !== 'object' || v === null)
-    expect(leaves).toHaveLength(13)
+    expect(leaves).toHaveLength(23)
     for (const leaf of leaves) expect(typeof leaf).toBe('function')
   })
 
   const CASES: Array<{ label: string; call: () => unknown; channel: string; args: unknown[] }> = [
     { label: 'auth.status', call: () => bridge.auth.status(), channel: IPC.authStatus, args: [] },
     { label: 'auth.login', call: () => bridge.auth.login(LOGIN_INPUT), channel: IPC.authLogin, args: [LOGIN_INPUT] },
+    { label: 'auth.autoLogin', call: () => bridge.auth.autoLogin(), channel: IPC.authAutoLogin, args: [] },
     { label: 'auth.logout', call: () => bridge.auth.logout(), channel: IPC.authLogout, args: [] },
     { label: 'library.tracks', call: () => bridge.library.tracks(2, 25), channel: IPC.libraryTracks, args: [2, 25] },
     { label: 'library.albums', call: () => bridge.library.albums(3, 15), channel: IPC.libraryAlbums, args: [3, 15] },
     { label: 'library.artists', call: () => bridge.library.artists(4, 5), channel: IPC.libraryArtists, args: [4, 5] },
     { label: 'library.favorites', call: () => bridge.library.favorites(1, 20), channel: IPC.libraryFavorites, args: [1, 20] },
+    { label: 'library.setFavorite', call: () => bridge.library.setFavorite('raw:guid', true), channel: IPC.librarySetFavorite, args: ['raw:guid', true] },
     { label: 'library.history', call: () => bridge.library.history(2, 30), channel: IPC.libraryHistory, args: [2, 30] },
     { label: 'library.search', call: () => bridge.library.search('love', 1, 40), channel: IPC.librarySearch, args: ['love', 1, 40] },
+    { label: 'library.searchAlbums', call: () => bridge.library.searchAlbums('love', 2, 40), channel: IPC.librarySearchAlbums, args: ['love', 2, 40] },
+    { label: 'library.searchArtists', call: () => bridge.library.searchArtists('love', 3, 40), channel: IPC.librarySearchArtists, args: ['love', 3, 40] },
     { label: 'library.coverUrl', call: () => bridge.library.coverUrl('track_abc'), channel: IPC.libraryCover, args: ['track_abc'] },
+    { label: 'library.albumTracks', call: () => bridge.library.albumTracks('album_1', 2, 25), channel: IPC.libraryAlbumTracks, args: ['album_1', 2, 25] },
+    { label: 'library.artistTracks', call: () => bridge.library.artistTracks('artist_1', 3, 15), channel: IPC.libraryArtistTracks, args: ['artist_1', 3, 15] },
     { label: 'player.streamUrl', call: () => bridge.player.streamUrl('t1'), channel: IPC.playerStream, args: ['t1'] },
+    { label: 'player.lyric', call: () => bridge.player.lyric('t1'), channel: IPC.playerLyric, args: ['t1'] },
   ]
 
-  // 安全声明 2：8 条通道 → 方法的映射。换错通道名（或换错方法）会立刻红。
+  // 安全声明 2：通道 → 方法的映射。换错通道名（或换错方法）会立刻红。
   it.each(CASES)('$label 打到的通道与参数原样透传', ({ call, channel, args }) => {
     mocked.invokes.length = 0
     call()

@@ -50,17 +50,29 @@ function parseNowPlaying(raw: unknown): NowPlayingInfo | null {
 export function registerIpc(app: AppState, hooks: IpcHooks = {}): void {
   ipcMain.handle(IPC.authStatus, () => app.status())
   ipcMain.handle(IPC.authLogin, (_e, input: LoginInput) => app.login(input))
+  ipcMain.handle(IPC.authAutoLogin, () => app.autoLogin())
   ipcMain.handle(IPC.authLogout, () => { app.logout() })
 
   ipcMain.handle(IPC.libraryTracks, (_e, page: number, size: number) => app.listTracks(page, size))
   ipcMain.handle(IPC.libraryAlbums, (_e, page: number, size: number) => app.listAlbums(page, size))
   ipcMain.handle(IPC.libraryArtists, (_e, page: number, size: number) => app.listArtists(page, size))
+  ipcMain.handle(IPC.libraryPlaylists, (_e, page: number, size: number) => app.listPlaylists(page, size))
+  ipcMain.handle(IPC.libraryPlaylistDetail, (_e, guid: string) => app.playlistDetail(guid))
+  ipcMain.handle(IPC.libraryPlaylistTracks, (_e, guid: string, page: number, size: number) =>
+    app.listPlaylistTracks(guid, page, size))
   ipcMain.handle(IPC.libraryFavorites, (_e, page: number, size: number) => app.listFavorites(page, size))
+  ipcMain.handle(IPC.librarySetFavorite, (_e, guid: string, favorite: boolean) => app.setFavorite(guid, favorite))
   ipcMain.handle(IPC.libraryHistory, (_e, page: number, size: number) => app.listHistory(page, size))
   ipcMain.handle(IPC.librarySearch, (_e, query: string, page: number, size: number) => app.searchTracks(query, page, size))
+  ipcMain.handle(IPC.librarySearchAlbums, (_e, query: string, page: number, size: number) => app.searchAlbums(query, page, size))
+  ipcMain.handle(IPC.librarySearchArtists, (_e, query: string, page: number, size: number) => app.searchArtists(query, page, size))
   ipcMain.handle(IPC.libraryCover, (_e, coverId: string) => app.coverUrl(coverId))
+  // 详情：网格里的专辑 / 歌手卡片被点开之后，取该实体下的曲目
+  ipcMain.handle(IPC.libraryAlbumTracks, (_e, guid: string, page: number, size: number) => app.listAlbumTracks(guid, page, size))
+  ipcMain.handle(IPC.libraryArtistTracks, (_e, guid: string, page: number, size: number) => app.listArtistTracks(guid, page, size))
 
   ipcMain.handle(IPC.playerStream, (_e, guid: string) => app.streamUrl(guid))
+  ipcMain.handle(IPC.playerLyric, (_e, guid: string) => app.lyric(guid))
 
   // 单向下行：渲染进程只上报，不回值（没有 handle 可 await）。
   // 主进程没接 hook 时（比如单测里只传了 app）也必须安然无事。

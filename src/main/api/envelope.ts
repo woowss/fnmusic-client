@@ -27,22 +27,32 @@ export function isUnauthorized(status: number, body: unknown): boolean {
 }
 
 /**
- * 解析信封。code === 0 返回 data，否则抛 FnMusicApiError。
- * 注意：业务错误通常仍是 HTTP 200，因此必须判 code 而非状态码。
+ * 先检查 HTTP / 认证错误，再检查业务 code。业务错误通常仍是 HTTP 200，
+ * 但非 2xx 的响应即使带着 code === 0 也不能作为成功处理。
  */
 export function parseEnvelope<T>(status: number, body: unknown): T {
-  if (!body || typeof body !== 'object') {
+  const env = body && typeof body === 'object' ? body as Partial<Envelope<T>> : null
+
+  if (isUnauthorized(status, body)) {
+    const message = typeof env?.msg === 'string' && env.msg ? env.msg : 'INVALID TOKEN'
+    const code = typeof env?.code === 'number' ? env.code : null
+    throw new FnMusicApiError('unauthorized', message, code, status)
+  }
+
+  if (status < 200 || status >= 300) {
+    const message = typeof env?.msg === 'string' && env.msg ? env.msg : `请求失败（HTTP ${status}）`
+    const code = typeof env?.code === 'number' ? env.code : null
+    throw new FnMusicApiError('server', message, code, status)
+  }
+
+  if (!env) {
     throw new FnMusicApiError('server', `响应不是合法的 JSON 信封（HTTP ${status}）`, null, status)
   }
-  const env = body as Partial<Envelope<T>>
   if (typeof env.code !== 'number') {
     throw new FnMusicApiError('server', '响应缺少 code 字段', null, status)
   }
   if (env.code === 0) {
     return env.data as T
-  }
-  if (isUnauthorized(status, body)) {
-    throw new FnMusicApiError('unauthorized', env.msg || 'INVALID TOKEN', env.code, status)
   }
   const kind: ApiErrorKind = env.code === 100002 ? 'bad-request' : 'server'
   throw new FnMusicApiError(kind, env.msg || `请求失败（code ${env.code}）`, env.code, status)

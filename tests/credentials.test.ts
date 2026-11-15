@@ -62,6 +62,21 @@ describe('credential store', () => {
     expect(deps.files.size).toBe(0)
   })
 
+  it('替换旧凭据时加密失败会保留原始密文且仍可读回旧账号', () => {
+    const deps = memDeps()
+    const store = createCredentialStore(deps)
+    const previous = { origin: 'https://nas-a', username: 'account-A', password: 'old-password', accessCode: 'old-code' }
+    store.save(previous)
+    const oldCiphertext = Buffer.from(deps.files.get('creds.json')!)
+    deps.encrypt = () => { throw new Error('simulated encryption failure') }
+
+    expect(() => store.save({ origin: 'https://nas-b', username: 'account-B' })).toThrow('simulated encryption failure')
+
+    expect(deps.files.get('creds.json')).toEqual(oldCiphertext)
+    deps.decrypt = (data) => Buffer.from(data.toString('utf8').replace(/^enc:/, ''), 'base64').toString('utf8')
+    expect(store.load()).toEqual(previous)
+  })
+
   it('损坏的文件不会导致抛错，只返回 null', () => {
     const deps = memDeps()
     deps.files.set('creds.json', Buffer.from('not-json'))
