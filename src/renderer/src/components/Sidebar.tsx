@@ -1,10 +1,12 @@
+import { Fragment, useEffect } from 'react'
 import { useAuthStore } from '../stores/authStore'
 import { useNavStore, type NavSection } from '../stores/navStore'
-import { SearchBox } from './SearchBox'
+import { usePlaylistStore } from '../stores/playlistStore'
+import { CoverImage } from './CoverImage'
 
 /**
  * 侧边栏图标。内联 SVG，不引图标库：
- * 一共五个 16×16 的线框图形，为此拉一个依赖不值得（也要多一次供应链审查）。
+ * 一共五个 18×18 的线框图形，为此拉一个依赖不值得（也要多一次供应链审查）。
  * 一律 currentColor + fill:none，颜色跟着 `.sidebar-item` 的文字色走，
  * 选中态不需要额外规则。
  */
@@ -29,44 +31,147 @@ function Icon({ name }: { name: 'tracks' | 'albums' | 'artists' | 'favorites' | 
   )
 }
 
-const ITEMS: { key: NavSection; label: string; icon: 'tracks' | 'albums' | 'artists' | 'favorites' | 'history' }[] = [
-  { key: 'tracks', label: '全部曲目', icon: 'tracks' },
-  { key: 'albums', label: '专辑', icon: 'albums' },
-  { key: 'artists', label: '艺术家', icon: 'artists' },
-  { key: 'favorites', label: '我的收藏', icon: 'favorites' },
-  { key: 'history', label: '播放历史', icon: 'history' },
+/**
+ * 品牌 logo（官方那个红色圆角方块 + 白色音符）。
+ *
+ * 刻意**不带** `sidebar-item-icon` 这个类：侧边栏图标有一组「五个图标都渲染出来了」
+ * 的断言，logo 混进去会让那个数变成 6，而那五项的语义也跟 logo 无关。
+ */
+function BrandLogo() {
+  return (
+    <div className="sidebar-logo" aria-hidden="true">
+      <svg viewBox="0 0 16 16">
+        <path
+          d="M6.2 12.3a2 2 0 1 1-1.3-1.9V4.1l6-1.4v2.1l-4.7 1.1z"
+          fill="currentColor"
+        />
+      </svg>
+    </div>
+  )
+}
+
+type Item = {
+  key: NavSection
+  label: string
+  icon: 'tracks' | 'albums' | 'artists' | 'favorites' | 'history'
+}
+
+/**
+ * 分组。
+ *
+ * 官方侧边栏是分组的（首页/收藏/最近 一组，专辑/歌手/风格/音乐库 一组，歌单一组）。
+ * 这里按同样的思路把五个入口分成「曲库的视角」与「我自己的」两拨，
+ * 顺序与之前完全一致——顺序本身是一组断言，不该被这次改版动到。
+ */
+const GROUPS: { label: string; items: Item[] }[] = [
+  {
+    label: '音乐库',
+    items: [
+      { key: 'tracks', label: '全部曲目', icon: 'tracks' },
+      { key: 'albums', label: '专辑', icon: 'albums' },
+      { key: 'artists', label: '艺术家', icon: 'artists' },
+    ],
+  },
+  {
+    label: '我的',
+    items: [
+      { key: 'favorites', label: '我的收藏', icon: 'favorites' },
+      { key: 'history', label: '播放历史', icon: 'history' },
+    ],
+  },
 ]
 
 export function Sidebar() {
   const { section, setSection } = useNavStore()
+  const playlistTarget = useNavStore((s) => s.playlistTarget)
   const { status, logout } = useAuthStore()
+  const playlists = usePlaylistStore((s) => s.playlists)
+  const playlistsLoading = usePlaylistStore((s) => s.playlistsLoading)
+  const playlistsError = usePlaylistStore((s) => s.playlistsError)
+  const playlistsLastPage = usePlaylistStore((s) => s.playlistsLastPage)
+  const loadPlaylists = usePlaylistStore((s) => s.loadPlaylists)
+
+  useEffect(() => {
+    if (status.loggedIn && playlistsLastPage === 0 && !playlistsLoading && playlistsError === null) {
+      void loadPlaylists()
+    }
+  }, [
+    loadPlaylists,
+    playlistsError,
+    playlistsLastPage,
+    playlistsLoading,
+    status.loggedIn,
+    status.savedOrigin,
+    status.serverName,
+    status.userName,
+  ])
 
   return (
     <aside className="sidebar">
-      <div className="sidebar-brand">fnMusic</div>
+      <div className="sidebar-brand">
+        <BrandLogo />
+        fnMusic
+      </div>
 
-      <SearchBox />
-
-      {/* 分组标签。五个入口是同一种东西（曲库的五个视角），给它们一个标题，
-          侧边栏就不再是一串孤立的按钮。它不是 .sidebar-item，所以
-          「侧边栏有哪些栏目」的那套断言读到的仍然只有那五项。 */}
-      <div className="sidebar-group">音乐库</div>
-
+      {/* 一个 <nav> 包住全部分组：普通栏目仍是五项；歌单标题与动态歌单使用各自的类名。 */}
       <nav className="sidebar-nav">
-        {ITEMS.map((it) => (
-          <button
-            key={it.key}
-            className={`sidebar-item${section === it.key ? ' sidebar-item--active' : ''}`}
-            // `sidebar-item--active` 只是视觉的：屏幕阅读器从这一串 <button> 里
-            // 听不出哪个是「当前所在」。aria-current="page" 是这个语义的标准表达，
-            // 未选中的项不写这个属性（而不是写 "false"）。
-            aria-current={section === it.key ? 'page' : undefined}
-            onClick={() => setSection(it.key)}
-          >
-            <Icon name={it.icon} />
-            <span className="sidebar-item-label">{it.label}</span>
-          </button>
+        {GROUPS.map((g) => (
+          <Fragment key={g.label}>
+            <div className="sidebar-group">{g.label}</div>
+            {g.items.map((it) => (
+              <button
+                key={it.key}
+                className={`sidebar-item${section === it.key ? ' sidebar-item--active' : ''}`}
+                // `sidebar-item--active` 只是视觉的：屏幕阅读器从这一串 <button> 里
+                // 听不出哪个是「当前所在」。aria-current="page" 是这个语义的标准表达，
+                // 未选中的项不写这个属性（而不是写 "false"）。
+                aria-current={section === it.key ? 'page' : undefined}
+                onClick={() => setSection(it.key)}
+              >
+                <Icon name={it.icon} />
+                <span className="sidebar-item-label">{it.label}</span>
+              </button>
+            ))}
+          </Fragment>
         ))}
+        <div className="sidebar-playlist-group">
+          <button
+            type="button"
+            className={`sidebar-group-link${section === 'playlists' && !playlistTarget ? ' sidebar-group-link--active' : ''}`}
+            aria-current={section === 'playlists' && !playlistTarget ? 'page' : undefined}
+            onClick={() => setSection('playlists')}
+          >
+            歌单
+          </button>
+          {playlists.map((playlist) => (
+            <button
+              type="button"
+              className={`sidebar-playlist-item${playlistTarget?.guid === playlist.guid ? ' sidebar-playlist-item--active' : ''}`}
+              key={playlist.guid}
+              aria-current={playlistTarget?.guid === playlist.guid ? 'page' : undefined}
+              title={playlist.name}
+              onClick={() => useNavStore.getState().openPlaylist(playlist)}
+            >
+              <CoverImage coverId={playlist.coverId} size={26} alt="" />
+              <span>{playlist.name}</span>
+            </button>
+          ))}
+          {playlistsLoading && playlists.length === 0 && (
+            <div className="sidebar-playlists-status" aria-live="polite">正在加载…</div>
+          )}
+          {!playlistsLoading && playlistsLastPage > 0 && playlists.length === 0 && !playlistsError && (
+            <div className="sidebar-playlists-status">暂无歌单</div>
+          )}
+          {playlistsError && (
+            <div className="sidebar-playlists-error" role="alert" title={playlistsError}>
+              <span>歌单加载失败</span>
+              <button type="button" onClick={() => void loadPlaylists()} disabled={playlistsLoading}>重试</button>
+            </div>
+          )}
+          {playlistsLoading && playlists.length > 0 && (
+            <div className="sidebar-playlists-status" aria-live="polite">正在加载更多…</div>
+          )}
+        </div>
       </nav>
 
       <div className="sidebar-footer">

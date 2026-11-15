@@ -8,6 +8,8 @@ export function HistoryView() {
       useList={useHistoryStore}
       title="播放历史"
       emptyText="还没有播放记录"
+      // 官方「最近」页头是绿色渐变大色块 + 时钟。
+      hero="recent"
     />
   )
 }

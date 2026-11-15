@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type MouseEvent } from 'react'
 import type { StoreApi, UseBoundStore } from 'zustand'
 import type { Track } from '@shared/types'
 import type { PagedListState } from '../stores/pagedList'
@@ -6,6 +6,8 @@ import { CoverImage } from './CoverImage'
 import { LoadError } from './LoadError'
 import { playingRowIndex } from './playingRow'
 import { usePlayerStore } from '../stores/playerStore'
+import { useFavoriteStore } from '../stores/favoriteStore'
+import { useFavoritesStore } from '../stores/libraryStore'
 
 function formatDuration(ms: number): string {
   const total = Math.round(ms / 1000)
@@ -18,11 +20,125 @@ function formatDuration(ms: number): string {
 const PRELOAD_MARGIN = 200
 
 /**
- * 行封面尺寸。属于「宽松大封面」那一版的选择（上一版是 36px）：
- * 封面是这张表里唯一能一眼认出歌的东西，太小就只能靠读字。
- * 行高由它决定（见 styles.css 的 .track-row min-height），改这里要一起看那边。
+ * 行封面尺寸。
+ *
+ * 40px 是**官方**的值（官方行高 48px、封面 40px）。上一版这里是 52px / 行高 72px
+ * 的「宽松大封面」，那是按「封面是唯一能一眼认歌的东西」推出来的取舍；
+ * 向官方看齐意味着反过来一档：官方那张表靠**列**（收藏 / 时长 / 大小 / 格式）
+ * 与两行式的「歌曲」格承载信息，密度本身就是它的样子，封面只是行首的一个色块。
+ *
+ * 两个值都收在 styles.css 的 `--row-cover` / `--row-h` 里，要回到宽松版
+ * 只需要改那两行加上这里的 52。
  */
-const COVER_SIZE = 52
+const COVER_SIZE = 40
+
+/**
+ * 文件大小。官方那一列写作「124 MB」/「501 KB」，不是字节数。
+ * 拿不到 audioSpec 的老服务端（或字段为空）显示「—」，不显示「0 B」——
+ * 后者读起来像「这个文件是空的」。
+ */
+function formatSize(bytes: number | undefined): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${Math.round(bytes / (1024 * 1024))} MB`
+}
+
+/**
+ * 收藏列的爱心。
+ *
+ * 收藏写入经主进程 API 执行；请求成功前保留服务器状态，失败时保留原状态并提示。
+ * 已收藏是实心 + 主色，未收藏是空心 + 暗色，与官方那一列的视觉一致。
+ */
+function HeartIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        d="M8 13.3 3.5 8.8a2.7 2.7 0 0 1 3.8-3.8L8 5.7l.7-.7a2.7 2.7 0 0 1 3.8 3.8z"
+        fill={filled ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+function FavoriteButton({ track, isFavoritesList }: { track: Track; isFavoritesList: boolean }) {
+  const override = useFavoriteStore((state) => state.overrides[track.guid])
+  const pending = useFavoriteStore((state) => state.pending[track.guid] === true)
+  const error = useFavoriteStore((state) => state.errors[track.guid])
+  const isFavorite = override ?? track.isFavorite
+
+  async function toggle(event: MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation()
+    const changed = await useFavoriteStore.getState().setFavorite(track.guid, !isFavorite)
+    if (!changed || !isFavoritesList) return
+    const favorites = useFavoritesStore.getState()
+    favorites.reset()
+    void useFavoritesStore.getState().load(1)
+  }
+
+  return (
+    <span className="col-fav-wrap">
+      <button
+        type="button"
+        className={`favorite-toggle${isFavorite ? ' col-fav--on' : ''}`}
+        aria-label={isFavorite ? `取消收藏 ${track.title}` : `收藏 ${track.title}`}
+        aria-pressed={isFavorite}
+        title={error ?? (pending ? '正在更新收藏…' : isFavorite ? '取消收藏' : '收藏')}
+        disabled={pending}
+        onClick={toggle}
+        onDoubleClick={(event) => event.stopPropagation()}
+      >
+        <HeartIcon filled={isFavorite} />
+      </button>
+      {error && <span className="favorite-error" role="alert">{error}</span>}
+    </span>
+  )
+}
+
+function TrackActionIcon({ kind }: { kind: 'play' | 'add' }) {
+  return kind === 'play' ? (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M8 5.5 18.5 12 8 18.5z" fill="currentColor" />
+    </svg>
+  ) : (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+/**
+ * 「收藏 / 最近」页头上那块渐变方块里的图标。官方这两页的页头是一张大色块
+ * （收藏是橙色渐变 + 爱心，最近是绿色渐变 + 时钟），不是一行纯文字标题。
+ */
+function HeroIcon({ kind }: { kind: 'likes' | 'recent' }) {
+  if (kind === 'likes') {
+    return (
+      <svg viewBox="0 0 48 48" aria-hidden="true">
+        <path
+          d="M24 39 8.8 23.8a8.6 8.6 0 0 1 12.2-12.2L24 14.6l3-3a8.6 8.6 0 0 1 12.2 12.2z"
+          fill="currentColor"
+        />
+      </svg>
+    )
+  }
+  return (
+    <svg viewBox="0 0 48 48" aria-hidden="true">
+      <path
+        d="M24 12v13l9 5.4M41 24a17 17 0 1 1-5-12M41 7v8h-8"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="3.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
 
 /**
  * 哨兵此刻是否【已经在视口里】（含与观察器相同的 200px 预取余量）。
@@ -58,9 +174,34 @@ function LoadingRow() {
   )
 }
 
+/**
+ * 详情页的返回键。
+ *
+ * 抽成组件是因为它要在**两个**分支里出现：正常渲染（有曲目）与失败态。
+ * 失败态漏了它的话，点开一张取不回来的专辑就出不去了。
+ */
+function DetailBackButton({ onBack }: { onBack(): void }) {
+  return (
+    <button className="detail-back" onClick={onBack} aria-label="返回">
+      {/* 左箭头用内联 SVG 而不是 ←：容器里没有字体兜底，
+          这个字符在不同字体下大小差得很明显。 */}
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M15 5 8 12l7 7"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </button>
+  )
+}
+
 export interface TrackListProps {
   /**
-   * 这个列表的分页 store。四个列表（全部曲目 / 收藏 / 历史 / 搜索）各有各的实例，
+   * 这个列表的分页 store。曲库列表、歌单曲目与搜索各有独立实例，
    * 状态形状由 createPagedList 保证一致——这正是同一个组件能服务四者的原因。
    */
   useList: UseBoundStore<StoreApi<PagedListState<Track>>>
@@ -73,16 +214,68 @@ export interface TrackListProps {
    * 这里再自动取一次会被在途守卫记成「被丢弃的重新开始」并补发，白白多发一轮请求。
    */
   autoLoad?: boolean
+  /**
+   * 页头的形态。`likes` / `recent` 会渲染官方那种「渐变大色块 + 图标」的页头
+   * （收藏是橙色爱心、最近是绿色时钟）；不传就是普通的一行标题 + 计数。
+   *
+   * 这是纯表现：两个值都只是给根节点加一个类名，标题文字、计数、DOM 里的
+   * `.view-header h2` 与 `.view-count` 一个都不变。
+   */
+  hero?: 'likes' | 'recent'
+  /**
+   * 详情页头（点开专辑 / 歌手之后）。传了它就渲染成详情形态：
+   * 返回键 + 大封面 + 标题 + 副标题 + 「播放全部」，而 `h2` 里仍然是标题、
+   * `.view-count` 里仍然是「N 首」——既有的页头约定一个都不破。
+   *
+   * 做成 TrackList 的一部分而不是在详情视图里另起一个页头：那样页面上会出现
+   * **两个** `.view-header`（一个来自这里、一个来自外面），标题与计数各认一个，
+   * 断言与读屏都会拿到前一个。
+   */
+  detail?: {
+    coverId: string | null
+    subtitle?: string
+    /** Optional summary count shown only until the first track page succeeds. */
+    initialTrackCount?: number
+    sourceLabel?: string | null
+    onBack(): void
+    /** 自定义详情页的「全部播放」流程；歌单首屏先开始播放，后续页面再追加。 */
+    onPlayAll?(): void
+    playAllLoading?: boolean
+    playAllLoaded?: number
+    playAllDisabled?: boolean
+    playAllError?: string | null
+  }
+}
+
+function DetailPlayButton({ detail, items }: {
+  detail: NonNullable<TrackListProps['detail']>
+  items: Track[]
+}) {
+  return (
+    <button
+      className="detail-play"
+      onClick={() => detail.onPlayAll
+        ? detail.onPlayAll()
+        : void usePlayerStore.getState().playQueue(items, 0)}
+      disabled={detail.playAllLoading
+        ? false
+        : detail.playAllDisabled ?? items.length === 0}
+    >
+      {detail.playAllLoading
+        ? `已载入 ${detail.playAllLoaded ?? 0} 首 · 取消`
+        : detail.playAllError ? '重试播放全部' : '播放全部'}
+    </button>
+  )
 }
 
 /**
- * 曲目表。全部曲目 / 我的收藏 / 播放历史 / 搜索结果 四个视图共用这一个组件。
+ * 曲目表。全部曲目 / 我的收藏 / 播放历史 / 搜索结果 / 歌单详情共用这一个组件。
  *
  * 抽出来的理由不只是「少写三遍表格」：错误处理的两条分支（一行都没有 → 整屏错误；
  * 已有行 → 行内提示条 + 重试）和「重试打的是失败的那一页（lastPage + 1）」这些语义，
  * 每个视图抄一份迟早会有一份走样。放在一处，四个列表天然一致。
  */
-export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackListProps) {
+export function TrackList({ useList, title, emptyText, autoLoad = true, hero, detail }: TrackListProps) {
   const { items, total, loading, error, lastPage, load } = useList()
 
   /**
@@ -97,7 +290,7 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
    * 订阅的是 queue / currentIndex 与下面的 playing，都是引用或标量，不是 position：
    * 进度每几百毫秒变一次，订阅了会让整张表跟着重渲染。
    */
-  const playingIndex = usePlayerStore((s) => playingRowIndex(items, s.queue, s.currentIndex))
+  const playingIndex = usePlayerStore((s) => playingRowIndex(items, s.queue, s.currentIndex, s.queueOrigins))
   const isPlaying = usePlayerStore((s) => s.playing)
 
   useEffect(() => {
@@ -196,6 +389,11 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
   }, [hasMore, loading])
 
   const hasRows = items.length > 0
+  // Detail summaries are useful while page 1 is in flight. Once paging succeeds,
+  // the API's total is authoritative (including for an empty result).
+  const displayTotal = lastPage === 0 && detail?.initialTrackCount !== undefined
+    ? detail.initialTrackCount
+    : total
   // 「还没开始」与「加载完了但是空的」必须分开：首帧（effect 还没跑）
   // lastPage 是 0，此时不能把空列表当成「库里没有」。
   const settled = lastPage > 0 && !loading
@@ -211,9 +409,28 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
   if (error && !hasRows) {
     return (
       <div className="tracks-view">
-        <header className="view-header">
-          <h2>{title}</h2>
+        {/* 详情页的失败态也必须带返回键与页头：不渲染它，用户点开一张专辑
+            （加载失败）就卡在这一屏上，唯一的出路是去点侧边栏——
+            而「回到专辑列表」这件事本来就在他最顺手的位置上。 */}
+        <header className={`view-header${detail ? ' view-header--detail' : ''}`}>
+          {detail && <DetailBackButton onBack={detail.onBack} />}
+          {detail && (
+            <div className="detail-art">
+              <CoverImage coverId={detail.coverId} size={120} alt={title} />
+            </div>
+          )}
+          <div className="view-header-text">
+            <h2>{title}</h2>
+            {detail?.subtitle && <span className="view-subtitle">{detail.subtitle}</span>}
+            {detail?.sourceLabel && <span className="playlist-source-badge">{detail.sourceLabel}</span>}
+          </div>
+          {detail && <DetailPlayButton detail={detail} items={items} />}
         </header>
+        {detail?.playAllError && (
+          <div className="view-error-banner" role="alert">
+            完整播放失败：{detail.playAllError}。可以重试播放全部。
+          </div>
+        )}
         <LoadError className="view-error" message={error} disabled={loading} onRetry={retry} />
         {loading && <LoadingRow />}
       </div>
@@ -222,10 +439,32 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
 
   return (
     <div className="tracks-view">
-      <header className="view-header">
-        <h2>{title}</h2>
-        <span className="view-count">{total} 首</span>
+      <header className={`view-header${hero ? ' view-header--hero' : ''}${detail ? ' view-header--detail' : ''}`}>
+        {detail && <DetailBackButton onBack={detail.onBack} />}
+        {detail && (
+          <div className="detail-art">
+            <CoverImage coverId={detail.coverId} size={120} alt={title} />
+          </div>
+        )}
+        {hero && (
+          <div className={`view-hero-art view-hero-art--${hero}`} aria-hidden="true">
+            <HeroIcon kind={hero} />
+          </div>
+        )}
+        <div className="view-header-text">
+          <h2>{title}</h2>
+          {detail?.subtitle && <span className="view-subtitle">{detail.subtitle}</span>}
+          {detail?.sourceLabel && <span className="playlist-source-badge">{detail.sourceLabel}</span>}
+          <span className="view-count">{displayTotal} 首</span>
+        </div>
+        {detail && <DetailPlayButton detail={detail} items={items} />}
       </header>
+
+      {detail?.playAllError && (
+        <div className="view-error-banner" role="alert">
+          完整播放失败：{detail.playAllError}。可以重试播放全部。
+        </div>
+      )}
 
       {error && (
         <LoadError
@@ -241,10 +480,12 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
       <div className="track-table">
         <div className="track-row track-row--head">
           <span className="col-index">#</span>
-          <span className="col-title">标题</span>
-          <span className="col-artist">艺术家</span>
+          <span className="col-title">歌曲</span>
           <span className="col-album">专辑</span>
+          <span className="col-fav">收藏</span>
           <span className="col-duration">时长</span>
+          <span className="col-size">大小</span>
+          <span className="col-format">格式</span>
         </div>
 
         {/* key 不能只用 t.guid：**播放历史里同一个 guid 可以出现多次**——
@@ -273,13 +514,55 @@ export function TrackList({ useList, title, emptyText, autoLoad = true }: TrackL
               )}
               {i + 1}
             </span>
+            {/* 官方的「歌曲」格是上下两行：曲名在上、艺术家在下。
+                艺术家那个 span 仍带 .col-artist —— 它没有变成别的东西，
+                只是从独立一列挪进了这一格。 */}
             <span className="col-title">
               <CoverImage coverId={t.coverId} size={COVER_SIZE} alt={t.title} />
-              <span className="track-title-text">{t.title}</span>
+              <span className="track-title-meta">
+                <span className="track-title-text">{t.title}</span>
+                <span className="col-artist">{t.artists.map((a) => a.name).join('、') || '—'}</span>
+              </span>
+              <span className="track-actions">
+                <button
+                  type="button"
+                  className="track-action"
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    void usePlayerStore.getState().playQueue(items, i)
+                  }}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  aria-label={`播放 ${t.title}`}
+                  title="播放"
+                >
+                  <TrackActionIcon kind="play" />
+                </button>
+                <button
+                  type="button"
+                  className="track-action"
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    usePlayerStore.getState().addToQueue(t, items, i)
+                  }}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  aria-label={`加入队列 ${t.title}`}
+                  title="加入队列"
+                >
+                  <TrackActionIcon kind="add" />
+                </button>
+              </span>
             </span>
-            <span className="col-artist">{t.artists.map((a) => a.name).join('、') || '—'}</span>
             <span className="col-album">{t.album?.name ?? '—'}</span>
+            <span
+              className="col-fav"
+            >
+              <FavoriteButton track={t} isFavoritesList={useList === useFavoritesStore} />
+            </span>
             <span className="col-duration">{formatDuration(t.duration)}</span>
+            <span className="col-size">{formatSize(t.audioSpec?.size)}</span>
+            <span className="col-format">
+              {t.audioSpec?.format ?? t.audioSpec?.container?.toUpperCase() ?? '—'}
+            </span>
           </div>
         ))}
       </div>

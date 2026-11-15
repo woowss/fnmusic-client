@@ -1,23 +1,65 @@
 import { create } from 'zustand'
 import type { Result, Track } from '@shared/types'
 import { AudioEngine } from '../audio/engine'
+import { readQueue, readVolume, writeQueue, writeVolume } from './playerPersistence'
 
 interface PlayerState {
   queue: Track[]
+  queueIds: string[]
+  queueOrigins: Array<QueueOrigin | null>
+  queueRevision: number
+  sessionId: string | null
+  shuffleBaseIds: string[] | null
   currentIndex: number
   current: Track | null
   playing: boolean
+  shuffle: boolean
+  repeatMode: RepeatMode
+  queueOpen: boolean
   position: number
   duration: number
   volume: number
   error: string | null
+  restoredNeedsPlay: boolean
   playQueue(tracks: Track[], index: number): Promise<void>
+  playQueueIndex(index: number): Promise<void>
+  addToQueue(track: Track, snapshot?: Track[], sourceIndex?: number): void
+  appendQueueBatch(expectedRevision: number, tracks: Track[], snapshot: Track[], firstIndex: number): boolean
+  removeFromQueue(entryId: string): void
+  clearUpcoming(): void
+  toggleShuffle(): void
+  cycleRepeat(): void
+  setQueueOpen(open: boolean): void
   toggle(): void
-  next(): Promise<void>
+  next(manual?: boolean): Promise<void>
   prev(): Promise<void>
   seek(ms: number): void
   setVolume(v: number): void
+  setSessionIdentity(sessionId: string | null): void
   reset(): void
+}
+
+export type RepeatMode = 'off' | 'all' | 'one'
+
+export interface QueueOrigin {
+  snapshot: Track[]
+  index: number
+}
+
+let queueEntrySequence = 0
+
+function newQueueId(): string {
+  queueEntrySequence += 1
+  return `queue-${queueEntrySequence}`
+}
+
+function shuffleTail<T>(items: T[], start: number): T[] {
+  const result = [...items]
+  for (let i = result.length - 1; i > start; i--) {
+    const j = start + Math.floor(Math.random() * (i - start + 1))
+    ;[result[i], result[j]] = [result[j], result[i]]
+  }
+  return result
 }
 
 /**
@@ -42,11 +84,14 @@ let generation = 0
 
 export const usePlayerStore = create<PlayerState>((set, get) => {
   function ensureEngine(): AudioEngine {
-    if (engine) return engine
+    if (engine) {
+      engine.setVolume(get().volume)
+      return engine
+    }
     engine = new AudioEngine({
       onTime: (ms) => set({ position: ms }),
       onDuration: (ms) => set({ duration: ms }),
-      onEnded: () => { void get().next() },
+      onEnded: () => { void get().next(false) },
       onError: (message) => set({ error: message, playing: false }),
       onPlayingChange: (playing) => set({ playing }),
     })
@@ -76,7 +121,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     if (!track) return
 
     const gen = ++generation
-    set({ currentIndex: index, current: track, position: 0, duration: 0, error: null })
+    set({ currentIndex: index, current: track, position: 0, duration: 0, error: null, restoredNeedsPlay: false })
 
     let r: Result<string>
     try {
@@ -112,26 +157,219 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
 
   return {
     queue: [],
+    queueIds: [],
+    queueOrigins: [],
+    queueRevision: 0,
+    sessionId: null,
+    shuffleBaseIds: null,
     currentIndex: -1,
     current: null,
     playing: false,
+    shuffle: false,
+    repeatMode: 'off',
+    queueOpen: false,
     position: 0,
     duration: 0,
-    volume: 1,
+    volume: readVolume(null),
     error: null,
+    restoredNeedsPlay: false,
 
     async playQueue(tracks, index) {
-      set({ queue: tracks })
-      await playAt(index)
+      if (!tracks[index]) return
+      let queue = tracks
+      let queueIds = tracks.map(() => newQueueId())
+      let queueOrigins: Array<QueueOrigin | null> = tracks.map((_, i) => ({ snapshot: tracks, index: i }))
+      const originalQueueIds = [...queueIds]
+      let currentIndex = index
+      let shuffleBaseIds: string[] | null = null
+      if (get().shuffle && tracks.length > 1) {
+        const selectedTrack = tracks[index]
+        const selectedId = queueIds[index]
+        const rest = tracks.flatMap((track, i) => i === index ? [] : [{ track, id: queueIds[i], origin: queueOrigins[i] }])
+        const shuffled = shuffleTail(rest, 0)
+        queue = [selectedTrack, ...shuffled.map((entry) => entry.track)]
+        queueIds = [selectedId, ...shuffled.map((entry) => entry.id)]
+        queueOrigins = [queueOrigins[index], ...shuffled.map((entry) => entry.origin)]
+        currentIndex = 0
+        shuffleBaseIds = originalQueueIds
+      }
+      set({
+        queue, queueIds, queueOrigins, shuffleBaseIds, queueOpen: false,
+        queueRevision: get().queueRevision + 1,
+        restoredNeedsPlay: false,
+      })
+      await playAt(currentIndex)
+    },
+
+    async playQueueIndex(index) {
+      if (get().queue[index]) {
+        set({ queueOpen: false })
+        await playAt(index)
+      }
+    },
+
+    addToQueue(track, snapshot, sourceIndex) {
+      const { queue, queueIds, queueOrigins, shuffleBaseIds, currentIndex, shuffle } = get()
+      const id = newQueueId()
+      const origin = snapshot && sourceIndex !== undefined ? { snapshot, index: sourceIndex } : null
+      let nextQueue = [...queue, track]
+      let nextIds = [...queueIds, id]
+      let nextOrigins = [...queueOrigins, origin]
+      let nextBaseIds = shuffleBaseIds ? [...shuffleBaseIds, id] : null
+
+      if (shuffle) {
+        const baseIds = shuffleBaseIds ? [...shuffleBaseIds, id] : [...queueIds, id]
+        const prefixEnd = Math.max(0, currentIndex + 1)
+        const prefix = nextQueue.slice(0, prefixEnd).map((item, i) => ({ track: item, id: nextIds[i], origin: nextOrigins[i] }))
+        const tail = nextQueue.slice(prefixEnd).map((item, i) => ({ track: item, id: nextIds[prefixEnd + i], origin: nextOrigins[prefixEnd + i] }))
+        const shuffled = shuffleTail(tail, 0)
+        const entries = [...prefix, ...shuffled]
+        nextQueue = entries.map((entry) => entry.track)
+        nextIds = entries.map((entry) => entry.id)
+        nextOrigins = entries.map((entry) => entry.origin)
+        nextBaseIds = baseIds
+      }
+
+      set({
+        queue: nextQueue,
+        queueIds: nextIds,
+        queueOrigins: nextOrigins,
+        shuffleBaseIds: nextBaseIds,
+        queueRevision: get().queueRevision + 1,
+      })
+    },
+
+    appendQueueBatch(expectedRevision, tracks, snapshot, firstIndex) {
+      const { queue, queueIds, queueOrigins, shuffleBaseIds, currentIndex, shuffle, queueRevision } = get()
+      if (queueRevision !== expectedRevision || tracks.length === 0) return false
+
+      const additions = tracks.map((track, offset) => ({
+        track,
+        id: newQueueId(),
+        origin: { snapshot, index: firstIndex + offset } as QueueOrigin,
+      }))
+      let nextQueue = [...queue, ...additions.map((item) => item.track)]
+      let nextIds = [...queueIds, ...additions.map((item) => item.id)]
+      let nextOrigins = [...queueOrigins, ...additions.map((item) => item.origin)]
+      let nextBaseIds = shuffleBaseIds ? [...shuffleBaseIds, ...additions.map((item) => item.id)] : null
+
+      if (shuffle) {
+        const baseIds = shuffleBaseIds
+          ? [...shuffleBaseIds, ...additions.map((item) => item.id)]
+          : [...queueIds, ...additions.map((item) => item.id)]
+        const prefixEnd = Math.max(0, currentIndex + 1)
+        const prefix = nextQueue.slice(0, prefixEnd).map((item, i) => ({ track: item, id: nextIds[i], origin: nextOrigins[i] }))
+        const tail = nextQueue.slice(prefixEnd).map((item, i) => ({ track: item, id: nextIds[prefixEnd + i], origin: nextOrigins[prefixEnd + i] }))
+        const shuffled = shuffleTail(tail, 0)
+        const entries = [...prefix, ...shuffled]
+        nextQueue = entries.map((entry) => entry.track)
+        nextIds = entries.map((entry) => entry.id)
+        nextOrigins = entries.map((entry) => entry.origin)
+        nextBaseIds = baseIds
+      }
+
+      set({ queue: nextQueue, queueIds: nextIds, queueOrigins: nextOrigins, shuffleBaseIds: nextBaseIds })
+      return true
+    },
+
+    removeFromQueue(entryId) {
+      const { queue, queueIds, queueOrigins, shuffleBaseIds, currentIndex } = get()
+      const index = queueIds.indexOf(entryId)
+      if (index < 0 || (currentIndex >= 0 && index <= currentIndex)) return
+      set({
+        queue: queue.filter((_, i) => i !== index),
+        queueIds: queueIds.filter((_, i) => i !== index),
+        queueOrigins: queueOrigins.filter((_, i) => i !== index),
+        shuffleBaseIds: shuffleBaseIds?.filter((id) => id !== entryId) ?? null,
+        queueRevision: get().queueRevision + 1,
+      })
+    },
+
+    clearUpcoming() {
+      const { queue, queueIds, queueOrigins, currentIndex, shuffle } = get()
+      if (currentIndex < 0) {
+        set({
+          queue: [], queueIds: [], queueOrigins: [], shuffleBaseIds: null,
+          queueRevision: get().queueRevision + 1,
+        })
+        return
+      }
+      const end = currentIndex + 1
+      set({
+        queue: queue.slice(0, end),
+        queueIds: queueIds.slice(0, end),
+        queueOrigins: queueOrigins.slice(0, end),
+        shuffleBaseIds: shuffle ? queueIds.slice(0, end) : null,
+        queueRevision: get().queueRevision + 1,
+      })
+    },
+
+    toggleShuffle() {
+      const { queue, queueIds, queueOrigins, currentIndex, shuffle, shuffleBaseIds } = get()
+      if (!shuffle) {
+        const baseIds = [...queueIds]
+        const prefixEnd = Math.max(0, currentIndex + 1)
+        const prefix = queue.slice(0, prefixEnd).map((track, i) => ({ track, id: queueIds[i], origin: queueOrigins[i] }))
+        const tail = queue.slice(prefixEnd).map((track, i) => ({ track, id: queueIds[prefixEnd + i], origin: queueOrigins[prefixEnd + i] }))
+        const shuffled = shuffleTail(tail, 0)
+        const nextQueue = [...prefix, ...shuffled].map((entry) => entry.track)
+        const nextIds = [...prefix, ...shuffled].map((entry) => entry.id)
+        const nextOrigins = [...prefix, ...shuffled].map((entry) => entry.origin)
+        set({
+          queue: nextQueue, queueIds: nextIds, queueOrigins: nextOrigins,
+          shuffleBaseIds: baseIds, shuffle: true,
+          queueRevision: get().queueRevision + 1,
+        })
+        return
+      }
+
+      if (!shuffleBaseIds) {
+        set({ shuffle: false })
+        return
+      }
+      const prefixEnd = Math.max(0, currentIndex + 1)
+      const prefixIds = queueIds.slice(0, prefixEnd)
+      const prefixSet = new Set(prefixIds)
+      const queueById = new Map(queueIds.map((id, i) => [id, { track: queue[i], origin: queueOrigins[i] }]))
+      const upcomingIds = shuffleBaseIds.filter((id) => !prefixSet.has(id) && queueById.has(id))
+      const nextIds = [...prefixIds, ...upcomingIds]
+      const nextItems = nextIds.map((id) => queueById.get(id)!).filter(Boolean)
+      const nextQueue = nextItems.map((item) => item.track)
+      const nextOrigins = nextItems.map((item) => item.origin)
+      const currentId = currentIndex >= 0 ? queueIds[currentIndex] : null
+      set({
+        queue: nextQueue,
+        queueIds: nextIds,
+        queueOrigins: nextOrigins,
+        currentIndex: currentId ? nextIds.indexOf(currentId) : -1,
+        shuffleBaseIds: null,
+        shuffle: false,
+        queueRevision: get().queueRevision + 1,
+      })
+    },
+
+    cycleRepeat() {
+      const repeatMode = get().repeatMode
+      set({ repeatMode: repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off' })
+    },
+
+    setQueueOpen(open) {
+      set({ queueOpen: open })
     },
 
     toggle() {
-      const { current, playing, error, currentIndex } = get()
-      // 没有当前曲目就直接返回：登出之后（reset）、以及进程起来还没放过任何一首时
-      // 都是这个状态。全局媒体键在整个进程生命周期里都注册着，**登录页上也能按到**——
-      // 往下走会对一个没有 src 的元素调 play()，被拒之后把 error 写进一个
-      // 界面上看不见的槽位（播放栏在登录页根本没渲染）。这一族的入口就这一个。
-      if (!current) return
+      const { current, playing, error, currentIndex, queue, restoredNeedsPlay } = get()
+      // 没有当前曲目时不能对空元素调 play()：登出之后（reset）队列为空，
+      // 全局媒体键仍然可以在登录页按到，此时直接返回即可。若用户尚未播放、
+      // 但已经从曲库添加了队列，则从第一首开始。
+      if (!current) {
+        if (queue.length > 0) void playAt(0)
+        return
+      }
+      if (restoredNeedsPlay) {
+        void playAt(currentIndex)
+        return
+      }
       if (error !== null) {
         // 错误态里引擎没有可播的音源（失败落地时已经清了）：对着空元素调
         // play() 只会再被拒一次，按钮看上去就是死的。这里改成**重试当前
@@ -149,10 +387,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       })
     },
 
-    async next() {
-      const { currentIndex, queue } = get()
+    async next(manual = true) {
+      const { currentIndex, queue, repeatMode } = get()
+      if (queue.length === 0) return
+      if (!manual && repeatMode === 'one' && currentIndex >= 0) {
+        await playAt(currentIndex)
+        return
+      }
       if (currentIndex + 1 < queue.length) {
         await playAt(currentIndex + 1)
+        return
+      }
+      if (repeatMode === 'all') {
+        await playAt(0)
         return
       }
       // 队尾没有下一首可放。必须**真的**把元素停下来再改 `playing`：
@@ -176,8 +423,51 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     setVolume(v) {
-      ensureEngine().setVolume(v)
-      set({ volume: v })
+      const volume = Math.max(0, Math.min(1, Number.isFinite(v) ? v : 1))
+      ensureEngine().setVolume(volume)
+      set({ volume })
+    },
+
+    setSessionIdentity(sessionId) {
+      if (get().sessionId === sessionId) return
+      generation += 1
+      engine?.stop()
+      const queueRevision = get().queueRevision + 1
+      if (!sessionId) {
+        set({
+          sessionId: null,
+          queue: [], queueIds: [], queueOrigins: [], shuffleBaseIds: null,
+          queueRevision,
+          currentIndex: -1, current: null, playing: false, shuffle: false,
+          repeatMode: 'off', volume: 1, queueOpen: false, position: 0, duration: 0,
+          error: null, restoredNeedsPlay: false,
+        })
+        engine?.setVolume(1)
+        return
+      }
+
+      const saved = readQueue(sessionId)
+      const volume = readVolume(sessionId)
+      const queue = saved?.tracks ?? []
+      const queueIds = queue.map(() => newQueueId())
+      const queueOrigins: Array<QueueOrigin | null> = queue.map(() => null)
+      const currentIndex = saved?.currentIndex ?? -1
+      set({
+        sessionId,
+        queue, queueIds, queueOrigins, shuffleBaseIds: null, queueRevision,
+        currentIndex,
+        current: currentIndex >= 0 ? queue[currentIndex] ?? null : null,
+        playing: false,
+        shuffle: saved?.shuffle ?? false,
+        repeatMode: saved?.repeatMode ?? 'off',
+        volume,
+        queueOpen: false,
+        position: 0,
+        duration: 0,
+        error: null,
+        restoredNeedsPlay: currentIndex >= 0,
+      })
+      engine?.setVolume(volume)
     },
 
     /**
@@ -189,8 +479,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
      * 引擎一并停掉并清源：登出后播放栏已经卸载，界面上再没有能停它的按钮。
      * 代次也要递增——登出前发出去的 `streamUrl` 落地时不许再往新会话里放歌。
      *
-     * `volume` 刻意不重置：它是用户偏好，不是会话状态，而且引擎元素跨会话
-     * 存活、音量本来就还在——把 state 拨回 1 只会造出「界面说 1、元素是 0.35」
+     * 音量按会话恢复；退出登录时重置到安全默认值，下一会话再读取自己的偏好。
      * 这一轮正在清理的那类不一致。
      */
     reset() {
@@ -198,13 +487,37 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       engine?.stop()
       set({
         queue: [],
+        queueIds: [],
+        queueOrigins: [],
+        shuffleBaseIds: null,
+        queueRevision: get().queueRevision + 1,
         currentIndex: -1,
         current: null,
         playing: false,
+        shuffle: false,
+        repeatMode: 'off',
+        queueOpen: false,
         position: 0,
         duration: 0,
         error: null,
+        restoredNeedsPlay: false,
       })
     },
+  }
+})
+
+usePlayerStore.subscribe((state, previous) => {
+      if (state.sessionId && (state.sessionId !== previous.sessionId || state.volume !== previous.volume)) {
+        writeVolume(state.sessionId, state.volume)
+      }
+  if (
+    state.sessionId
+    && (state.sessionId !== previous.sessionId
+      || state.queue !== previous.queue
+      || state.currentIndex !== previous.currentIndex
+      || state.shuffle !== previous.shuffle
+      || state.repeatMode !== previous.repeatMode)
+  ) {
+    writeQueue(state.sessionId, state)
   }
 })

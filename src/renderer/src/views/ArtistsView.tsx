@@ -1,11 +1,13 @@
 import { useEffect } from 'react'
 import { useLibraryStore } from '../stores/libraryStore'
+import { useNavStore } from '../stores/navStore'
 import { CoverImage } from '../components/CoverImage'
 import { LoadError } from '../components/LoadError'
 
 export function ArtistsView() {
   // 同 AlbumsView：只读艺术家自己那一格 error / loading。
   const { artists, artistsLoading, artistsError, loadArtists } = useLibraryStore()
+  const openDetail = useNavStore((s) => s.openDetail)
 
   useEffect(() => {
     void loadArtists()
@@ -53,13 +55,32 @@ export function ArtistsView() {
           onRetry={retry}
         />
       )}
-      <div className="album-grid">
+      <div className="album-grid album-grid--artists">
         {artists.map((a) => (
-          <div className="album-card" key={a.guid}>
-            <CoverImage coverId={a.coverId} size={160} alt={a.name} />
+          <button
+            type="button"
+            className="album-card"
+            key={a.guid}
+            aria-label={`打开歌手 ${a.name}`}
+            onClick={() =>
+              openDetail({
+                kind: 'artist',
+                guid: a.guid,
+                name: a.name,
+                coverId: a.coverId,
+                // 歌手的副标题放专辑数（专辑页那边放艺术家）。
+                subtitle: a.albumCount > 0 ? `${a.albumCount} 张专辑` : undefined,
+              })
+            }
+          >
+            {/* 与专辑卡同一套（见 AlbumsView 的注释）。 */}
+            <div className="album-card-art">
+              <CoverImage coverId={a.coverId} size={150} fluid alt={a.name} />
+              <span className="album-badge">{a.trackCount}</span>
+            </div>
             <div className="album-name" title={a.name}>{a.name}</div>
             <div className="album-meta">{a.trackCount} 首</div>
-          </div>
+          </button>
         ))}
       </div>
     </div>

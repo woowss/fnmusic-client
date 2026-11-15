@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { Album, Artist, Track } from '@shared/types'
+import type { Album, Artist, SearchKind, Track } from '@shared/types'
 import { createPagedList } from './pagedList'
 
 /**
@@ -78,9 +78,10 @@ let searchQuery = ''
  * 时 query 没变、listKey 也没变，滚动位置就留在了上一次的位置上——同一首词
  * 搜第二次，看到的还是结果中段。计数器让**每一次提交**都算一次重新开始。
  */
-const searchQueryState = create<{ query: string; submission: number }>(() => ({
+const searchQueryState = create<{ query: string; submission: number; kind: SearchKind }>(() => ({
   query: '',
   submission: 0,
+  kind: 'tracks',
 }))
 export const useSearchQuery = searchQueryState
 
@@ -89,23 +90,58 @@ export const searchPaged = createPagedList<Track>({
   pageSize: PAGE_SIZE,
 })
 
+export const searchAlbumsPaged = createPagedList<Album>({
+  fetch: (page, size) => window.fnmusic.library.searchAlbums(searchQuery, page, size),
+  pageSize: PAGE_SIZE,
+})
+
+export const searchArtistsPaged = createPagedList<Artist>({
+  fetch: (page, size) => window.fnmusic.library.searchArtists(searchQuery, page, size),
+  pageSize: PAGE_SIZE,
+})
+
 export const useTracksStore = tracksPaged.useStore
 export const useFavoritesStore = favoritesPaged.useStore
 export const useHistoryStore = historyPaged.useStore
 export const useSearchStore = searchPaged.useStore
+export const useSearchAlbumsStore = searchAlbumsPaged.useStore
+export const useSearchArtistsStore = searchArtistsPaged.useStore
 
 /**
  * 发起一次新搜索：记录关键词、作废在途的旧查询结果、回到第 1 页。
  * Task B 的搜索框在回车 / 停止输入后调用它。
  */
 export function searchTracks(query: string): Promise<void> {
+  return searchLibrary(query, 'tracks')
+}
+
+function searchStoreFor(kind: SearchKind) {
+  if (kind === 'albums') return searchAlbumsPaged.useStore
+  if (kind === 'artists') return searchArtistsPaged.useStore
+  return searchPaged.useStore
+}
+
+/** 搜索不同实体时共享关键词，但各类别保留自己的分页与错误状态。 */
+export function searchLibrary(query: string, kind: SearchKind): Promise<void> {
   searchQuery = query
   // submission 每次提交都自增（含重复提交同一个词）：ContentArea 据此归零滚动位置。
-  searchQueryState.setState((s) => ({ query, submission: s.submission + 1 }))
-  // 新查询是一次「重新开始」：作废仍在飞的上一次查询的响应（换关键词后
-  // 旧结果不能追加到新结果上），再取第 1 页。
+  searchQueryState.setState((s) => ({ query, submission: s.submission + 1, kind }))
+  // 新查询是一次「重新开始」：作废三类结果仍在飞的旧响应，再取所选类别第一页。
   useSearchStore.getState().reset()
-  return useSearchStore.getState().load(1)
+  useSearchAlbumsStore.getState().reset()
+  useSearchArtistsStore.getState().reset()
+  return searchStoreFor(kind).getState().load(1)
+}
+
+/** 切换类别后取其第一页；再次选择已加载类别时沿用现有结果。 */
+export function setSearchKind(kind: SearchKind): Promise<void> {
+  const state = useSearchQuery.getState()
+  if (state.kind === kind) return Promise.resolve()
+  useSearchQuery.setState({ ...state, kind })
+  if (state.query.trim() === '') return Promise.resolve()
+  const store = searchStoreFor(kind)
+  if (store.getState().lastPage > 0 || store.getState().loading) return Promise.resolve()
+  return store.getState().load(1)
 }
 
 /**
