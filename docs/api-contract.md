@@ -346,3 +346,27 @@ node scripts/probe.mjs
 
 交互式输入站点源、应用前缀、访问码、账号密码；凭据仅存内存不落盘；
 输出中 token / cookie 一律脱敏。完整结果写入 `probe-output/raw.json`（已 gitignore）。
+
+---
+
+## 11. 歌单浏览与在线扩展
+
+桌面端歌单浏览使用飞牛音乐 API，不单独登录或请求网易云：
+
+```text
+GET /playlist/list?page=<page>&size=<size>
+GET /playlist/detail?guid=<playlist-guid>
+GET /track/playlist-detail/list?playlistGUID=<playlist-guid>&page=<page>&size=<size>
+```
+
+列表和曲目列表按通用分页形状 `{ list, total, sort }` 读取。歌单摘要包含
+`guid`、`name`、`coverId`、`trackCount`；`createdAt`、`updatedAt` 以及扩展标记
+（例如 `isDaily`）可能缺省。
+
+扩展可在 `/playlist/list` 的每一页前面重复注入每日推荐、热门推荐和网易云歌单摘要，
+因此客户端按原样的 `guid` 去重，并依据去重后的新增条目及 `total` 判断是否继续翻页。
+在线歌单 ID（例如 `online:playlist:nm:<id>`）不是 32 位 GUID，必须原样用于
+歌单详情和曲目请求。在线曲目的流与封面继续使用现有媒体资源代理。
+
+扩展注入与在线曲目形状依据公开扩展实现整理，未对用户当前安装的扩展或 NAS 运行态
+进行验证。歌单写入、网易云账号登录及独立网易云 API 不在桌面端接入范围内。
