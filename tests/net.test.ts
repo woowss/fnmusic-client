@@ -31,7 +31,7 @@ async function loadNet() {
  * 校验结果码：0 = 放行、-2 = 拒绝。这里模拟 Electron 把 hostname 喂给 proc。
  * 旧的 certificate-error 里 `preventDefault` 只在放行时调用，等价于 code === 0。
  */
-function fire(url: string) {
+function fire(url: string, errorCode = -202, verificationResult = 'net::ERR_CERT_AUTHORITY_INVALID') {
   let code: number | null = null
   let hostname: string
   try {
@@ -48,7 +48,7 @@ function fire(url: string) {
     get prevented() { return code === 0 },
     run() {
       procs[procs.length - 1]!(
-        { hostname, verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID', errorCode: -202 },
+        { hostname, verificationResult, errorCode },
         (result) => { code = result },
       )
     },
@@ -222,6 +222,19 @@ describe('installCertificatePolicy', () => {
     net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
     net.installCertificatePolicy({ getAllowedHost: () => 'nas.local' })
     expect(procs).toHaveLength(1)
+  })
+
+  it('非目标主机的公网受信任 HTTPS（errorCode=0）交给 Chromium 默认策略且不触发 onRejected', async () => {
+    const net = await loadNet()
+    const rejected: string[] = []
+    net.installCertificatePolicy({
+      getAllowedHost: () => 'nas.local',
+      onRejected: (h) => { rejected.push(h) },
+    })
+    const f = fire('https://m701.music.126.net/test.flac', 0, 'net::OK')
+    f.run()
+    expect(f.code).toBe(-3)
+    expect(rejected).toEqual([])
   })
 })
 

@@ -100,9 +100,18 @@ export function installCertificatePolicy(opts: CertificatePolicyOptions): void {
     const allowed = opts0 === null ? null : safeAllowedHost(opts0)
 
     // request.hostname 就是被校验的主机名，不再需要自己解析 URL。
-    // 0 = 放行、-2 = 拒绝、-3 = 交给 Chromium 默认策略（本模块总是做决定，不用 -3）。
+    // 0 = 放行、-2 = 拒绝、-3 = 交给 Chromium 默认策略：
+    //   - 用户配置的目标 NAS 主机（含自签证书）→ callback(0) 放行；
+    //   - 其它主机若已通过 Chromium 系统 CA 校验（errorCode === 0，例如在线音源
+    //     302 跳转到的公网 HTTPS CDN）→ callback(-3) 沿用 Chromium 校验结果；
+    //   - 其它主机校验未通过（errorCode !== 0，例如自签伪装站点）→ callback(-2) 拒绝并通知。
     if (isAllowedHost(request.hostname, allowed)) {
       callback(0)
+      return
+    }
+
+    if (request.errorCode === 0) {
+      callback(-3)
       return
     }
 
