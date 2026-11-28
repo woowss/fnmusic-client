@@ -10,6 +10,7 @@ import { useNavStore } from './navStore'
 import { useFavoriteStore } from './favoriteStore'
 import { useDetailStore } from './detailStore'
 import { useDetailPlayAllStore } from './detailPlayAllStore'
+import { useNasSaveStore } from './nasSaveStore'
 
 interface AuthState {
   status: AuthStatus
@@ -65,6 +66,7 @@ function resetDetailSession(): void {
 function resetSessionNavigation(): void {
   resetPlaylistSession()
   resetDetailSession()
+  useNasSaveStore.getState().reset()
 }
 
 function sessionChanged(previous: AuthStatus, next: AuthStatus): boolean {

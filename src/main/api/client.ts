@@ -42,7 +42,12 @@ export class FnMusicClient {
   private async raw(
     method: string,
     path: string,
-    init: { body?: unknown; headers?: Record<string, string> } = {}
+    init: {
+      body?: unknown
+      headers?: Record<string, string>
+      signal?: AbortSignal
+      redirect?: RequestRedirect
+    } = {}
   ): Promise<Response> {
     const headers: Record<string, string> = { 'x-access-source': 'app', ...init.headers }
     if (this.accessCode !== null) {
@@ -63,8 +68,17 @@ export class FnMusicClient {
 
     let res: Response
     try {
-      res = await this.fetchImpl(this.url(path), { method, headers, body: payload, redirect: 'manual' })
+      res = await this.fetchImpl(this.url(path), {
+        method,
+        headers,
+        body: payload,
+        redirect: init.redirect ?? 'manual',
+        signal: init.signal,
+      })
     } catch (err) {
+      if (init.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err
+      }
       // 两条栈的故障码形状不同，都要取到：
       // - undici（Node 的 fetch）把码放在 `err.cause.code`，如 'ECONNREFUSED'
       // - net.fetch（Chromium）直接放在 `err.message`，如 'net::ERR_CONNECTION_REFUSED'
@@ -165,15 +179,40 @@ export class FnMusicClient {
   }
 
   /** 携带 token 的 GET */
-  async get<T>(path: string, params?: Record<string, string | number>): Promise<T> {
-    const res = await this.raw('GET', this.query(this.api(path), params))
+  async get<T>(path: string, params?: Record<string, string | number>, signal?: AbortSignal): Promise<T> {
+    const res = await this.raw('GET', this.query(this.api(path), params), { signal })
     return parseEnvelope<T>(res.status, await this.readJson(res))
   }
 
   /** 携带 token 的 POST */
-  async post<T>(path: string, body?: unknown): Promise<T> {
-    const res = await this.raw('POST', this.api(path), { body })
+  async post<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    const res = await this.raw('POST', this.api(path), { body, signal })
     return parseEnvelope<T>(res.status, await this.readJson(res))
+  }
+
+  /**
+   * 调用 fnOS AppCenter 网关下的扩展接口（如 `/app/fnmusic-ext/api/manual-save/*`）。
+   * 使用 `redirect: 'manual'` 以便识别登录重定向，并附带 `x-access-code` 与自定义头。
+   */
+  async appGatewayRequest(
+    method: 'GET' | 'POST',
+    path: string,
+    init: {
+      params?: Record<string, string | number>
+      body?: unknown
+      headers?: Record<string, string>
+      signal?: AbortSignal
+    } = {}
+  ): Promise<{ status: number; contentType: string; json: unknown }> {
+    const res = await this.raw(method, this.query(path, init.params), {
+      body: init.body,
+      headers: init.headers,
+      signal: init.signal,
+      redirect: 'manual',
+    })
+    const contentType = (res.headers.get('content-type') || '').toLowerCase()
+    const json = contentType.includes('json') ? await this.readJson(res) : null
+    return { status: res.status, contentType, json }
   }
 
   /** 供流代理使用：返回当前 cookie 头 */

@@ -180,3 +180,348 @@ export interface DetailTarget {
   /** 副标题用：专辑放艺术家、歌手放「N 张专辑」。拿不到就空着。 */
   subtitle?: string
 }
+
+/** 网易云 -> NAS 保存音质覆盖档位。`auto` 表示跟随服务端全局策略。 */
+export type NasSaveQuality = 'auto' | 'sky' | 'jymaster' | 'hires' | 'lossless' | 'exhigh'
+
+export type NasSavePlayableStatus =
+  | ''
+  | 'ok'
+  | 'vip_required'
+  | 'paid_album'
+  | 'copyright'
+  | 'trial'
+  | 'unavailable'
+
+export interface NasSaveStatusData {
+  enabled: boolean
+  targetDir: string
+  stagingDir: string
+  qualityOrder: string[]
+  maxBytes: number
+}
+
+export type NasSaveAuthState =
+  | 'unknown'
+  | 'authorized'
+  | 'auth-required'
+  | 'forbidden'
+  | 'disabled'
+  | 'error'
+
+export interface NasSaveStatusSnapshot {
+  authState: NasSaveAuthState
+  message: string
+  status: NasSaveStatusData | null
+}
+
+export interface NasSaveSearchItem {
+  songId: number
+  title: string
+  artist: string
+  album: string
+  quality: string
+  maxQuality: string
+  playableStatus: NasSavePlayableStatus
+  fee: number
+  hasSq: boolean
+  hasHr: boolean
+  hasJm: boolean
+  hasSky: boolean
+  duration: number
+}
+
+export interface NasSaveSearchResult {
+  items: NasSaveSearchItem[]
+  keyword: string
+  limit: number
+}
+
+export interface NasSaveTrackOutcome {
+  ok: boolean
+  code: string
+  message: string
+  status: '' | 'published' | 'conflict'
+  songId: number
+  title: string
+  artist: string
+  album: string
+  qualityRequested: string
+  qualityActual: string
+  qualityActualStatus: 'reported' | 'unknown'
+  qualityFallback: boolean
+  format: string
+  basename: string
+  targetDir: string
+  size: number
+  br: number
+  sr: number
+  coverStatus: string
+  coverError: string
+  lyricStatus: string
+  artistStatus: string
+  lyricistStatus: string
+  composerStatus: string
+  lyricist: string
+  composer: string
+}
+
+export interface NasSavePlaylistOption {
+  playlistId: number
+  name: string
+  trackCount: number
+}
+
+export interface NasSavePlaylistSnapshot {
+  playlistId: number
+  trackCount: number
+  positionCount: number
+  duplicatePositionCount: number
+  enumerationComplete: boolean
+  sourceFingerprint: string
+}
+
+export interface NasSavePlaylistTracksResult {
+  tracks: NasSaveSearchItem[]
+  total: number
+  truncated: boolean
+}
+
+export interface NasSavePlaylistJobSummary {
+  jobId: string
+  state: string
+  positionsTotal: number
+  counts: Record<string, number>
+  manifestSha256: string
+}
+
+export interface NasSavePlaylistPositionDetail {
+  status: string
+  title: string
+  artist: string
+  album: string
+  qualityActual: string
+  qualityActualStatus: 'reported' | 'unknown'
+  format: string
+  coverStatus: string
+  coverEmbedded: boolean | null
+  lyricStatus: string
+  publishedSha256: string
+  publishedSize: number
+}
+
+export interface NasSavePlaylistPositionRow {
+  position: number
+  sourceId: string | null
+  state: string
+  reason: string | null
+  reasonMessage: string
+  cleanupPending: boolean
+  detail: NasSavePlaylistPositionDetail | null
+}
+
+export interface NasSavePlaylistJobDetail {
+  job: NasSavePlaylistJobSummary
+  positions: NasSavePlaylistPositionRow[]
+}
+
+export interface NasSavePlaylistRunReport {
+  status: string
+  disposition: 'continue' | 'abort' | 'freeze'
+  position: number | null
+  outcome: string | null
+  reason: string | null
+  detail: NasSavePlaylistPositionDetail | null
+}
+
+export interface NasSavePlaylistAdvanceResult {
+  run: NasSavePlaylistRunReport
+  job: NasSavePlaylistJobSummary
+}
+
+/** 本地 NCM → NAS 流水线（E:\ncm\pipe\musicpipe.py）白名单子命令 */
+export type MusicPipeCommand = 'doctor' | 'stats' | 'audit' | 'index' | 'dry-run' | 'run'
+
+export interface MusicPipeExecuteOptions {
+  force?: boolean
+  limit?: number
+}
+
+export interface MusicPipeInboxInfo {
+  path: string
+  exists: boolean
+  pendingFiles: number
+}
+
+export interface MusicPipeConfigSummary {
+  available: boolean
+  pipeDir: string
+  scriptPath: string
+  configPath: string
+  ncmdumpPath: string
+  ncmdumpExists: boolean
+  fnosCliPath: string
+  fnosCliExists: boolean
+  nasProfile: string
+  remoteDir: string
+  inboxDirs: MusicPipeInboxInfo[]
+  primaryInboxDir: string
+  watchIntervalSec: number
+  configError?: string
+}
+
+export interface MusicPipeDryRunItem {
+  index: number
+  total: number
+  fileName: string
+  action: 'upload' | 'skip' | 'failed' | 'unknown'
+  note: string
+}
+
+export interface MusicPipeRunSummary {
+  command: MusicPipeCommand
+  exitCode: number | null
+  ok: boolean
+  startedAt: number
+  finishedAt: number
+  statsJson?: Record<string, number> | null
+  counts?: { upload: number; skip: number; failed: number; dry: number } | null
+  auditSummary?: {
+    audioCount: number
+    lyricCount: number
+    junkCount: number
+    sizeGb: string
+    duplicateGroups: number
+    missingLyrics: number
+  } | null
+  doctorSummary?: {
+    ready: boolean
+    nasSessionOk: boolean
+    nasUser?: string
+    remoteEntries?: number
+    remoteAudio?: number
+    remoteLyrics?: number
+  } | null
+  dryRunItems?: MusicPipeDryRunItem[]
+}
+
+export interface MusicPipeImportResult {
+  inboxDir: string
+  imported: Array<{ sourceName: string; targetPath: string; bytes: number }>
+  skipped: Array<{ name: string; reason: string }>
+}
+
+export interface MusicPipeStateSnapshot {
+  config: MusicPipeConfigSummary
+  running: boolean
+  activeCommand: MusicPipeCommand | null
+  watchEnabled: boolean
+  watchNextAt: number | null
+  logs: string[]
+  lastResult: MusicPipeRunSummary | null
+}
+
+export type MusicPipeEvent =
+  | { type: 'log'; line: string }
+  | { type: 'state'; state: MusicPipeStateSnapshot }
+
+export interface NasAutoSyncSubscription {
+  playlistId: number
+  name: string
+  lastFingerprint: string | null
+  lastTrackCount: number
+  syncedCount: number
+  lastCheckedAt: number | null
+  lastSyncedAt: number | null
+  lastStatus: 'idle' | 'up-to-date' | 'synced' | 'error'
+  lastMessage: string
+}
+
+export interface NasCloudBackfillState {
+  running: boolean
+  stopRequested: boolean
+  playlistId: number | null
+  playlistName: string
+  quality: NasSaveQuality
+  total: number
+  done: number
+  published: number
+  conflict: number
+  failed: number
+  currentSongId: number | null
+  currentSongTitle: string
+  progressText: string
+  startedAt: number | null
+  finishedAt: number | null
+  itemsStatus: Record<number, { state: 'saving' | 'saved' | 'conflict' | 'error'; text: string }>
+}
+
+export interface NasCloudBackfillStartOptions {
+  playlistId: number
+  playlistName?: string
+  quality?: NasSaveQuality
+  qualityMap?: Record<number, NasSaveQuality>
+  songIds?: number[]
+}
+
+export interface NasCloudBackfillStartResult {
+  started: boolean
+  code: string
+  message: string
+  state: NasAutoSyncStateSnapshot
+}
+
+export interface NasAutoSyncStateSnapshot {
+  enabled: boolean
+  intervalMin: number
+  running: boolean
+  activePlaylistId: number | null
+  nextRunAt: number | null
+  lastRunAt: number | null
+  subscriptions: NasAutoSyncSubscription[]
+  logs: string[]
+  backfill?: NasCloudBackfillState | null
+  cloudManaged?: boolean
+}
+
+export interface NasAutoSyncSubscribeOptions {
+  playlistId: number
+  name?: string
+  baselineOnly?: boolean
+}
+
+export type NasAutoSyncEvent =
+  | { type: 'log'; line: string }
+  | { type: 'state'; state: NasAutoSyncStateSnapshot }
+
+export type NasBackfillMatchStatus = 'missing' | 'present' | 'unavailable'
+
+export interface NasBackfillNasMatch {
+  guid: string
+  title: string
+  artists: string
+  album: string
+  format: string
+  bitDepth: number
+  sampleRate: number
+  bitrate: number
+  path: string
+}
+
+export interface NasBackfillItem {
+  item: NasSaveSearchItem
+  status: NasBackfillMatchStatus
+  reason: string
+  nasMatch?: NasBackfillNasMatch
+}
+
+export interface NasBackfillScanResult {
+  playlistId: string
+  total: number
+  truncated: boolean
+  nasLibraryTotal: number
+  presentCount: number
+  missingCount: number
+  unavailableCount: number
+  items: NasBackfillItem[]
+}

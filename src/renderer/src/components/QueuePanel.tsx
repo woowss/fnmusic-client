@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { usePlayerStore } from '../stores/playerStore'
 import { CoverImage } from './CoverImage'
@@ -7,6 +7,7 @@ import { restoreQueueFocus } from './queueFocusCoordinator'
 /** 本地播放队列。列表项身份独立于曲目 GUID，允许同一首歌在队列中出现多次。 */
 export function QueuePanel() {
   const open = usePlayerStore((s) => s.queueOpen)
+  const [phase, setPhase] = useState<'closed' | 'open' | 'closing'>(() => (open ? 'open' : 'closed'))
   const panelRef = useRef<HTMLElement>(null)
   const wasOpen = useRef(false)
   const queue = usePlayerStore((s) => s.queue)
@@ -16,6 +17,20 @@ export function QueuePanel() {
   const playQueueIndex = usePlayerStore((s) => s.playQueueIndex)
   const removeFromQueue = usePlayerStore((s) => s.removeFromQueue)
   const clearUpcoming = usePlayerStore((s) => s.clearUpcoming)
+
+  useEffect(() => {
+    if (open) {
+      setPhase('open')
+      return
+    }
+    setPhase((prev) => (prev === 'open' ? 'closing' : prev))
+  }, [open])
+
+  useEffect(() => {
+    if (phase !== 'closing') return
+    const timer = window.setTimeout(() => setPhase('closed'), 220)
+    return () => window.clearTimeout(timer)
+  }, [phase])
 
   useEffect(() => {
     if (!open) {
@@ -45,7 +60,7 @@ export function QueuePanel() {
     }
   }, [open])
 
-  if (!open) return null
+  if (phase === 'closed') return null
 
   const upcomingCount = currentIndex < 0 ? queue.length : Math.max(0, queue.length - currentIndex - 1)
 
@@ -76,15 +91,20 @@ export function QueuePanel() {
   }
 
   return (
-    <div className="queue-overlay">
+    <div className="queue-overlay" data-state={phase}>
       <section
         ref={panelRef}
         className="queue-panel"
+        data-state={phase}
         role="dialog"
         aria-label="播放队列"
-        aria-modal="true"
+        aria-modal={phase === 'open'}
+        aria-hidden={phase !== 'open'}
         tabIndex={-1}
         onKeyDown={onKeyDown}
+        onAnimationEnd={(e) => {
+          if (e.target === e.currentTarget && phase === 'closing') setPhase('closed')
+        }}
       >
         <header className="queue-panel-header">
           <div>

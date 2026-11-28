@@ -1,6 +1,15 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
-  Album, Artist, AuthStatus, LoginInput, LyricData, Paged, Playlist, Result, Track,
+  Album, Artist, AuthStatus, LoginInput, LyricData,
+  MusicPipeCommand, MusicPipeEvent, MusicPipeExecuteOptions,
+  MusicPipeImportResult, MusicPipeStateSnapshot,
+  NasAutoSyncEvent, NasAutoSyncStateSnapshot, NasAutoSyncSubscribeOptions,
+  NasBackfillScanResult,
+  NasCloudBackfillStartOptions, NasCloudBackfillStartResult,
+  NasSavePlaylistAdvanceResult, NasSavePlaylistJobDetail, NasSavePlaylistJobSummary,
+  NasSavePlaylistOption, NasSavePlaylistSnapshot, NasSavePlaylistTracksResult,
+  NasSaveQuality, NasSaveSearchResult, NasSaveStatusSnapshot, NasSaveTrackOutcome,
+  Paged, Playlist, Result, Track,
 } from '@shared/types'
 import { IPC } from '@shared/ipc'
 
@@ -59,6 +68,76 @@ const bridge = {
       const listener = (_e: unknown, cmd: 'toggle' | 'next' | 'prev'): void => cb(cmd)
       ipcRenderer.on(IPC.playerCommand, listener)
       return () => { ipcRenderer.off(IPC.playerCommand, listener) }
+    },
+  },
+  nasSave: {
+    status: (): Promise<Result<NasSaveStatusSnapshot>> => ipcRenderer.invoke(IPC.nasSaveStatus),
+    authorize: (): Promise<Result<NasSaveStatusSnapshot>> => ipcRenderer.invoke(IPC.nasSaveAuthorize),
+    search: (keyword: string): Promise<Result<NasSaveSearchResult>> =>
+      ipcRenderer.invoke(IPC.nasSaveSearch, keyword),
+    saveTrack: (songId: number, quality?: NasSaveQuality): Promise<Result<NasSaveTrackOutcome>> =>
+      ipcRenderer.invoke(IPC.nasSaveTrack, songId, quality),
+    listPlaylists: (): Promise<Result<NasSavePlaylistOption[]>> =>
+      ipcRenderer.invoke(IPC.nasSavePlaylists),
+    listPlaylistTracks: (playlistId: number): Promise<Result<NasSavePlaylistTracksResult>> =>
+      ipcRenderer.invoke(IPC.nasSavePlaylistTracks, playlistId),
+    snapshotPlaylist: (playlistId: number): Promise<Result<NasSavePlaylistSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasSavePlaylistSnapshot, playlistId),
+    createPlaylistJob: (playlistId: number, sourceFingerprint: string): Promise<Result<NasSavePlaylistJobDetail>> =>
+      ipcRenderer.invoke(IPC.nasSavePlaylistCreateJob, playlistId, sourceFingerprint),
+    getPlaylistJob: (jobId: string): Promise<Result<NasSavePlaylistJobDetail>> =>
+      ipcRenderer.invoke(IPC.nasSavePlaylistGetJob, jobId),
+    advancePlaylistJob: (jobId: string): Promise<Result<NasSavePlaylistAdvanceResult>> =>
+      ipcRenderer.invoke(IPC.nasSavePlaylistAdvance, jobId),
+    cancelPlaylistJob: (jobId: string): Promise<Result<NasSavePlaylistJobSummary>> =>
+      ipcRenderer.invoke(IPC.nasSavePlaylistCancel, jobId),
+    autoSyncState: (): Promise<Result<NasAutoSyncStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasAutoSyncState),
+    setAutoSyncConfig: (opts: { enabled?: boolean; intervalMin?: number }): Promise<Result<NasAutoSyncStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasAutoSyncSetConfig, opts),
+    subscribeAutoSync: (opts: NasAutoSyncSubscribeOptions): Promise<Result<NasAutoSyncStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasAutoSyncSubscribe, opts),
+    unsubscribeAutoSync: (playlistId: number): Promise<Result<NasAutoSyncStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasAutoSyncUnsubscribe, playlistId),
+    runAutoSyncNow: (playlistId?: number): Promise<Result<NasAutoSyncStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasAutoSyncRunNow, playlistId),
+    clearAutoSyncLogs: (): Promise<Result<NasAutoSyncStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasAutoSyncClearLogs),
+    scanBackfill: (playlistId: number): Promise<Result<NasBackfillScanResult>> =>
+      ipcRenderer.invoke(IPC.nasSaveBackfillScan, playlistId),
+    startBackfill: (opts: NasCloudBackfillStartOptions): Promise<Result<NasCloudBackfillStartResult>> =>
+      ipcRenderer.invoke(IPC.nasSaveBackfillStart, opts),
+    stopBackfill: (): Promise<Result<NasAutoSyncStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.nasSaveBackfillStop),
+    onAutoSyncEvent: (cb: (event: NasAutoSyncEvent) => void): (() => void) => {
+      const listener = (_e: unknown, event: NasAutoSyncEvent): void => cb(event)
+      ipcRenderer.on(IPC.nasAutoSyncEvent, listener)
+      return () => { ipcRenderer.off(IPC.nasAutoSyncEvent, listener) }
+    },
+  },
+  musicPipe: {
+    state: (): Promise<Result<MusicPipeStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.musicPipeState),
+    execute: (command: MusicPipeCommand, options?: MusicPipeExecuteOptions): Promise<Result<MusicPipeStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.musicPipeExecute, command, options),
+    stop: (): Promise<Result<MusicPipeStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.musicPipeStop),
+    setWatch: (enabled: boolean): Promise<Result<MusicPipeStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.musicPipeSetWatch, enabled),
+    pickFiles: (): Promise<Result<MusicPipeImportResult>> =>
+      ipcRenderer.invoke(IPC.musicPipePickFiles),
+    importPaths: (paths: string[]): Promise<Result<MusicPipeImportResult>> =>
+      ipcRenderer.invoke(IPC.musicPipeImportPaths, paths),
+    clearLogs: (): Promise<Result<MusicPipeStateSnapshot>> =>
+      ipcRenderer.invoke(IPC.musicPipeClearLogs),
+    getPathsForFiles: (files: File[]): string[] =>
+      files
+        .map((file) => webUtils?.getPathForFile?.(file) ?? '')
+        .filter((p) => p.length > 0),
+    onEvent: (cb: (event: MusicPipeEvent) => void): (() => void) => {
+      const listener = (_e: unknown, event: MusicPipeEvent): void => cb(event)
+      ipcRenderer.on(IPC.musicPipeEvent, listener)
+      return () => { ipcRenderer.off(IPC.musicPipeEvent, listener) }
     },
   },
   system: {

@@ -1,6 +1,13 @@
 import { ipcMain } from 'electron'
 import type { AppState } from './app'
-import type { LoginInput } from '@shared/types'
+import type {
+  LoginInput,
+  MusicPipeCommand,
+  MusicPipeExecuteOptions,
+  NasAutoSyncSubscribeOptions,
+  NasCloudBackfillStartOptions,
+  NasSaveQuality,
+} from '@shared/types'
 import { IPC } from '@shared/ipc'
 
 /** 渲染进程上报的「正在播放」信息。字段形状见 preload 的 system.setNowPlaying。 */
@@ -73,6 +80,44 @@ export function registerIpc(app: AppState, hooks: IpcHooks = {}): void {
 
   ipcMain.handle(IPC.playerStream, (_e, guid: string) => app.streamUrl(guid))
   ipcMain.handle(IPC.playerLyric, (_e, guid: string) => app.lyric(guid))
+
+  ipcMain.handle(IPC.nasSaveStatus, () => app.nasSaveStatus())
+  ipcMain.handle(IPC.nasSaveAuthorize, () => app.nasSaveAuthorize())
+  ipcMain.handle(IPC.nasSaveSearch, (_e, keyword: string) => app.nasSaveSearch(keyword))
+  ipcMain.handle(IPC.nasSaveTrack, (_e, songId: number, quality?: NasSaveQuality) =>
+    app.nasSaveTrack(songId, quality))
+  ipcMain.handle(IPC.nasSavePlaylists, () => app.nasSavePlaylists())
+  ipcMain.handle(IPC.nasSavePlaylistTracks, (_e, playlistId: number) =>
+    app.nasSavePlaylistTracks(playlistId))
+  ipcMain.handle(IPC.nasSavePlaylistSnapshot, (_e, playlistId: number) =>
+    app.nasSavePlaylistSnapshot(playlistId))
+  ipcMain.handle(IPC.nasSavePlaylistCreateJob, (_e, playlistId: number, sourceFingerprint: string) =>
+    app.nasSavePlaylistCreateJob(playlistId, sourceFingerprint))
+  ipcMain.handle(IPC.nasSavePlaylistGetJob, (_e, jobId: string) => app.nasSavePlaylistGetJob(jobId))
+  ipcMain.handle(IPC.nasSavePlaylistAdvance, (_e, jobId: string) => app.nasSavePlaylistAdvance(jobId))
+  ipcMain.handle(IPC.nasSavePlaylistCancel, (_e, jobId: string) => app.nasSavePlaylistCancel(jobId))
+  ipcMain.handle(IPC.nasAutoSyncState, () => app.nasAutoSyncState())
+  ipcMain.handle(IPC.nasAutoSyncSetConfig, (_e, opts: { enabled?: boolean; intervalMin?: number }) =>
+    app.nasAutoSyncSetConfig(opts))
+  ipcMain.handle(IPC.nasAutoSyncSubscribe, (_e, opts: NasAutoSyncSubscribeOptions) =>
+    app.nasAutoSyncSubscribe(opts))
+  ipcMain.handle(IPC.nasAutoSyncUnsubscribe, (_e, playlistId: number) =>
+    app.nasAutoSyncUnsubscribe(playlistId))
+  ipcMain.handle(IPC.nasAutoSyncRunNow, (_e, playlistId?: number) => app.nasAutoSyncRunNow(playlistId))
+  ipcMain.handle(IPC.nasAutoSyncClearLogs, () => app.nasAutoSyncClearLogs())
+  ipcMain.handle(IPC.nasSaveBackfillScan, (_e, playlistId: number) => app.nasSaveBackfillScan(playlistId))
+  ipcMain.handle(IPC.nasSaveBackfillStart, (_e, opts: NasCloudBackfillStartOptions) =>
+    app.nasSaveBackfillStart(opts))
+  ipcMain.handle(IPC.nasSaveBackfillStop, () => app.nasSaveBackfillStop())
+
+  ipcMain.handle(IPC.musicPipeState, () => app.musicPipeState())
+  ipcMain.handle(IPC.musicPipeExecute, (_e, command: MusicPipeCommand, options?: MusicPipeExecuteOptions) =>
+    app.musicPipeExecute(command, options))
+  ipcMain.handle(IPC.musicPipeStop, () => app.musicPipeStop())
+  ipcMain.handle(IPC.musicPipeSetWatch, (_e, enabled: boolean) => app.musicPipeSetWatch(enabled))
+  ipcMain.handle(IPC.musicPipePickFiles, () => app.musicPipePickFiles())
+  ipcMain.handle(IPC.musicPipeImportPaths, (_e, paths: string[]) => app.musicPipeImportPaths(paths))
+  ipcMain.handle(IPC.musicPipeClearLogs, () => app.musicPipeClearLogs())
 
   // 单向下行：渲染进程只上报，不回值（没有 handle 可 await）。
   // 主进程没接 hook 时（比如单测里只传了 app）也必须安然无事。

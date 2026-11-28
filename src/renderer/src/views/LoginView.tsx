@@ -7,6 +7,7 @@ export function LoginView() {
   const [accessCode, setAccessCode] = useState('')
   const [username, setUsername] = useState(status.savedUsername ?? '')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [remember, setRemember] = useState(status.rememberPassword)
 
   // status 是挂载后才异步取回的（App 的 boot → status），首帧拿到的还是 INITIAL，
@@ -82,12 +83,22 @@ export function LoginView() {
 
         <label>
           密码
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => { setPassword(e.target.value); clearError() }}
-            autoComplete="current-password"
-          />
+          <div className="login-password-wrap">
+            <input
+              type={showPassword ? 'text' : 'password'}
+              value={password}
+              onChange={(e) => { setPassword(e.target.value); clearError() }}
+              autoComplete="current-password"
+            />
+            <button
+              type="button"
+              className="login-password-toggle"
+              onClick={() => setShowPassword((v) => !v)}
+              aria-label={showPassword ? '隐藏密码' : '显示密码'}
+            >
+              {showPassword ? '隐藏' : '显示'}
+            </button>
+          </div>
         </label>
 
         <label className="login-checkbox">

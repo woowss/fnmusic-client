@@ -42,6 +42,9 @@ vi.mock('electron', () => ({
     exposeInMainWorld: (key: string, api: unknown) => { mocked.exposed.set(key, api) },
   },
   ipcRenderer: mocked.ipcRenderer,
+  webUtils: {
+    getPathForFile: (file: { name?: string }) => (file?.name ? `C:\\mock\\${file.name}` : ''),
+  },
 }))
 
 // preload 模块顶层就调用 exposeInMainWorld：import 即执行
@@ -69,9 +72,9 @@ function valuesDeep(root: object, depth = 0): unknown[] {
 }
 
 describe('preload 桥面', () => {
-  it('只往 window 上挂 fnmusic，且只有 auth / library / player / system 四个分组', () => {
+  it('只往 window 上挂 fnmusic，且只有 auth / library / musicPipe / nasSave / player / system 六个分组', () => {
     expect([...mocked.exposed.keys()]).toEqual(['fnmusic'])
-    expect(Object.keys(bridge).sort()).toEqual(['auth', 'library', 'player', 'system'])
+    expect(Object.keys(bridge).sort()).toEqual(['auth', 'library', 'musicPipe', 'nasSave', 'player', 'system'])
   })
 
   // 安全声明 1：桥面只给「能力」，不给 ipcRenderer 本身。
@@ -85,10 +88,10 @@ describe('preload 桥面', () => {
   })
 
   it('桥面上每一个叶子都是我们包装出来的函数', () => {
-    // 只数叶子（非对象值）：4 组共 23 个方法。
+    // 只数叶子（非对象值）：6 组共 53 个方法。
     // 数量写死是为了挡住「把某个内部对象/模块整块挂上来」这类改动。
     const leaves = valuesDeep(bridge).filter((v) => typeof v !== 'object' || v === null)
-    expect(leaves).toHaveLength(23)
+    expect(leaves).toHaveLength(53)
     for (const leaf of leaves) expect(typeof leaf).toBe('function')
   })
 
@@ -111,6 +114,38 @@ describe('preload 桥面', () => {
     { label: 'library.artistTracks', call: () => bridge.library.artistTracks('artist_1', 3, 15), channel: IPC.libraryArtistTracks, args: ['artist_1', 3, 15] },
     { label: 'player.streamUrl', call: () => bridge.player.streamUrl('t1'), channel: IPC.playerStream, args: ['t1'] },
     { label: 'player.lyric', call: () => bridge.player.lyric('t1'), channel: IPC.playerLyric, args: ['t1'] },
+    { label: 'nasSave.status', call: () => bridge.nasSave.status(), channel: IPC.nasSaveStatus, args: [] },
+    { label: 'nasSave.authorize', call: () => bridge.nasSave.authorize(), channel: IPC.nasSaveAuthorize, args: [] },
+    { label: 'nasSave.search', call: () => bridge.nasSave.search('晴天'), channel: IPC.nasSaveSearch, args: ['晴天'] },
+    { label: 'nasSave.saveTrack', call: () => bridge.nasSave.saveTrack(186016, 'lossless'), channel: IPC.nasSaveTrack, args: [186016, 'lossless'] },
+    { label: 'nasSave.listPlaylists', call: () => bridge.nasSave.listPlaylists(), channel: IPC.nasSavePlaylists, args: [] },
+    { label: 'nasSave.listPlaylistTracks', call: () => bridge.nasSave.listPlaylistTracks(88), channel: IPC.nasSavePlaylistTracks, args: [88] },
+    { label: 'nasSave.snapshotPlaylist', call: () => bridge.nasSave.snapshotPlaylist(88), channel: IPC.nasSavePlaylistSnapshot, args: [88] },
+    {
+      label: 'nasSave.createPlaylistJob',
+      call: () => bridge.nasSave.createPlaylistJob(88, 'f'.repeat(64)),
+      channel: IPC.nasSavePlaylistCreateJob,
+      args: [88, 'f'.repeat(64)],
+    },
+    { label: 'nasSave.getPlaylistJob', call: () => bridge.nasSave.getPlaylistJob('a'.repeat(48)), channel: IPC.nasSavePlaylistGetJob, args: ['a'.repeat(48)] },
+    { label: 'nasSave.advancePlaylistJob', call: () => bridge.nasSave.advancePlaylistJob('a'.repeat(48)), channel: IPC.nasSavePlaylistAdvance, args: ['a'.repeat(48)] },
+    { label: 'nasSave.cancelPlaylistJob', call: () => bridge.nasSave.cancelPlaylistJob('a'.repeat(48)), channel: IPC.nasSavePlaylistCancel, args: ['a'.repeat(48)] },
+    { label: 'nasSave.autoSyncState', call: () => bridge.nasSave.autoSyncState(), channel: IPC.nasAutoSyncState, args: [] },
+    { label: 'nasSave.setAutoSyncConfig', call: () => bridge.nasSave.setAutoSyncConfig({ enabled: true, intervalMin: 15 }), channel: IPC.nasAutoSyncSetConfig, args: [{ enabled: true, intervalMin: 15 }] },
+    { label: 'nasSave.subscribeAutoSync', call: () => bridge.nasSave.subscribeAutoSync({ playlistId: 88, baselineOnly: true }), channel: IPC.nasAutoSyncSubscribe, args: [{ playlistId: 88, baselineOnly: true }] },
+    { label: 'nasSave.unsubscribeAutoSync', call: () => bridge.nasSave.unsubscribeAutoSync(88), channel: IPC.nasAutoSyncUnsubscribe, args: [88] },
+    { label: 'nasSave.runAutoSyncNow', call: () => bridge.nasSave.runAutoSyncNow(88), channel: IPC.nasAutoSyncRunNow, args: [88] },
+    { label: 'nasSave.clearAutoSyncLogs', call: () => bridge.nasSave.clearAutoSyncLogs(), channel: IPC.nasAutoSyncClearLogs, args: [] },
+    { label: 'nasSave.scanBackfill', call: () => bridge.nasSave.scanBackfill(88), channel: IPC.nasSaveBackfillScan, args: [88] },
+    { label: 'nasSave.startBackfill', call: () => bridge.nasSave.startBackfill({ playlistId: 88, quality: 'auto' }), channel: IPC.nasSaveBackfillStart, args: [{ playlistId: 88, quality: 'auto' }] },
+    { label: 'nasSave.stopBackfill', call: () => bridge.nasSave.stopBackfill(), channel: IPC.nasSaveBackfillStop, args: [] },
+    { label: 'musicPipe.state', call: () => bridge.musicPipe.state(), channel: IPC.musicPipeState, args: [] },
+    { label: 'musicPipe.execute', call: () => bridge.musicPipe.execute('dry-run', { force: true }), channel: IPC.musicPipeExecute, args: ['dry-run', { force: true }] },
+    { label: 'musicPipe.stop', call: () => bridge.musicPipe.stop(), channel: IPC.musicPipeStop, args: [] },
+    { label: 'musicPipe.setWatch', call: () => bridge.musicPipe.setWatch(true), channel: IPC.musicPipeSetWatch, args: [true] },
+    { label: 'musicPipe.pickFiles', call: () => bridge.musicPipe.pickFiles(), channel: IPC.musicPipePickFiles, args: [] },
+    { label: 'musicPipe.importPaths', call: () => bridge.musicPipe.importPaths(['E:\\a.ncm']), channel: IPC.musicPipeImportPaths, args: [['E:\\a.ncm']] },
+    { label: 'musicPipe.clearLogs', call: () => bridge.musicPipe.clearLogs(), channel: IPC.musicPipeClearLogs, args: [] },
   ]
 
   // 安全声明 2：通道 → 方法的映射。换错通道名（或换错方法）会立刻红。

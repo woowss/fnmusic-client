@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react'
 import { usePlayerStore } from '../stores/playerStore'
 import { useNowPlayingStore } from '../stores/nowPlayingStore'
 import { SeekBar } from './SeekBar'
@@ -117,18 +118,6 @@ export function PlayerBar() {
 
   return (
     <footer className="player-bar">
-      {/* 进度线在胶囊顶边。它仍然是有 role/aria 的可聚焦滑块（键盘可达），
-          只是视觉上细成了官方那样的一条线。 */}
-      {current && <SeekBar position={position} duration={duration} onSeek={seek} />}
-
-      <div className="player-controls">
-        <button type="button" onClick={() => void prev()} aria-label="上一首" disabled={!current}><PlayerIcon name="prev" /></button>
-        <button type="button" className="player-play" onClick={toggle} aria-label={playing ? '暂停' : '播放'}>
-          <PlayerIcon name={playing ? 'pause' : 'play'} />
-        </button>
-        <button type="button" onClick={() => void next()} aria-label="下一首"><PlayerIcon name="next" /></button>
-      </div>
-
       <div className="player-track">
         {/* 曲目信息是打开全屏播放页（歌词页）的开关——官方就是点这里。
             做成 <button> 而不是 div+onClick：Tab 能到、回车能开、
@@ -141,7 +130,7 @@ export function PlayerBar() {
             aria-label={current ? '打开播放页（歌词）' : '播放队列第一首曲目'}
             title={current ? '打开播放页（歌词）' : '点击开始播放'}
           >
-            <CoverImage coverId={displayTrack.coverId} size={44} alt={displayTrack.title} />
+            <CoverImage coverId={displayTrack.coverId} size={46} alt={displayTrack.title} />
             <div className="player-track-text">
               <div className="player-title" title={displayTrack.title}>{displayTrack.title}</div>
               <div className="player-artist">
@@ -152,30 +141,44 @@ export function PlayerBar() {
         )}
       </div>
 
+      <div className="player-center">
+        <div className="player-controls">
+          <button
+            type="button"
+            className={`player-mode${shuffle ? ' player-mode--active' : ''}`}
+            onClick={toggleShuffle}
+            aria-label={shuffle ? '关闭随机播放' : '开启随机播放'}
+            aria-pressed={shuffle}
+            title={shuffle ? '关闭随机播放' : '随机播放'}
+          >
+            <PlayerIcon name="shuffle" />
+          </button>
+          <button type="button" onClick={() => void prev()} aria-label="上一首" disabled={!current}><PlayerIcon name="prev" /></button>
+          <button type="button" className="player-play" onClick={toggle} aria-label={playing ? '暂停' : '播放'}>
+            <PlayerIcon name={playing ? 'pause' : 'play'} />
+          </button>
+          <button type="button" onClick={() => void next()} aria-label="下一首"><PlayerIcon name="next" /></button>
+          <button
+            type="button"
+            className={`player-mode${repeatMode !== 'off' ? ' player-mode--active' : ''}`}
+            onClick={cycleRepeat}
+            aria-label={repeatLabel}
+            aria-pressed={repeatMode !== 'off'}
+            title={repeatTitle}
+          >
+            <PlayerIcon name="repeat" />
+            {repeatMode === 'one' && <span className="repeat-one-badge">1</span>}
+          </button>
+        </div>
+
+        <div className={`player-progress${current ? '' : ' player-progress--idle'}`}>
+          <span className="player-time">{current ? fmt(position) : '0:00'}</span>
+          <SeekBar variant="page" position={current ? position : 0} duration={current ? duration : 0} onSeek={seek} />
+          <span className="player-time">{current ? fmt(duration) : '0:00'}</span>
+        </div>
+      </div>
+
       <div className="player-right">
-        <span className="player-time">{current ? fmt(position) : '—'}</span>
-        <span className="player-time">{current ? fmt(duration) : '—'}</span>
-        <button
-          type="button"
-          className={`player-mode${shuffle ? ' player-mode--active' : ''}`}
-          onClick={toggleShuffle}
-          aria-label={shuffle ? '关闭随机播放' : '开启随机播放'}
-          aria-pressed={shuffle}
-          title={shuffle ? '关闭随机播放' : '随机播放'}
-        >
-          <PlayerIcon name="shuffle" />
-        </button>
-        <button
-          type="button"
-          className={`player-mode${repeatMode !== 'off' ? ' player-mode--active' : ''}`}
-          onClick={cycleRepeat}
-          aria-label={repeatLabel}
-          aria-pressed={repeatMode !== 'off'}
-          title={repeatTitle}
-        >
-          <PlayerIcon name="repeat" />
-          {repeatMode === 'one' && <span className="repeat-one-badge">1</span>}
-        </button>
         <span className="player-vol-icon" aria-hidden="true"><PlayerIcon name="volume" /></span>
         <input
           type="range"
@@ -183,6 +186,7 @@ export function PlayerBar() {
           max={1}
           step={0.01}
           value={volume}
+          style={{ '--vol-pct': `${Math.round(volume * 100)}%` } as CSSProperties}
           onChange={(e) => setVolume(Number(e.target.value))}
           aria-label="音量"
         />

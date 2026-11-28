@@ -56,3 +56,28 @@ export const EP = {
   lyricList: '/lyric/list',
   staticCover: '/static/cover',
 } as const
+
+/** fnmusic-ext 代理桥接的网易云 -> NAS 手动保存端点（挂载于 /music/api/v1/_ext，复用飞牛音乐登录态）。 */
+export const MANUAL_SAVE_PREFIX = '/music/api/v1/_ext/manual-save'
+
+export const MANUAL_SAVE_EP = {
+  status: `${MANUAL_SAVE_PREFIX}/status`,
+  search: `${MANUAL_SAVE_PREFIX}/search`,
+  track: `${MANUAL_SAVE_PREFIX}/track`,
+  playlists: `${MANUAL_SAVE_PREFIX}/playlist/playlists`,
+  playlistTracks: `${MANUAL_SAVE_PREFIX}/playlist/tracks`,
+  playlistSnapshot: `${MANUAL_SAVE_PREFIX}/playlist/snapshot`,
+  playlistJobs: `${MANUAL_SAVE_PREFIX}/playlist/jobs`,
+  playlistJob: `${MANUAL_SAVE_PREFIX}/playlist/job`,
+  playlistAdvance: `${MANUAL_SAVE_PREFIX}/playlist/advance`,
+  playlistCancel: `${MANUAL_SAVE_PREFIX}/playlist/cancel`,
+  cloudSyncState: `${MANUAL_SAVE_PREFIX}/cloud/sync/state`,
+  cloudSyncConfig: `${MANUAL_SAVE_PREFIX}/cloud/sync/config`,
+  cloudSyncSubscribe: `${MANUAL_SAVE_PREFIX}/cloud/sync/subscribe`,
+  cloudSyncUnsubscribe: `${MANUAL_SAVE_PREFIX}/cloud/sync/unsubscribe`,
+  cloudSyncRun: `${MANUAL_SAVE_PREFIX}/cloud/sync/run`,
+  cloudSyncClearLogs: `${MANUAL_SAVE_PREFIX}/cloud/sync/clear-logs`,
+  cloudBackfillScan: `${MANUAL_SAVE_PREFIX}/cloud/backfill/scan`,
+  cloudBackfillStart: `${MANUAL_SAVE_PREFIX}/cloud/backfill/start`,
+  cloudBackfillStop: `${MANUAL_SAVE_PREFIX}/cloud/backfill/stop`,
+} as const

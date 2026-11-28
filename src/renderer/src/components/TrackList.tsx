@@ -8,6 +8,8 @@ import { playingRowIndex } from './playingRow'
 import { usePlayerStore } from '../stores/playerStore'
 import { useFavoriteStore } from '../stores/favoriteStore'
 import { useFavoritesStore } from '../stores/libraryStore'
+import { useNavStore } from '../stores/navStore'
+import { useNasSaveStore } from '../stores/nasSaveStore'
 
 function formatDuration(ms: number): string {
   const total = Math.round(ms / 1000)
@@ -99,15 +101,52 @@ function FavoriteButton({ track, isFavoritesList }: { track: Track; isFavoritesL
   )
 }
 
-function TrackActionIcon({ kind }: { kind: 'play' | 'add' }) {
-  return kind === 'play' ? (
-    <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M8 5.5 18.5 12 8 18.5z" fill="currentColor" />
-    </svg>
-  ) : (
+function TrackActionIcon({ kind }: { kind: 'play' | 'add' | 'download' | 'check' }) {
+  if (kind === 'play') {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M8 5.5 18.5 12 8 18.5z" fill="currentColor" />
+      </svg>
+    )
+  }
+  if (kind === 'download') {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M7 17.5h10.5a4 4 0 0 0 .7-7.9A5.5 5.5 0 0 0 7.4 8.2 4.5 4.5 0 0 0 7 17.5Zm5-6.5v5.5m0 0-2.3-2.3M12 16.5l2.3-2.3"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    )
+  }
+  return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
     </svg>
+  )
+}
+
+function TrackNasSaveButton({ track }: { track: Track }) {
+  const query = `${track.title} ${track.artists.map((a) => a.name).join(' ')}`.trim()
+  return (
+    <button
+      type="button"
+      className="track-action"
+      onClick={(event) => {
+        event.stopPropagation()
+        useNavStore.getState().setSection('nas-save')
+        void useNasSaveStore.getState().prepareSearch(query)
+      }}
+      onDoubleClick={(event) => event.stopPropagation()}
+      aria-label={`从网易云搜索并保存到 NAS：${track.title}`}
+      title="从网易云搜歌并保存到 NAS"
+    >
+      <TrackActionIcon kind="download" />
+    </button>
   )
 }
 
@@ -550,6 +589,7 @@ export function TrackList({ useList, title, emptyText, autoLoad = true, hero, de
                 >
                   <TrackActionIcon kind="add" />
                 </button>
+                <TrackNasSaveButton track={t} />
               </span>
             </span>
             <span className="col-album">{t.album?.name ?? '—'}</span>
@@ -560,9 +600,15 @@ export function TrackList({ useList, title, emptyText, autoLoad = true, hero, de
             </span>
             <span className="col-duration">{formatDuration(t.duration)}</span>
             <span className="col-size">{formatSize(t.audioSpec?.size)}</span>
-            <span className="col-format">
-              {t.audioSpec?.format ?? t.audioSpec?.container?.toUpperCase() ?? '—'}
-            </span>
+            {(() => {
+              const fmtText = t.audioSpec?.format ?? t.audioSpec?.container?.toUpperCase() ?? '—'
+              const isLossless = /^(FLAC|WAV|ALAC|APE|DSD|HI-?RES)$/i.test(fmtText)
+              return (
+                <span className={`col-format${isLossless ? ' col-format--lossless' : ''}`}>
+                  {fmtText}
+                </span>
+              )
+            })()}
           </div>
         ))}
       </div>

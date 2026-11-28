@@ -1,7 +1,9 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { usePlayerStore } from '../stores/playerStore'
 import { useNowPlayingStore } from '../stores/nowPlayingStore'
 import { useLyricStore } from '../stores/lyricStore'
+import { useNavStore } from '../stores/navStore'
+import { useNasSaveStore } from '../stores/nasSaveStore'
 import { activeLineIndex } from '../lyrics/lrc'
 import { CoverImage } from '../components/CoverImage'
 import { toggleQueueFrom } from '../components/queueFocusCoordinator'
@@ -45,6 +47,28 @@ export function NowPlayingView() {
   const loadLyric = useLyricStore((s) => s.load)
 
   const lyricsRef = useRef<HTMLDivElement>(null)
+  const shouldOpen = Boolean(open && current)
+  const [phase, setPhase] = useState<'closed' | 'open' | 'closing'>(() =>
+    shouldOpen ? 'open' : 'closed',
+  )
+
+  useEffect(() => {
+    if (!current) {
+      setPhase('closed')
+      return
+    }
+    if (open) {
+      setPhase('open')
+      return
+    }
+    setPhase((prev) => (prev === 'open' ? 'closing' : prev))
+  }, [open, current])
+
+  useEffect(() => {
+    if (phase !== 'closing') return
+    const timer = window.setTimeout(() => setPhase('closed'), 260)
+    return () => window.clearTimeout(timer)
+  }, [phase])
 
   // 打开时（以及全屏页里切歌时）取歌词。依赖用 guid 而不是 current 对象：
   // current 每次 playAt 都会换新对象，用它会让同一首歌反复重取。
@@ -72,13 +96,23 @@ export function NowPlayingView() {
 
   // 没有在放的曲目就没有播放页可开。放在所有 hook 之后，
   // 保证 hook 调用顺序不受这个分支影响。
-  if (!open || !current) return null
+  if (phase === 'closed' || !current) return null
 
   const artist = current.artists.map((a) => a.name).join('、') || '—'
   const album = current.album?.name ?? null
 
   return (
-    <div className="now-playing" role="dialog" aria-modal={!queueOpen} aria-label="播放页">
+    <div
+      className="now-playing"
+      data-state={phase}
+      role="dialog"
+      aria-modal={!queueOpen && phase === 'open'}
+      aria-hidden={phase !== 'open'}
+      aria-label="播放页"
+      onAnimationEnd={(e) => {
+        if (e.target === e.currentTarget && phase === 'closing') setPhase('closed')
+      }}
+    >
       {/* 背景：封面放大 + 模糊，压暗。取不到封面就只剩这层暗底，
           所以底色本身必须是不透明可读的。 */}
       <div className="now-playing-bg" aria-hidden="true">
@@ -164,6 +198,29 @@ export function NowPlayingView() {
             title="播放队列"
           >
             <PlayerIcon name="queue" />
+          </button>
+          <button
+            type="button"
+            className="now-playing-download"
+            onClick={() => {
+              const query = `${current.title} ${current.artists.map((a) => a.name).join(' ')}`.trim()
+              hide()
+              useNavStore.getState().setSection('nas-save')
+              void useNasSaveStore.getState().prepareSearch(query)
+            }}
+            aria-label="从网易云搜歌并保存到 NAS"
+            title="从网易云搜歌并保存到 NAS"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M7 17.5h10.5a4 4 0 0 0 .7-7.9A5.5 5.5 0 0 0 7.4 8.2 4.5 4.5 0 0 0 7 17.5Zm5-6.5v5.5m0 0-2.3-2.3M12 16.5l2.3-2.3"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.85"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
       </footer>

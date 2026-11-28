@@ -2,6 +2,8 @@ import { Fragment, useEffect } from 'react'
 import { useAuthStore } from '../stores/authStore'
 import { useNavStore, type NavSection } from '../stores/navStore'
 import { usePlaylistStore } from '../stores/playlistStore'
+import { useNasSaveStore } from '../stores/nasSaveStore'
+import { useMusicPipeStore } from '../stores/musicPipeStore'
 import { CoverImage } from './CoverImage'
 
 /**
@@ -90,6 +92,10 @@ export function Sidebar() {
   const playlistsError = usePlaylistStore((s) => s.playlistsError)
   const playlistsLastPage = usePlaylistStore((s) => s.playlistsLastPage)
   const loadPlaylists = usePlaylistStore((s) => s.loadPlaylists)
+  const nasBusy = useNasSaveStore(
+    (s) => Object.keys(s.savingSongIds).length > 0 || s.advancing || s.batchRunning,
+  )
+  const pipeRunning = useMusicPipeStore((s) => Boolean(s.snapshot?.running))
 
   useEffect(() => {
     if (status.loggedIn && playlistsLastPage === 0 && !playlistsLoading && playlistsError === null) {
@@ -134,6 +140,45 @@ export function Sidebar() {
             ))}
           </Fragment>
         ))}
+        <div className="sidebar-group">扩展工具</div>
+        <button
+          type="button"
+          className={`sidebar-utility-btn${section === 'nas-save' ? ' sidebar-utility-btn--active' : ''}`}
+          aria-current={section === 'nas-save' ? 'page' : undefined}
+          onClick={() => setSection('nas-save')}
+        >
+          <svg className="sidebar-utility-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M4.5 11.5h7a2.5 2.5 0 0 0 .4-5 3.6 3.6 0 0 0-7-.6A2.8 2.8 0 0 0 4.5 11.5ZM8 7v4.5m0 0-1.6-1.6M8 11.5l1.6-1.6"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span className="sidebar-item-label">网易云 → NAS</span>
+          {nasBusy && <span className="sidebar-live-dot" aria-label="任务运行中" />}
+        </button>
+        <button
+          type="button"
+          className={`sidebar-utility-btn${section === 'local-pipe' ? ' sidebar-utility-btn--active' : ''}`}
+          aria-current={section === 'local-pipe' ? 'page' : undefined}
+          onClick={() => setSection('local-pipe')}
+        >
+          <svg className="sidebar-utility-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M3.5 11.5v-7a1 1 0 0 1 1-1h4l3 3v5a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1Zm4.5-8v3h3M5.8 9.2h4.4m-2.2-2.2v4.4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span className="sidebar-item-label">本地 NCM → NAS</span>
+          {pipeRunning && <span className="sidebar-live-dot" aria-label="流水线运行中" />}
+        </button>
         <div className="sidebar-playlist-group">
           <button
             type="button"

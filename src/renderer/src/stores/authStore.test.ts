@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AuthStatus, DetailTarget, Track } from '@shared/types'
 import { useAuthStore } from './authStore'
 import { useDetailStore } from './detailStore'
+import { useNasSaveStore } from './nasSaveStore'
 import { useNavStore } from './navStore'
 import { usePlayerStore } from './playerStore'
 
@@ -47,6 +48,7 @@ function detailTrack(): Track {
 afterEach(() => {
   useAuthStore.setState({ status: loggedOut, loading: false, booting: true, error: null, bootError: null })
   useDetailStore.getState().reset()
+  useNasSaveStore.getState().reset()
   useNavStore.getState().closeDetail()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -441,5 +443,24 @@ describe('详情状态与认证会话绑定', () => {
     expect(useDetailStore.getState().items).toEqual([])
     loginGate.resolve({ ok: false, error: { message: '登录失败' } })
     await expect(login).resolves.toBe(false)
+  })
+
+  it('logout 清空 NAS 保存工作台状态避免跨会话残留', async () => {
+    vi.stubGlobal('window', {
+      fnmusic: {
+        auth: {
+          logout: vi.fn().mockResolvedValue(loggedOut),
+          status: vi.fn().mockResolvedValue(loggedOut),
+        },
+      },
+    })
+    useAuthStore.setState({ status: loggedInA, booting: false })
+    useNasSaveStore.setState({ keyword: '晴天', notice: '已保存', searchError: '旧提示' })
+
+    await useAuthStore.getState().logout()
+
+    expect(useNasSaveStore.getState().keyword).toBe('')
+    expect(useNasSaveStore.getState().notice).toBeNull()
+    expect(useNasSaveStore.getState().searchError).toBeNull()
   })
 })

@@ -1,6 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type {
-  Album, Artist, AuthStatus, LoginInput, LyricData, Paged, Playlist, Result, ServerConfig, Track,
+  Album, Artist, AuthStatus, LoginInput, LyricData,
+  MusicPipeCommand, MusicPipeEvent, MusicPipeExecuteOptions,
+  MusicPipeImportResult, MusicPipeStateSnapshot,
+  NasAutoSyncEvent, NasAutoSyncStateSnapshot, NasAutoSyncSubscribeOptions,
+  NasBackfillScanResult,
+  NasCloudBackfillStartOptions, NasCloudBackfillStartResult,
+  NasSavePlaylistAdvanceResult, NasSavePlaylistJobDetail, NasSavePlaylistJobSummary,
+  NasSavePlaylistOption, NasSavePlaylistSnapshot, NasSavePlaylistTracksResult,
+  NasSaveQuality, NasSaveSearchResult, NasSaveStatusSnapshot, NasSaveTrackOutcome,
+  Paged, Playlist, Result, ServerConfig, Track,
 } from '@shared/types'
 import { FnMusicClient } from './api/client'
 import { API_PREFIX, EP } from './api/endpoints'
@@ -8,6 +17,8 @@ import { errorToApiError, FnMusicApiError } from './api/envelope'
 import { createParamProbe } from './api/paramProbe'
 import { startStreamRelay, type RelayHandle } from './relay'
 import type { CredentialStore } from './credentials'
+import { createNasSaveService } from './nasSave'
+import { createMusicPipeService } from './musicPipe'
 
 export interface AppDeps {
   credentialStore: CredentialStore | null
@@ -27,6 +38,14 @@ export interface AppDeps {
    * 测试不传。凭据仍只留在主进程内存。
    */
   onSessionToken?(origin: string, token: string | null): void | Promise<void>
+  /** 打开本地音频/.ncm 文件选择框（用于 musicpipe 收件箱导入）。 */
+  pickMusicPipeFiles?(): Promise<string[]>
+  /** 本地 musicpipe 状态与日志实时推送回调。 */
+  onMusicPipeEvent?(event: MusicPipeEvent): void
+  /** 本地 musicpipe 自动监听持久化文件路径。 */
+  musicPipeWatchStatePath?: string
+  /** 网易云自动同步状态与日志实时推送回调。 */
+  onNasAutoSyncEvent?(event: NasAutoSyncEvent): void
 }
 
 export interface AppState {
@@ -60,6 +79,33 @@ export interface AppState {
   searchArtists(query: string, page: number, size: number): Promise<Result<Paged<Artist>>>
   coverUrl(coverId: string): Promise<Result<string>>
   streamUrl(guid: string): Promise<Result<string>>
+  nasSaveStatus(): Promise<Result<NasSaveStatusSnapshot>>
+  nasSaveAuthorize(): Promise<Result<NasSaveStatusSnapshot>>
+  nasSaveSearch(keyword: string): Promise<Result<NasSaveSearchResult>>
+  nasSaveTrack(songId: number, quality?: NasSaveQuality): Promise<Result<NasSaveTrackOutcome>>
+  nasSavePlaylists(): Promise<Result<NasSavePlaylistOption[]>>
+  nasSavePlaylistTracks(playlistId: number): Promise<Result<NasSavePlaylistTracksResult>>
+  nasSavePlaylistSnapshot(playlistId: number): Promise<Result<NasSavePlaylistSnapshot>>
+  nasSavePlaylistCreateJob(playlistId: number, sourceFingerprint: string): Promise<Result<NasSavePlaylistJobDetail>>
+  nasSavePlaylistGetJob(jobId: string): Promise<Result<NasSavePlaylistJobDetail>>
+  nasSavePlaylistAdvance(jobId: string): Promise<Result<NasSavePlaylistAdvanceResult>>
+  nasSavePlaylistCancel(jobId: string): Promise<Result<NasSavePlaylistJobSummary>>
+  nasAutoSyncState(): Promise<Result<NasAutoSyncStateSnapshot>>
+  nasAutoSyncSetConfig(opts: { enabled?: boolean; intervalMin?: number }): Promise<Result<NasAutoSyncStateSnapshot>>
+  nasAutoSyncSubscribe(opts: NasAutoSyncSubscribeOptions): Promise<Result<NasAutoSyncStateSnapshot>>
+  nasAutoSyncUnsubscribe(playlistId: number): Promise<Result<NasAutoSyncStateSnapshot>>
+  nasAutoSyncRunNow(playlistId?: number): Promise<Result<NasAutoSyncStateSnapshot>>
+  nasAutoSyncClearLogs(): Promise<Result<NasAutoSyncStateSnapshot>>
+  nasSaveBackfillScan(playlistId: number): Promise<Result<NasBackfillScanResult>>
+  nasSaveBackfillStart(opts: NasCloudBackfillStartOptions): Promise<Result<NasCloudBackfillStartResult>>
+  nasSaveBackfillStop(): Promise<Result<NasAutoSyncStateSnapshot>>
+  musicPipeState(): Promise<Result<MusicPipeStateSnapshot>>
+  musicPipeExecute(command: MusicPipeCommand, options?: MusicPipeExecuteOptions): Promise<Result<MusicPipeStateSnapshot>>
+  musicPipeStop(): Promise<Result<MusicPipeStateSnapshot>>
+  musicPipeSetWatch(enabled: boolean): Promise<Result<MusicPipeStateSnapshot>>
+  musicPipePickFiles(): Promise<Result<MusicPipeImportResult>>
+  musicPipeImportPaths(paths: string[]): Promise<Result<MusicPipeImportResult>>
+  musicPipeClearLogs(): Promise<Result<MusicPipeStateSnapshot>>
   close(): Promise<void>
 }
 
@@ -82,6 +128,11 @@ export function createApp(deps: AppDeps): AppState {
   // 本应用所有真实流量都走这个 fetch：生产是 net.fetch，测试是全局 fetch。
   // 两个上游闭包与 FnMusicClient 都从这里拿，绝不各自 import electron。
   const fetchImpl = deps.fetchImpl ?? fetch
+  const musicPipe = createMusicPipeService({
+    pickFiles: deps.pickMusicPipeFiles,
+    onEvent: deps.onMusicPipeEvent,
+    watchStatePath: deps.musicPipeWatchStatePath,
+  })
   let client: FnMusicClient | null = null
   let relay: RelayHandle | null = null
   let serverName: string | null = null
@@ -129,6 +180,10 @@ export function createApp(deps: AppDeps): AppState {
       throw new FnMusicApiError('unauthorized', '未登录', 99999, 401)
     }
     return client
+  }
+
+  function nasSaveService() {
+    return createNasSaveService(requireClient())
   }
 
   // 详情端点的参数名探测器。放在 createApp 内部而不是模块级：换一台 NAS
@@ -540,7 +595,148 @@ export function createApp(deps: AppDeps): AppState {
       })
     },
 
+    nasSaveStatus(): Promise<Result<NasSaveStatusSnapshot>> {
+      return ok(async () => nasSaveService().status())
+    },
+
+    nasSaveAuthorize(): Promise<Result<NasSaveStatusSnapshot>> {
+      return ok(async () => nasSaveService().status())
+    },
+
+    nasSaveSearch(keyword: string): Promise<Result<NasSaveSearchResult>> {
+      return ok(async () => nasSaveService().search(keyword))
+    },
+
+    nasSaveTrack(songId: number, quality?: NasSaveQuality): Promise<Result<NasSaveTrackOutcome>> {
+      return ok(async () => nasSaveService().saveTrack(songId, quality))
+    },
+
+    nasSavePlaylists(): Promise<Result<NasSavePlaylistOption[]>> {
+      return ok(async () => nasSaveService().listPlaylists())
+    },
+
+    nasSavePlaylistTracks(playlistId: number): Promise<Result<NasSavePlaylistTracksResult>> {
+      return ok(async () => nasSaveService().listPlaylistTracks(playlistId))
+    },
+
+    nasSavePlaylistSnapshot(playlistId: number): Promise<Result<NasSavePlaylistSnapshot>> {
+      return ok(async () => nasSaveService().snapshotPlaylist(playlistId))
+    },
+
+    nasSavePlaylistCreateJob(playlistId: number, sourceFingerprint: string): Promise<Result<NasSavePlaylistJobDetail>> {
+      return ok(async () => nasSaveService().createPlaylistJob(playlistId, sourceFingerprint))
+    },
+
+    nasSavePlaylistGetJob(jobId: string): Promise<Result<NasSavePlaylistJobDetail>> {
+      return ok(async () => nasSaveService().getPlaylistJob(jobId))
+    },
+
+    nasSavePlaylistAdvance(jobId: string): Promise<Result<NasSavePlaylistAdvanceResult>> {
+      return ok(async () => nasSaveService().advancePlaylistJob(jobId))
+    },
+
+    nasSavePlaylistCancel(jobId: string): Promise<Result<NasSavePlaylistJobSummary>> {
+      return ok(async () => nasSaveService().cancelPlaylistJob(jobId))
+    },
+
+    nasAutoSyncState(): Promise<Result<NasAutoSyncStateSnapshot>> {
+      return ok(async () => {
+        const snap = await nasSaveService().cloudSyncState()
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: snap })
+        return snap
+      })
+    },
+
+    nasAutoSyncSetConfig(opts: { enabled?: boolean; intervalMin?: number }): Promise<Result<NasAutoSyncStateSnapshot>> {
+      return ok(async () => {
+        const snap = await nasSaveService().cloudSyncSetConfig(opts)
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: snap })
+        return snap
+      })
+    },
+
+    nasAutoSyncSubscribe(opts: NasAutoSyncSubscribeOptions): Promise<Result<NasAutoSyncStateSnapshot>> {
+      return ok(async () => {
+        const snap = await nasSaveService().cloudSyncSubscribe(opts)
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: snap })
+        return snap
+      })
+    },
+
+    nasAutoSyncUnsubscribe(playlistId: number): Promise<Result<NasAutoSyncStateSnapshot>> {
+      return ok(async () => {
+        const snap = await nasSaveService().cloudSyncUnsubscribe(playlistId)
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: snap })
+        return snap
+      })
+    },
+
+    nasAutoSyncRunNow(playlistId?: number): Promise<Result<NasAutoSyncStateSnapshot>> {
+      return ok(async () => {
+        const snap = await nasSaveService().cloudSyncRunNow(playlistId)
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: snap })
+        return snap
+      })
+    },
+
+    nasAutoSyncClearLogs(): Promise<Result<NasAutoSyncStateSnapshot>> {
+      return ok(async () => {
+        const snap = await nasSaveService().cloudSyncClearLogs()
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: snap })
+        return snap
+      })
+    },
+
+    nasSaveBackfillScan(playlistId: number): Promise<Result<NasBackfillScanResult>> {
+      return ok(async () => nasSaveService().cloudBackfillScan(playlistId))
+    },
+
+    nasSaveBackfillStart(opts: NasCloudBackfillStartOptions): Promise<Result<NasCloudBackfillStartResult>> {
+      return ok(async () => {
+        const out = await nasSaveService().cloudBackfillStart(opts)
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: out.state })
+        return out
+      })
+    },
+
+    nasSaveBackfillStop(): Promise<Result<NasAutoSyncStateSnapshot>> {
+      return ok(async () => {
+        const snap = await nasSaveService().cloudBackfillStop()
+        deps.onNasAutoSyncEvent?.({ type: 'state', state: snap })
+        return snap
+      })
+    },
+
+    musicPipeState(): Promise<Result<MusicPipeStateSnapshot>> {
+      return ok(async () => musicPipe.getState())
+    },
+
+    musicPipeExecute(command: MusicPipeCommand, options?: MusicPipeExecuteOptions): Promise<Result<MusicPipeStateSnapshot>> {
+      return ok(async () => musicPipe.execute(command, options))
+    },
+
+    musicPipeStop(): Promise<Result<MusicPipeStateSnapshot>> {
+      return ok(async () => musicPipe.stop())
+    },
+
+    musicPipeSetWatch(enabled: boolean): Promise<Result<MusicPipeStateSnapshot>> {
+      return ok(async () => musicPipe.setWatch(enabled))
+    },
+
+    musicPipePickFiles(): Promise<Result<MusicPipeImportResult>> {
+      return ok(async () => musicPipe.pickFiles())
+    },
+
+    musicPipeImportPaths(paths: string[]): Promise<Result<MusicPipeImportResult>> {
+      return ok(async () => musicPipe.importPaths(paths))
+    },
+
+    musicPipeClearLogs(): Promise<Result<MusicPipeStateSnapshot>> {
+      return ok(async () => musicPipe.clearLogs())
+    },
+
     async close(): Promise<void> {
+      await musicPipe.close()
       if (relay) await relay.close()
       relay = null
     },

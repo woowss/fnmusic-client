@@ -1,5 +1,7 @@
 import { useEffect } from 'react'
 import { useAuthStore } from './stores/authStore'
+import { useNasSaveStore } from './stores/nasSaveStore'
+import { useMusicPipeStore } from './stores/musicPipeStore'
 import { usePlayerStore } from './stores/playerStore'
 import { useNowPlayingStore } from './stores/nowPlayingStore'
 import { useNavStore } from './stores/navStore'
@@ -22,6 +24,8 @@ import { NowPlayingView } from './views/NowPlayingView'
 const GLOW: Partial<Record<string, string>> = {
   favorites: 'likes',
   history: 'recent',
+  'nas-save': 'recent',
+  'local-pipe': 'recent',
 }
 
 export default function App() {
@@ -29,6 +33,7 @@ export default function App() {
   const boot = useAuthStore((s) => s.boot)
   const booting = useAuthStore((s) => s.booting)
   const section = useNavStore((s) => s.section)
+  const nasSaveNotice = useNasSaveStore((s) => s.notice)
   // 只订阅播放栏是否需要显示，不订阅 position/duration：
   // 进度每几百毫秒变一次，订阅了会让整个外壳跟着重渲染。
   // 刚加入队列但还没开始播放时也要为播放栏留出空间。
@@ -79,6 +84,25 @@ export default function App() {
 
   useNowPlayingReporter()
 
+  useEffect(() => {
+    return window.fnmusic.musicPipe.onEvent((event) => {
+      useMusicPipeStore.getState().applyEvent(event)
+    })
+  }, [])
+
+  useEffect(() => {
+    return window.fnmusic.nasSave.onAutoSyncEvent((event) => {
+      useNasSaveStore.getState().applyAutoSyncEvent(event)
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!status.loggedIn) {
+      useNasSaveStore.getState().reset()
+      useMusicPipeStore.getState().reset()
+    }
+  }, [status.loggedIn])
+
   // 开机页。必须挡在登录表单前面：有已保存凭据时，先渲染空表单再自动登录，
   // 用户看到的是「密码框空着 → 闪一下 → 进主界面」，跟没记住一模一样。
   if (booting) {
@@ -119,14 +143,30 @@ export default function App() {
           {/* 滚动容器 `.content-area` 在 ContentArea 内部：分区切换时要归零 scrollTop，
               只有拿到那个节点的地方做得到（见 ContentArea 的注释）。 */}
           <ContentArea />
+          {/* 播放栏置于 .main-col 底部居中：避免在标准桌面宽度下侵入左侧边栏。 */}
+          <PlayerBar />
         </div>
       </div>
-      <PlayerBar />
       {/* 全屏播放页（歌词）。常挂在这里、由它自己按开关决定渲不渲染：
           关掉时它是 null，所以不占任何布局。 */}
       <NowPlayingView />
       {/* 队列属于应用级浮层，必须压在全屏歌词页上方，也只渲染这一份。 */}
       <QueuePanel />
+      {nasSaveNotice && (
+        <div className="download-toast" role="status" aria-live="polite">
+          <span>{nasSaveNotice}</span>
+          <button
+            type="button"
+            className="download-toast-link"
+            onClick={() => {
+              useNasSaveStore.getState().clearNotice()
+              useNavStore.getState().setSection('nas-save')
+            }}
+          >
+            查看
+          </button>
+        </div>
+      )}
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, net, session, shell } from 'electron'
+import { app, BrowserWindow, dialog, net, session, shell } from 'electron'
 import { join } from 'node:path'
 import { createApp } from './app'
 import { createElectronCredentialStore } from './credentials.electron'
@@ -109,7 +109,39 @@ app.whenReady().then(async () => {
   // 会话 cookie，只在内存、退出即清、绝不落盘。登出时移除。
   const onSessionToken = createSessionTokenWriter(session.defaultSession.cookies)
 
-  appState = createApp({ credentialStore, fetchImpl, onSessionToken })
+  appState = createApp({
+    credentialStore,
+    fetchImpl,
+    onSessionToken,
+    musicPipeWatchStatePath: join(app.getPath('userData'), 'music-pipe-settings.json'),
+    pickMusicPipeFiles: async () => {
+      const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined
+      const dialogOpts: Electron.OpenDialogOptions = {
+        title: '选择待入库的本地 NCM / 音频 / 歌词文件',
+        properties: ['openFile', 'multiSelections'],
+        filters: [
+          {
+            name: '音频 / NCM / 歌词',
+            extensions: ['ncm', 'flac', 'mp3', 'm4a', 'wav', 'ape', 'ogg', 'lrc', 'jpg', 'jpeg', 'png'],
+          },
+        ],
+      }
+      const res = parent
+        ? await dialog.showOpenDialog(parent, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts)
+      return res.canceled ? [] : res.filePaths
+    },
+    onMusicPipeEvent: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.musicPipeEvent, event)
+      }
+    },
+    onNasAutoSyncEvent: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.nasAutoSyncEvent, event)
+      }
+    },
+  })
 
   // 幂等：重复调用只会更新选项、不会再装监听器。
   // 装一次就够，绝不能塞进登录流程里每次登录都调一遍。

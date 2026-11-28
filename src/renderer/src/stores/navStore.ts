@@ -8,7 +8,7 @@ import type { DetailTarget, Playlist } from '@shared/types'
  * 结果由 searchPaged 这个独立的列表承载。没有它，搜索结果只能挂在
  * 「全部曲目」那一栏上，与用户真正的曲库混在一起。
  */
-export type NavSection = 'tracks' | 'albums' | 'artists' | 'favorites' | 'history' | 'search' | 'playlists'
+export type NavSection = 'tracks' | 'albums' | 'artists' | 'favorites' | 'history' | 'search' | 'playlists' | 'nas-save' | 'local-pipe'
 
 interface NavState {
   section: NavSection

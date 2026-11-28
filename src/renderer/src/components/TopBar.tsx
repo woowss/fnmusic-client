@@ -1,26 +1,54 @@
 import { useAuthStore } from '../stores/authStore'
+import { useNavStore } from '../stores/navStore'
+import { useNasSaveStore } from '../stores/nasSaveStore'
+import { useMusicPipeStore } from '../stores/musicPipeStore'
 import { SearchBox } from './SearchBox'
 
 /**
  * 顶栏。
  *
- * 官方把搜索做成一条 44px 高的胶囊，放在**内容列**的顶部（不是侧边栏里），
- * 右侧是账号区。之前搜索框长在侧边栏顶部，那是「侧边栏是个工具面板」的排法；
- * 官方那张图里侧边栏通高、顶部只有品牌，搜索与内容同宽——照着这个改。
- *
- * 搜索框本身一个字符都没改：还是同一个 SearchBox、同一个防抖与提交路径。
+ * 左侧为搜索胶囊；右侧保持克制，仅在有后台入库任务运行时展示一枚活动胶囊，
+ * 与当前连接的服务器在线状态。导航入口统一收敛在左侧边栏，避免顶栏与侧栏重复拥挤。
  */
 export function TopBar() {
   const status = useAuthStore((s) => s.status)
+  const section = useNavStore((s) => s.section)
+  const setSection = useNavStore((s) => s.setSection)
+  const savingCount = useNasSaveStore((s) => Object.keys(s.savingSongIds).length)
+  const advancing = useNasSaveStore((s) => s.advancing)
+  const batchRunning = useNasSaveStore((s) => s.batchRunning)
+  const pipeRunning = useMusicPipeStore((s) => Boolean(s.snapshot?.running))
+  const nasBusy = savingCount > 0 || advancing || batchRunning
 
   return (
     <div className="topbar">
       <SearchBox />
       <div className="topbar-spacer" />
-      {/* 右侧的账号区。官方这里是头像与几个图标按钮；我们只需要「现在连的是谁」，
-          侧边栏底部那份仍然在（那份是登出入口的上下文）。 */}
+      {pipeRunning && section !== 'local-pipe' && (
+        <button
+          type="button"
+          className="topbar-activity"
+          onClick={() => setSection('local-pipe')}
+          title="查看正在运行的本地 NCM 入库任务"
+        >
+          <span className="topbar-activity-dot" aria-hidden="true" />
+          <span>本地入库运行中</span>
+        </button>
+      )}
+      {nasBusy && section !== 'nas-save' && (
+        <button
+          type="button"
+          className="topbar-activity"
+          onClick={() => setSection('nas-save')}
+          title="查看正在进行的网易云保存任务"
+        >
+          <span className="topbar-activity-dot" aria-hidden="true" />
+          <span>{savingCount > 0 ? `正在保存到 NAS (${savingCount})` : '保存到 NAS 进行中'}</span>
+        </button>
+      )}
       <div className="topbar-server" title={status.serverName ?? ''}>
-        {status.userName} @ {status.serverName}
+        <span className="topbar-server-dot" aria-hidden="true" />
+        <span className="topbar-server-text">{status.userName} @ {status.serverName}</span>
       </div>
     </div>
   )
