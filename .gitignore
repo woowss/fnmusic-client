@@ -1,0 +1,13 @@
+node_modules/
+dist/
+out/
+.env
+*.local
+probe-output/
+implementation/
+.superpowers/
+*.tsbuildinfo
+release/
+build/icon-*.png
+HANDOFF_*.md
+PROJECT_HANDOFF_*.md
